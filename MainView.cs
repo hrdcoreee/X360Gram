@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -877,6 +878,30 @@ sealed partial class MainView : UserControl
         }));
         AddEntry(new MenuRowEntry("Очистить кэш", FormatCacheSize, ClearCacheFromSettingsAsync));
 
+        AddSection("ДИАГНОСТИКА (XBOX 360)");
+        AddEntry(new MenuRowEntry(
+            "Память (RAM / GC)",
+            () => $"{(GC.GetTotalMemory(false) / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} МБ · {avatarBitmaps.Count} ав. / {photoThumbBitmaps.Count} фото",
+            () =>
+            {
+                GC.Collect();
+                RenderSettingsScreen();
+                ShowToast("X360Gram", "Сборка мусора выполнена");
+                return Task.CompletedTask;
+            }));
+        AddEntry(new MenuRowEntry(
+            "Кэш по типам",
+            () =>
+            {
+                var b = service.GetDiskCacheBreakdown();
+                return $"Ав: {FormatBytes(b.Avatars)} · Фото: {FormatBytes(b.Photos)} · Медиа: {FormatBytes(b.Media)}";
+            },
+            () =>
+            {
+                RenderSettingsScreen();
+                return Task.CompletedTask;
+            }));
+
         AddSection("АККАУНТ");
         AddEntry(new MenuRowEntry("Выйти из аккаунта", () => "Удалить сессию", PerformLogoutAsync, isDanger: true));
 
@@ -904,14 +929,15 @@ sealed partial class MainView : UserControl
         }
     }
 
-    string FormatCacheSize()
+    string FormatCacheSize() => FormatBytes(service.GetDiskCacheSizeBytes());
+
+    static string FormatBytes(long bytes)
     {
-        long bytes = service.GetDiskCacheSizeBytes();
         if (bytes < 1024)
             return $"{bytes} Б";
         if (bytes < 1024 * 1024)
-            return $"{bytes / 1024.0:F0} КБ";
-        return $"{bytes / (1024.0 * 1024.0):F1} МБ";
+            return $"{(bytes / 1024.0).ToString("F0", CultureInfo.InvariantCulture)} КБ";
+        return $"{(bytes / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} МБ";
     }
 
     Task ClearCacheFromSettingsAsync()

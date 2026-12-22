@@ -821,23 +821,39 @@ sealed class TelegramService : IDisposable
         LastError = "";
     }
 
-    public long GetDiskCacheSizeBytes()
+    public long GetDiskCacheSizeBytes() => GetDiskCacheBreakdown().Total;
+
+    public (long Avatars, long Photos, long Media, long Total) GetDiskCacheBreakdown()
+    {
+        long avatars = MeasureDirSize(avatarCacheDir);
+        long photos = MeasureDirSize(photoCacheDir);
+        long media = MeasureDirSize(mediaCacheDir);
+        long dialogs = 0;
+        try
+        {
+            if (File.Exists(dialogsCachePath))
+                dialogs = new FileInfo(dialogsCachePath).Length;
+        }
+        catch
+        {
+        }
+        return (avatars, photos, media, avatars + photos + media + dialogs);
+    }
+
+    static long MeasureDirSize(string dir)
     {
         long total = 0;
-        foreach (string dir in new[] { avatarCacheDir, photoCacheDir, mediaCacheDir })
+        try
         {
-            try
+            if (!Directory.Exists(dir))
+                return 0;
+            foreach (string file in Directory.EnumerateFiles(dir))
             {
-                if (!Directory.Exists(dir))
-                    continue;
-                foreach (string file in Directory.EnumerateFiles(dir))
-                {
-                    try { total += new FileInfo(file).Length; } catch { }
-                }
+                try { total += new FileInfo(file).Length; } catch { }
             }
-            catch
-            {
-            }
+        }
+        catch
+        {
         }
         return total;
     }
