@@ -31,6 +31,7 @@ sealed partial class MainView : UserControl
     static readonly StreamGeometry PlayTriangleGeometry = StreamGeometry.Parse("M 0 0 L 12 7 L 0 14 Z");
     static readonly StreamGeometry SingleCheckGeometry = StreamGeometry.Parse("M 1 4.8 L 4.0 7.8 L 10.5 1.2");
     static readonly StreamGeometry DoubleCheckGeometry = StreamGeometry.Parse("M 0.8 4.8 L 3.8 7.8 L 10.2 1.2 M 5.2 4.8 L 8.2 7.8 L 14.6 1.2");
+    static readonly StreamGeometry EyeIconGeometry = StreamGeometry.Parse("M 1 5 C 3.2 1.8 10.8 1.8 13 5 C 10.8 8.2 3.2 8.2 1 5 Z M 7 3.3 A 1.7 1.7 0 1 0 7 6.7 A 1.7 1.7 0 1 0 7 3.3");
     static readonly IBrush OutgoingUnreadCheckBrush = new SolidColorBrush(Color.FromRgb(0xB8, 0xCC, 0xDE));
     static readonly IBrush OnlineDotBrush = new SolidColorBrush(Color.FromRgb(0x2E, 0xCC, 0x71));
     static readonly IBrush MutedFolderBadgeBrush = new SolidColorBrush(Color.FromRgb(0x3A, 0x4A, 0x5A));
@@ -1933,6 +1934,7 @@ sealed partial class MainView : UserControl
                     if (ok)
                     {
                         msg.Text = TextSanitizer.Clean(newText);
+                        msg.IsEdited = true;
                         RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
                         ShowToast("X360Gram", "Сообщение изменено");
                     }
@@ -2516,6 +2518,18 @@ sealed partial class MainView : UserControl
             });
         }
 
+        if (!string.IsNullOrWhiteSpace(msg.ForwardedFrom) && !isPureSticker)
+        {
+            content.Children.Add(new TextBlock
+            {
+                Text = $"Переслано от {msg.ForwardedFrom}",
+                FontSize = AppTheme.Fs(12),
+                FontStyle = FontStyle.Italic,
+                Foreground = p.Accent,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+        }
+
         if (msg.ReplyToMsgId > 0)
         {
             var replyContent = new StackPanel { Spacing = 1 };
@@ -2586,6 +2600,47 @@ sealed partial class MainView : UserControl
             VerticalAlignment = VerticalAlignment.Center,
         };
 
+        var metaRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+
+        if (activeChatIsChannel && msg.Views > 0)
+        {
+            metaRow.Children.Add(new Avalonia.Controls.Shapes.Path
+            {
+                Width = 14,
+                Height = 10,
+                Data = EyeIconGeometry,
+                Stroke = p.TextMuted,
+                StrokeThickness = 1.2,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            metaRow.Children.Add(new TextBlock
+            {
+                Text = TelegramService.FormatCompactCount(msg.Views),
+                FontSize = AppTheme.Fs(11),
+                Foreground = p.TextMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+
+        if (msg.IsEdited)
+        {
+            metaRow.Children.Add(new TextBlock
+            {
+                Text = "ред.",
+                FontSize = AppTheme.Fs(11),
+                FontStyle = FontStyle.Italic,
+                Foreground = p.TextMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+
+        metaRow.Children.Add(timeText);
+
         if (msg.IsOutgoing && !activeChatIsChannel)
         {
             var checkPath = new Avalonia.Controls.Shapes.Path
@@ -2600,19 +2655,10 @@ sealed partial class MainView : UserControl
                 VerticalAlignment = VerticalAlignment.Center,
             };
             outgoingReadIndicators[msg.Id] = checkPath;
-            content.Children.Add(new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 4,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Children = { timeText, checkPath },
-            });
+            metaRow.Children.Add(checkPath);
         }
-        else
-        {
-            timeText.HorizontalAlignment = HorizontalAlignment.Right;
-            content.Children.Add(timeText);
-        }
+
+        content.Children.Add(metaRow);
 
         CornerRadius radius = msg.IsOutgoing
             ? new CornerRadius(12, grouped ? 4 : 12, 4, 12)

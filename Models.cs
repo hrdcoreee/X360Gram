@@ -179,6 +179,9 @@ sealed class MessageItem
     public bool HasDocumentThumb { get; set; }
     public long GroupedId { get; set; }
     public List<MessageItem>? AlbumItems { get; set; }
+    public string ForwardedFrom { get; set; } = "";
+    public bool IsEdited { get; set; }
+    public int Views { get; set; }
 }
 
 sealed class PeerProfileInfo

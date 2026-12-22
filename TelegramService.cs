@@ -1689,7 +1689,17 @@ sealed class TelegramService : IDisposable
             IsOutgoing = isOutgoing,
             IsRead = isRead,
             GroupedId = m.grouped_id,
+            IsEdited = m.flags.HasFlag(Message.Flags.has_edit_date) && m.edit_date != default,
+            Views = m.flags.HasFlag(Message.Flags.has_views) ? m.views : 0,
         };
+
+        if (m.fwd_from is MessageFwdHeader fwd)
+        {
+            string fwdName = !string.IsNullOrWhiteSpace(fwd.from_name)
+                ? TextSanitizer.CleanName(fwd.from_name)
+                : ResolveSenderName(fwd.from_id);
+            item.ForwardedFrom = string.IsNullOrWhiteSpace(fwdName) ? "Скрытый автор" : fwdName;
+        }
 
         if (!isOutgoing && senderId != 0)
         {
