@@ -1577,7 +1577,54 @@ sealed class TelegramService : IDisposable
             LastError = ex.Message;
         }
 
-        return items;
+        return CollapsePhotoAlbums(items);
+    }
+
+    public static List<MessageItem> CollapsePhotoAlbums(List<MessageItem> raw)
+    {
+        if (raw.Count < 2)
+            return raw;
+
+        var result = new List<MessageItem>(raw.Count);
+        int i = 0;
+        while (i < raw.Count)
+        {
+            MessageItem cur = raw[i];
+            if (cur.GroupedId == 0 || !cur.HasPhotoMedia || cur.PhotoMediaId == 0)
+            {
+                result.Add(cur);
+                i++;
+                continue;
+            }
+
+            int j = i + 1;
+            while (j < raw.Count
+                && raw[j].GroupedId == cur.GroupedId
+                && raw[j].HasPhotoMedia
+                && raw[j].PhotoMediaId != 0)
+            {
+                j++;
+            }
+
+            if (j - i >= 2)
+            {
+                var group = new List<MessageItem>(j - i);
+                string caption = "";
+                for (int k = i; k < j; k++)
+                {
+                    group.Add(raw[k]);
+                    if (string.IsNullOrWhiteSpace(caption) && !string.IsNullOrWhiteSpace(raw[k].Text))
+                        caption = raw[k].Text;
+                }
+                cur.AlbumItems = group;
+                cur.Text = caption;
+                cur.MediaBadge = $"Альбом ({group.Count} фото)";
+            }
+
+            result.Add(cur);
+            i = j;
+        }
+        return result;
     }
 
     public async Task<List<MessageItem>> GetMessagesAsync(long chatId, int offsetId = 0, int limit = 35, CancellationToken ct = default)
@@ -1609,7 +1656,7 @@ sealed class TelegramService : IDisposable
                 items.Add(MapMessage(m, pageLookup, chatId));
             }
 
-            return items;
+            return CollapsePhotoAlbums(items);
         }
         catch (Exception ex)
         {
@@ -1641,6 +1688,7 @@ sealed class TelegramService : IDisposable
             Time = localDate.ToString("HH:mm"),
             IsOutgoing = isOutgoing,
             IsRead = isRead,
+            GroupedId = m.grouped_id,
         };
 
         if (!isOutgoing && senderId != 0)

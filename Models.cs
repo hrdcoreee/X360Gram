@@ -177,6 +177,8 @@ sealed class MessageItem
     public double MediaDuration { get; set; }
     public byte[]? Waveform { get; set; }
     public bool HasDocumentThumb { get; set; }
+    public long GroupedId { get; set; }
+    public List<MessageItem>? AlbumItems { get; set; }
 }
 
 sealed class PeerProfileInfo

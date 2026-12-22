@@ -1625,8 +1625,17 @@ sealed partial class MainView : UserControl
     {
         for (int i = 0; i < loadedMessages.Count; i++)
         {
-            if (loadedMessages[i].Id == messageId)
+            MessageItem m = loadedMessages[i];
+            if (m.Id == messageId)
                 return i;
+            if (m.AlbumItems is not null)
+            {
+                for (int j = 0; j < m.AlbumItems.Count; j++)
+                {
+                    if (m.AlbumItems[j].Id == messageId)
+                        return i;
+                }
+            }
         }
         return -1;
     }
@@ -2681,6 +2690,108 @@ sealed partial class MainView : UserControl
 
         switch (msg.MediaKind)
         {
+            case MediaKind.Photo when msg.AlbumItems is { Count: >= 2 } album:
+                {
+                    int previewCount = Math.Min(4, album.Count);
+                    bool anyCached = false;
+                    for (int ai = 0; ai < previewCount; ai++)
+                    {
+                        if (photoThumbBitmaps.ContainsKey(album[ai].PhotoMediaId))
+                        {
+                            anyCached = true;
+                            break;
+                        }
+                    }
+
+                    if (!service.Config.AutoLoadPhotos && !anyCached)
+                    {
+                        return new Border
+                        {
+                            Background = p.ReplyBg,
+                            CornerRadius = new CornerRadius(8),
+                            Padding = new Thickness(14, 10),
+                            HorizontalAlignment = HorizontalAlignment.Left,
+                            Child = new TextBlock
+                            {
+                                Text = $"Альбом ({album.Count} фото)  ·  A — открыть",
+                                FontSize = AppTheme.Fs(14),
+                                FontWeight = FontWeight.SemiBold,
+                                Foreground = p.Accent,
+                            },
+                        };
+                    }
+
+                    int rows = previewCount > 2 ? 2 : 1;
+                    var grid = new Grid
+                    {
+                        ColumnDefinitions = new ColumnDefinitions("194,194"),
+                        RowDefinitions = new RowDefinitions(rows == 2 ? "132,132" : "132"),
+                    };
+
+                    for (int ai = 0; ai < previewCount; ai++)
+                    {
+                        MessageItem photoItem = album[ai];
+                        int col = ai % 2;
+                        int row = ai / 2;
+
+                        var tileImg = new Image { Stretch = Stretch.UniformToFill };
+                        var tileStatus = new TextBlock
+                        {
+                            Text = "...",
+                            FontSize = AppTheme.Fs(13),
+                            Foreground = p.TextMuted,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        };
+                        var tileInner = new Grid();
+                        tileInner.Children.Add(tileStatus);
+                        tileInner.Children.Add(tileImg);
+
+                        if (ai == 3 && album.Count > 4)
+                        {
+                            tileInner.Children.Add(new Border
+                            {
+                                Background = OverlayScrimBrush,
+                                Child = new TextBlock
+                                {
+                                    Text = $"+{album.Count - 4}",
+                                    FontSize = AppTheme.Fs(20),
+                                    FontWeight = FontWeight.Bold,
+                                    Foreground = Brushes.White,
+                                    HorizontalAlignment = HorizontalAlignment.Center,
+                                    VerticalAlignment = VerticalAlignment.Center,
+                                },
+                            });
+                        }
+
+                        var tileBorder = new Border
+                        {
+                            Background = p.ReplyBg,
+                            CornerRadius = new CornerRadius(6),
+                            ClipToBounds = true,
+                            Margin = new Thickness(col == 1 ? 4 : 0, row == 1 ? 4 : 0, 0, 0),
+                            Child = tileInner,
+                        };
+
+                        if (photoThumbBitmaps.TryGetValue(photoItem.PhotoMediaId, out Bitmap? cachedThumb))
+                        {
+                            tileImg.Source = cachedThumb;
+                            tileStatus.IsVisible = false;
+                        }
+                        else if (photoLoadCts is not null)
+                        {
+                            photoTargets[photoItem.PhotoMediaId] = (tileImg, tileStatus);
+                            _ = LoadMessagePhotoThumbAsync(photoItem.PhotoMediaId, photoLoadCts.Token);
+                        }
+
+                        Grid.SetColumn(tileBorder, col);
+                        Grid.SetRow(tileBorder, row);
+                        grid.Children.Add(tileBorder);
+                    }
+
+                    return grid;
+                }
+
             case MediaKind.Photo when msg.PhotoMediaId != 0:
                 {
                     if (!service.Config.AutoLoadPhotos && !photoThumbBitmaps.ContainsKey(msg.PhotoMediaId))
@@ -3419,7 +3530,23 @@ sealed partial class MainView : UserControl
 
     void OpenPhotoViewer(long targetPhotoId = 0)
     {
-        viewerPhotos = loadedMessages.Where(m => m.HasPhotoMedia && m.PhotoMediaId != 0).ToList();
+        viewerPhotos = new List<MessageItem>();
+        for (int i = 0; i < loadedMessages.Count; i++)
+        {
+            MessageItem m = loadedMessages[i];
+            if (m.AlbumItems is { Count: >= 2 } album)
+            {
+                for (int j = 0; j < album.Count; j++)
+                {
+                    if (album[j].HasPhotoMedia && album[j].PhotoMediaId != 0)
+                        viewerPhotos.Add(album[j]);
+                }
+            }
+            else if (m.HasPhotoMedia && m.PhotoMediaId != 0)
+            {
+                viewerPhotos.Add(m);
+            }
+        }
         if (viewerPhotos.Count == 0)
             return;
 
@@ -3555,10 +3682,29 @@ sealed partial class MainView : UserControl
                 if (!exists)
                 {
                     bool wasAtBottom = selectedMessageIndex >= loadedMessages.Count - 1;
-                    loadedMessages.Add(item);
-                    if (wasAtBottom)
-                        selectedMessageIndex = loadedMessages.Count - 1;
-                    AppendSingleMessage(item, scrollToBottom: wasAtBottom);
+                    if (item.GroupedId != 0
+                        && item.HasPhotoMedia
+                        && item.PhotoMediaId != 0
+                        && loadedMessages.Count > 0
+                        && loadedMessages[^1].GroupedId == item.GroupedId
+                        && loadedMessages[^1].HasPhotoMedia)
+                    {
+                        MessageItem last = loadedMessages[^1];
+                        if (last.AlbumItems is null)
+                            last.AlbumItems = new List<MessageItem> { last };
+                        last.AlbumItems.Add(item);
+                        if (string.IsNullOrWhiteSpace(last.Text) && !string.IsNullOrWhiteSpace(item.Text))
+                            last.Text = item.Text;
+                        last.MediaBadge = $"Альбом ({last.AlbumItems.Count} фото)";
+                        RebuildMessageViews(preserveScroll: false, scrollToBottom: wasAtBottom);
+                    }
+                    else
+                    {
+                        loadedMessages.Add(item);
+                        if (wasAtBottom)
+                            selectedMessageIndex = loadedMessages.Count - 1;
+                        AppendSingleMessage(item, scrollToBottom: wasAtBottom);
+                    }
                     UpdateFooterLegend();
                 }
 
