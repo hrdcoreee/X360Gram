@@ -183,6 +183,7 @@ sealed partial class MainView : UserControl
     int lastLeftStickDirY;
     int lastLeftStickDirX;
     long nextLeftStickRepeatMs;
+    long nextVoiceSeekMs;
 
     public MainView(double seconds)
     {
@@ -1555,6 +1556,31 @@ sealed partial class MainView : UserControl
             }));
         }
 
+        if ((msg.MediaKind == MediaKind.Voice || msg.MediaKind == MediaKind.Audio)
+            && msg.DocumentId != 0
+            && activeVoiceDocId == msg.DocumentId
+            && inlineVoicePlayer is not null)
+        {
+            actionEntries.Add(new MenuRowEntry("Перемотать -5 сек", false, () =>
+            {
+                CloseActionModal();
+                SeekInlineVoice(-5.0);
+                return Task.CompletedTask;
+            }));
+            actionEntries.Add(new MenuRowEntry("Перемотать +5 сек", false, () =>
+            {
+                CloseActionModal();
+                SeekInlineVoice(5.0);
+                return Task.CompletedTask;
+            }));
+            actionEntries.Add(new MenuRowEntry("Остановить аудио", false, () =>
+            {
+                CloseActionModal();
+                StopVoicePlayback();
+                return Task.CompletedTask;
+            }));
+        }
+
         actionEntries.Add(new MenuRowEntry("В Избранное", false, async () =>
         {
             CloseActionModal();
@@ -2740,7 +2766,8 @@ sealed partial class MainView : UserControl
             }
 
             inlineVoicePlayer = opened;
-            inlineVoicePlayer.Ended += () => StopVoicePlayback();
+            long finishedDocId = msg.DocumentId;
+            inlineVoicePlayer.Ended += () => Dispatcher.UIThread.Post(() => OnInlineVoiceEnded(finishedDocId));
             inlineVoicePlayer.Failed += () =>
             {
                 voiceBarTitle.Text = "Ошибка воспроизведения аудио";
@@ -2757,6 +2784,51 @@ sealed partial class MainView : UserControl
             voiceBarTitle.Text = $"Не удалось воспроизвести: {ex.Message}";
             activeVoiceDocId = 0;
         }
+    }
+
+    void SeekInlineVoice(double deltaSeconds)
+    {
+        if (inlineVoicePlayer is null || inlineVoicePlayer.Duration is not TimeSpan dur || dur.TotalSeconds <= 0.5)
+            return;
+
+        double target = Math.Clamp(inlineVoicePlayer.Position.TotalSeconds + deltaSeconds, 0, Math.Max(0, dur.TotalSeconds - 0.2));
+        inlineVoicePlayer.Seek(TimeSpan.FromSeconds(target));
+        UpdateVoiceProgress();
+    }
+
+    void OnInlineVoiceEnded(long finishedDocId)
+    {
+        if (activeVoiceDocId != finishedDocId)
+            return;
+
+        int currentIdx = -1;
+        for (int i = 0; i < loadedMessages.Count; i++)
+        {
+            if (loadedMessages[i].DocumentId == finishedDocId)
+            {
+                currentIdx = i;
+                break;
+            }
+        }
+
+        if (currentIdx >= 0)
+        {
+            for (int i = currentIdx + 1; i < loadedMessages.Count; i++)
+            {
+                MessageItem candidate = loadedMessages[i];
+                if ((candidate.MediaKind == MediaKind.Voice || candidate.MediaKind == MediaKind.Audio) && candidate.DocumentId != 0)
+                {
+                    selectedMessageIndex = i;
+                    HighlightSelectedMessage();
+                    if (i < messageBubbleBorders.Count)
+                        messagesScroll.EnsureChildVisible(messageBubbleBorders[i], padding: 28);
+                    _ = ToggleVoicePlaybackAsync(candidate);
+                    return;
+                }
+            }
+        }
+
+        StopVoicePlayback();
     }
 
     void StopVoicePlayback(bool keepBarText = false)
@@ -3687,6 +3759,25 @@ sealed partial class MainView : UserControl
         {
             if (keyboard.IsOpen || proxyOverlay.IsVisible || profileOverlay.IsVisible || currentScreen == ScreenMode.Auth)
                 return;
+
+            if (inlineVoicePlayer is not null
+                && activeVoiceDocId != 0
+                && currentScreen == ScreenMode.Chats
+                && !actionOverlay.IsVisible
+                && Math.Abs(e.XPosition) > 0.45
+                && Math.Abs(e.XPosition) > Math.Abs(e.YPosition))
+            {
+                long nowMs = (long)XboxApp.Now;
+                if (nowMs <= 0)
+                    nowMs = Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency;
+                if (nowMs >= nextVoiceSeekMs)
+                {
+                    nextVoiceSeekMs = nowMs + 350;
+                    SeekInlineVoice(e.XPosition > 0 ? 5.0 : -5.0);
+                }
+                e.Handled = true;
+                return;
+            }
 
             if (Math.Abs(e.YPosition) > 0.05)
             {
