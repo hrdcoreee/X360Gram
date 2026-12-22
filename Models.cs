@@ -183,6 +183,24 @@ sealed class MessageItem
     public bool IsEdited { get; set; }
     public int Views { get; set; }
     public PollData? Poll { get; set; }
+    public List<List<InlineButtonItem>>? InlineButtons { get; set; }
+}
+
+enum InlineButtonKind
+{
+    Callback,
+    Url,
+    Copy,
+    SwitchInline,
+    Other,
+}
+
+sealed class InlineButtonItem
+{
+    public string Text { get; set; } = "";
+    public InlineButtonKind Kind { get; set; } = InlineButtonKind.Other;
+    public byte[]? CallbackData { get; set; }
+    public string UrlOrText { get; set; } = "";
 }
 
 sealed class PollOptionItem

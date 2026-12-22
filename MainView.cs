@@ -401,7 +401,7 @@ sealed partial class MainView : UserControl
                         : "Слушать",
                 MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => "Смотреть",
                 MediaKind.Poll => sel.Poll is { IsClosed: false } ? "Голосовать" : "",
-                _ => activeChatCanSend ? "Ответить" : "",
+                _ => sel.InlineButtons is { Count: > 0 } ? "Кнопки" : (activeChatCanSend ? "Ответить" : ""),
             };
         }
 
@@ -1145,6 +1145,102 @@ sealed partial class MainView : UserControl
     void OnServiceSyncStateChanged(SyncPhase phase)
     {
         Dispatcher.UIThread.Post(UpdateStatusBadge);
+    }
+
+    Control BuildInlineButtonsPreview(List<List<InlineButtonItem>> rows)
+    {
+        ThemePalette p = AppTheme.Current;
+        var stack = new StackPanel { Spacing = 4, Margin = new Thickness(0, 4, 0, 0) };
+        foreach (List<InlineButtonItem> row in rows)
+        {
+            var grid = new Grid();
+            for (int c = 0; c < row.Count; c++)
+                grid.ColumnDefinitions.Add(new ColumnDefinition(1, GridUnitType.Star));
+
+            for (int c = 0; c < row.Count; c++)
+            {
+                var btn = new Border
+                {
+                    Background = p.ReplyBg,
+                    BorderBrush = p.BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(8, 5),
+                    Margin = new Thickness(c > 0 ? 4 : 0, 0, 0, 0),
+                    Child = new TextBlock
+                    {
+                        Text = row[c].Text,
+                        FontSize = AppTheme.Fs(12),
+                        FontWeight = FontWeight.SemiBold,
+                        Foreground = p.Accent,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                    },
+                };
+                Grid.SetColumn(btn, c);
+                grid.Children.Add(btn);
+            }
+            stack.Children.Add(grid);
+        }
+        return stack;
+    }
+
+    void OpenInlineButtonsModal(MessageItem msg)
+    {
+        if (msg.InlineButtons is not { Count: > 0 } rows)
+            return;
+
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = "Кнопки сообщения";
+        actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Text) ? msg.Sender : msg.Text.Replace('\n', ' ');
+
+        foreach (List<InlineButtonItem> row in rows)
+        {
+            foreach (InlineButtonItem btn in row)
+            {
+                InlineButtonItem captured = btn;
+                string hint = captured.Kind switch
+                {
+                    InlineButtonKind.Url => "Ссылка",
+                    InlineButtonKind.Copy => "Текст",
+                    InlineButtonKind.SwitchInline => "Inline",
+                    _ => "",
+                };
+
+                actionEntries.Add(new MenuRowEntry(captured.Text, () => hint, async () =>
+                {
+                    CloseActionModal();
+                    switch (captured.Kind)
+                    {
+                        case InlineButtonKind.Callback when captured.CallbackData is not null:
+                            {
+                                var res = await service.ClickInlineCallbackAsync(activeChatId, (int)msg.Id, captured.CallbackData);
+                                string toastText = !string.IsNullOrWhiteSpace(res.Message)
+                                    ? res.Message
+                                    : (res.Ok ? "Готово" : "Ошибка нажатия кнопки");
+                                ShowToast(res.IsAlert ? "Ответ бота" : (res.Ok ? "X360Gram" : "Ошибка"), toastText);
+                                break;
+                            }
+                        case InlineButtonKind.Url:
+                            ShowToast("Ссылка", string.IsNullOrWhiteSpace(captured.UrlOrText) ? captured.Text : captured.UrlOrText);
+                            break;
+                        case InlineButtonKind.Copy:
+                            ShowToast("Текст", string.IsNullOrWhiteSpace(captured.UrlOrText) ? captured.Text : captured.UrlOrText);
+                            break;
+                        default:
+                            ShowToast("Кнопка", "Этот тип кнопки пока не поддерживается на Xbox 360");
+                            break;
+                    }
+                }));
+            }
+        }
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionModalScroll.ScrollToTop();
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
     }
 
     Control BuildPollControl(PollData poll)
@@ -2068,6 +2164,16 @@ sealed partial class MainView : UserControl
         string preview = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : msg.MediaBadge;
         actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Sender) ? preview : $"{msg.Sender}: {preview}";
 
+        if (msg.InlineButtons is { Count: > 0 })
+        {
+            actionEntries.Add(new MenuRowEntry("Кнопки сообщения", true, () =>
+            {
+                CloseActionModal();
+                OpenInlineButtonsModal(msg);
+                return Task.CompletedTask;
+            }));
+        }
+
         if (msg.Poll is { IsClosed: false })
         {
             actionEntries.Add(new MenuRowEntry("Проголосовать", true, () =>
@@ -2882,6 +2988,9 @@ sealed partial class MainView : UserControl
 
         content.Children.Add(metaRow);
 
+        if (msg.InlineButtons is { Count: > 0 } inlineRows)
+            content.Children.Add(BuildInlineButtonsPreview(inlineRows));
+
         CornerRadius radius = msg.IsOutgoing
             ? new CornerRadius(12, grouped ? 4 : 12, 4, 12)
             : new CornerRadius(grouped ? 4 : 12, 12, 12, 4);
@@ -3386,7 +3495,9 @@ sealed partial class MainView : UserControl
                 break;
 
             default:
-                if (activeChatCanSend)
+                if (msg.InlineButtons is { Count: > 0 })
+                    OpenInlineButtonsModal(msg);
+                else if (activeChatCanSend)
                     OpenComposer(replyTo: msg);
                 break;
         }

@@ -1750,6 +1750,67 @@ sealed class TelegramService : IDisposable
         if (m.media is not null)
             PopulateMediaInfo(m.media, item);
 
+        if (m.reply_markup is ReplyInlineMarkup rim && rim.rows is { Length: > 0 })
+        {
+            var rows = new List<List<InlineButtonItem>>();
+            foreach (KeyboardInlineButtonRow row in rim.rows)
+            {
+                if (row.buttons is null || row.buttons.Length == 0)
+                    continue;
+                var rowItems = new List<InlineButtonItem>();
+                foreach (KeyboardInlineButton btn in row.buttons)
+                {
+                    string label = TextSanitizer.Clean(btn.text);
+                    if (string.IsNullOrWhiteSpace(label))
+                        label = "Кнопка";
+
+                    InlineButtonItem bi = btn.type switch
+                    {
+                        InlineButtonTypeCallback cb => new InlineButtonItem
+                        {
+                            Text = label,
+                            Kind = InlineButtonKind.Callback,
+                            CallbackData = cb.data,
+                        },
+                        InlineButtonTypeUrl url => new InlineButtonItem
+                        {
+                            Text = label,
+                            Kind = InlineButtonKind.Url,
+                            UrlOrText = url.url ?? "",
+                        },
+                        InlineButtonTypeWebView wv => new InlineButtonItem
+                        {
+                            Text = label,
+                            Kind = InlineButtonKind.Url,
+                            UrlOrText = wv.url ?? "",
+                        },
+                        InlineButtonTypeCopy cp => new InlineButtonItem
+                        {
+                            Text = label,
+                            Kind = InlineButtonKind.Copy,
+                            UrlOrText = cp.copy_text ?? "",
+                        },
+                        InlineButtonTypeSwitchInline sw => new InlineButtonItem
+                        {
+                            Text = label,
+                            Kind = InlineButtonKind.SwitchInline,
+                            UrlOrText = sw.query ?? "",
+                        },
+                        _ => new InlineButtonItem
+                        {
+                            Text = label,
+                            Kind = InlineButtonKind.Other,
+                        },
+                    };
+                    rowItems.Add(bi);
+                }
+                if (rowItems.Count > 0)
+                    rows.Add(rowItems);
+            }
+            if (rows.Count > 0)
+                item.InlineButtons = rows;
+        }
+
         return item;
     }
 
@@ -1899,6 +1960,26 @@ sealed class TelegramService : IDisposable
         }
 
         return data;
+    }
+
+    public async Task<(bool Ok, string Message, bool IsAlert)> ClickInlineCallbackAsync(long chatId, int messageId, byte[] data)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return (false, "Нет активного подключения к Telegram.", false);
+
+        try
+        {
+            Messages_BotCallbackAnswer ans = await client.Messages_GetBotCallbackAnswer(peer, messageId, data: data)
+                .ConfigureAwait(false);
+            string msg = TextSanitizer.Clean(ans.message);
+            if (string.IsNullOrWhiteSpace(msg) && !string.IsNullOrWhiteSpace(ans.url))
+                msg = ans.url;
+            return (true, msg, ans.flags.HasFlag(Messages_BotCallbackAnswer.Flags.alert));
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message, false);
+        }
     }
 
     public async Task<PollData?> VotePollAsync(long chatId, int messageId, string[] options)
