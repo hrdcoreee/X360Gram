@@ -22,6 +22,15 @@ enum LoginState
     Error,
 }
 
+enum SyncPhase
+{
+    Idle,
+    Connecting,
+    Updating,
+    Connected,
+    Offline,
+}
+
 sealed class TelegramService : IDisposable
 {
     const long MaxDownloadBytes = 15L * 1024 * 1024;
@@ -36,6 +45,8 @@ sealed class TelegramService : IDisposable
 
     public TelegramConfig Config { get; private set; }
     public LoginState State { get; private set; } = LoginState.NotConfigured;
+    public SyncPhase SyncState { get; private set; } = SyncPhase.Idle;
+    public bool IsAuthFailure { get; private set; }
     public bool IsUsingProxy { get; private set; }
     public string ProxyLabel { get; private set; } = "";
     public string LastError { get; private set; } = "";
@@ -50,6 +61,7 @@ sealed class TelegramService : IDisposable
     public event Action<long, string>? TypingStatusChanged;
     public event Action<long, string>? UserStatusChanged;
     public event Action<long, int>? OutboxReadUpdated;
+    public event Action<SyncPhase>? SyncStateChanged;
 
     Client? client;
     bool resumeOnlyMode;
@@ -68,6 +80,64 @@ sealed class TelegramService : IDisposable
     readonly string avatarCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "avatars");
     readonly string photoCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "photos");
     readonly string mediaCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "media");
+    readonly string dialogsCachePath = Path.Combine(AppContext.BaseDirectory, "cache", "dialogs.json");
+
+    void SetSyncState(SyncPhase phase)
+    {
+        if (SyncState == phase)
+            return;
+        SyncState = phase;
+        SyncStateChanged?.Invoke(phase);
+    }
+
+    public DialogsCacheSnapshot? LoadCachedDialogs()
+    {
+        try
+        {
+            if (!File.Exists(dialogsCachePath))
+                return null;
+            string json = File.ReadAllText(dialogsCachePath);
+            DialogsCacheSnapshot? snap = JsonSerializer.Deserialize<DialogsCacheSnapshot>(json);
+            if (snap is null)
+                return null;
+            if (string.IsNullOrWhiteSpace(AccountName) && !string.IsNullOrWhiteSpace(snap.AccountName))
+                AccountName = snap.AccountName;
+            if (AccountUserId == 0 && snap.AccountUserId != 0)
+                AccountUserId = snap.AccountUserId;
+            if (string.IsNullOrWhiteSpace(AccountUsername) && !string.IsNullOrWhiteSpace(snap.AccountUsername))
+                AccountUsername = snap.AccountUsername;
+            if (string.IsNullOrWhiteSpace(AccountPhone) && !string.IsNullOrWhiteSpace(snap.AccountPhone))
+                AccountPhone = snap.AccountPhone;
+            return snap;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void SaveCachedDialogs(List<ChatItem> chats, List<ChatFolder> folders)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(dialogsCachePath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+            var snap = new DialogsCacheSnapshot
+            {
+                AccountName = AccountName,
+                AccountUserId = AccountUserId,
+                AccountUsername = AccountUsername,
+                AccountPhone = AccountPhone,
+                Chats = chats,
+                Folders = folders,
+            };
+            File.WriteAllText(dialogsCachePath, JsonSerializer.Serialize(snap));
+        }
+        catch
+        {
+        }
+    }
 
     public TelegramService()
     {
@@ -431,21 +501,27 @@ sealed class TelegramService : IDisposable
 
     public async Task<LoginState> ConnectExistingSessionAsync(CancellationToken ct = default)
     {
+        IsAuthFailure = false;
         if (!HasCredentials())
         {
+            IsAuthFailure = true;
             State = LoginState.NotConfigured;
+            SetSyncState(SyncPhase.Idle);
             LastError = "Укажите API ID и API Hash (my.telegram.org).";
             return State;
         }
 
         if (!HasSessionFile())
         {
+            IsAuthFailure = true;
             State = LoginState.NotConfigured;
+            SetSyncState(SyncPhase.Idle);
             LastError = "";
             return State;
         }
 
         State = LoginState.Connecting;
+        SetSyncState(SyncPhase.Connecting);
         LastError = "";
 
         try
@@ -455,7 +531,9 @@ sealed class TelegramService : IDisposable
 
             if (client.UserId == 0)
             {
+                IsAuthFailure = true;
                 State = LoginState.NotConfigured;
+                SetSyncState(SyncPhase.Idle);
                 LastError = "";
                 return State;
             }
@@ -473,7 +551,9 @@ sealed class TelegramService : IDisposable
 
             if (me is null)
             {
+                IsAuthFailure = true;
                 State = LoginState.NotConfigured;
+                SetSyncState(SyncPhase.Idle);
                 LastError = "Сессия истекла или недействительна. Войдите заново.";
                 return State;
             }
@@ -487,23 +567,29 @@ sealed class TelegramService : IDisposable
         {
             ResetClient();
             DeleteSessionFile();
+            IsAuthFailure = true;
             State = LoginState.NotConfigured;
+            SetSyncState(SyncPhase.Idle);
             LastError = "Файл сессии был повреждён и сброшен. Войдите заново.";
             return State;
         }
         catch (Exception ex) when (
             ex.Message.Contains("AUTH_KEY_UNREGISTERED", StringComparison.OrdinalIgnoreCase)
-            || ex.Message.Contains("SESSION_REVOKED", StringComparison.OrdinalIgnoreCase))
+            || ex.Message.Contains("SESSION_REVOKED", StringComparison.OrdinalIgnoreCase)
+            || ex.Message.Contains("USER_DEACTIVATED", StringComparison.OrdinalIgnoreCase))
         {
             ResetClient();
             DeleteSessionFile();
+            IsAuthFailure = true;
             State = LoginState.NotConfigured;
+            SetSyncState(SyncPhase.Idle);
             LastError = "Сессия отозвана. Войдите заново.";
             return State;
         }
         catch (Exception ex)
         {
             State = LoginState.Error;
+            SetSyncState(SyncPhase.Offline);
             LastError = ex.Message;
             return State;
         }
@@ -704,10 +790,12 @@ sealed class TelegramService : IDisposable
 
         ResetClient();
         DeleteSessionFile();
+        try { if (File.Exists(dialogsCachePath)) File.Delete(dialogsCachePath); } catch { }
         ClearAccountProfile();
         Config.UserId = 0;
         SaveConfig(Config, resetClient: false);
         State = LoginState.NotConfigured;
+        SetSyncState(SyncPhase.Idle);
         LastError = "";
     }
 
@@ -735,6 +823,7 @@ sealed class TelegramService : IDisposable
     public void ClearDiskCache()
     {
         noAvatarPeers.Clear();
+        try { if (File.Exists(dialogsCachePath)) File.Delete(dialogsCachePath); } catch { }
         foreach (string dir in new[] { avatarCacheDir, photoCacheDir, mediaCacheDir })
         {
             try
@@ -760,6 +849,7 @@ sealed class TelegramService : IDisposable
 
         try
         {
+            SetSyncState(SyncPhase.Updating);
             Messages_Dialogs dialogs = await client.Messages_GetAllDialogs().ConfigureAwait(false);
             peersById.Clear();
             peerInfosById.Clear();
@@ -882,11 +972,13 @@ sealed class TelegramService : IDisposable
             }
 
             LastError = "";
+            SetSyncState(SyncPhase.Connected);
             return result;
         }
         catch (Exception ex)
         {
             State = LoginState.Error;
+            SetSyncState(SyncPhase.Offline);
             LastError = ex.Message;
             return new List<ChatItem>();
         }

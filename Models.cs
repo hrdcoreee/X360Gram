@@ -99,9 +99,9 @@ sealed class ChatFolder
     public string Title { get; set; } = "";
     public bool IsAllChats { get; set; }
     public bool IsArchive { get; set; }
-    public HashSet<long> IncludedPeerIds { get; } = new();
-    public HashSet<long> ExcludedPeerIds { get; } = new();
-    public List<long> PinnedPeerIds { get; } = new();
+    public HashSet<long> IncludedPeerIds { get; set; } = new();
+    public HashSet<long> ExcludedPeerIds { get; set; } = new();
+    public List<long> PinnedPeerIds { get; set; } = new();
     public bool IncludeContacts { get; set; }
     public bool IncludeNonContacts { get; set; }
     public bool IncludeGroups { get; set; }
@@ -192,4 +192,14 @@ sealed class PeerProfileInfo
     public long PhotoId { get; set; }
     public bool IsUser { get; set; }
     public bool IsMuted { get; set; }
+}
+
+sealed class DialogsCacheSnapshot
+{
+    public string AccountName { get; set; } = "";
+    public long AccountUserId { get; set; }
+    public string AccountUsername { get; set; } = "";
+    public string AccountPhone { get; set; } = "";
+    public List<ChatItem> Chats { get; set; } = new();
+    public List<ChatFolder> Folders { get; set; } = new();
 }

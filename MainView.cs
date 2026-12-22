@@ -230,6 +230,7 @@ sealed partial class MainView : UserControl
         service.TypingStatusChanged += OnServiceTypingChanged;
         service.UserStatusChanged += OnServiceUserStatusChanged;
         service.OutboxReadUpdated += OnServiceOutboxReadUpdated;
+        service.SyncStateChanged += OnServiceSyncStateChanged;
 
         AttachedToVisualTree += OnAttached;
         DetachedFromVisualTree += OnDetached;
@@ -237,6 +238,7 @@ sealed partial class MainView : UserControl
         if (service.HasCredentials() && service.HasSessionFile())
         {
             SwitchScreen(ScreenMode.Chats);
+            LoadCachedDialogsIntoUi();
             _ = LoadChatsAsync();
         }
         else
@@ -1081,21 +1083,47 @@ sealed partial class MainView : UserControl
             QueueAvatarsForRange(selectedChatIndex, 6, avatarLoadCts.Token);
     }
 
-    async Task LoadChatsAsync()
+    void OnServiceSyncStateChanged(SyncPhase phase)
+    {
+        Dispatcher.UIThread.Post(UpdateStatusBadge);
+    }
+
+    void LoadCachedDialogsIntoUi()
+    {
+        DialogsCacheSnapshot? snap = service.LoadCachedDialogs();
+        if (snap is null || snap.Chats.Count == 0)
+            return;
+
+        allChats.Clear();
+        allChats.AddRange(snap.Chats);
+        folders.Clear();
+        if (snap.Folders.Count > 0)
+            folders.AddRange(snap.Folders);
+        else
+            folders.Add(new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+
+        selectedFolderIndex = 0;
+        RebuildFolderUnreadCounts();
+        _ = ApplyActiveFolderAsync(openFirstChat: false);
+        UpdateStatusBadge();
+    }
+
+    async Task LoadChatsAsync(bool preserveSelection = false)
     {
         if (isBusy)
             return;
 
         isBusy = true;
-        statusText.Text = "Подключение...";
+        long previousActiveChatId = preserveSelection ? activeChatId : 0;
         UpdateStatusBadge();
 
         List<ChatItem> loaded = await service.GetChatsAsync();
-        allChats.Clear();
-        allChats.AddRange(loaded);
 
         if (service.State == LoginState.Connected)
         {
+            allChats.Clear();
+            allChats.AddRange(loaded);
+
             List<ChatFolder> loadedFolders = await service.GetFoldersAsync();
             if (allChats.Any(c => c.IsArchived))
                 loadedFolders.Add(new ChatFolder { Id = -1, Title = "Архив", IsArchive = true });
@@ -1108,10 +1136,30 @@ sealed partial class MainView : UserControl
             if (selectedFolderIndex >= folders.Count)
                 selectedFolderIndex = 0;
 
+            service.SaveCachedDialogs(allChats, folders);
             RebuildFolderUnreadCounts();
-            await ApplyActiveFolderAsync(openFirstChat: true);
+            await ApplyActiveFolderAsync(openFirstChat: !preserveSelection || previousActiveChatId == 0);
+
+            if (preserveSelection && previousActiveChatId != 0)
+            {
+                int idx = chats.FindIndex(c => c.Id == previousActiveChatId);
+                if (idx >= 0)
+                {
+                    chatListGrid.SelectedIndex = idx;
+                    selectedChatIndex = idx;
+                }
+            }
+
             UpdateStatusBadge();
             UpdatePanelFocus();
+        }
+        else if (!service.IsAuthFailure && service.HasSessionFile()
+            && service.State != LoginState.NotConfigured
+            && service.State != LoginState.NeedCode
+            && service.State != LoginState.NeedPassword)
+        {
+            // Transient network / proxy failure: keep cached chats visible and show connecting state.
+            UpdateStatusBadge();
         }
         else
         {
@@ -1321,6 +1369,34 @@ sealed partial class MainView : UserControl
     void UpdateStatusBadge()
     {
         ThemePalette p = AppTheme.Current;
+        if (currentScreen == ScreenMode.Chats)
+        {
+            switch (service.SyncState)
+            {
+                case SyncPhase.Connecting:
+                    statusDot.Background = p.Accent;
+                    statusText.Text = "Соединение...";
+                    statusText.Foreground = p.Accent;
+                    return;
+                case SyncPhase.Offline:
+                    statusDot.Background = p.BadgeWarn;
+                    statusText.Text = "Соединение...";
+                    statusText.Foreground = p.Accent;
+                    return;
+                case SyncPhase.Updating:
+                    statusDot.Background = p.Accent;
+                    statusText.Text = "Обновление...";
+                    statusText.Foreground = p.Accent;
+                    return;
+                case SyncPhase.Connected:
+                    statusDot.Background = OnlineDotBrush;
+                    statusText.Text = string.IsNullOrWhiteSpace(service.AccountName) ? "В сети" : service.AccountName;
+                    statusText.Foreground = p.TextMuted;
+                    return;
+            }
+        }
+
+        statusText.Foreground = p.TextMuted;
         switch (service.State)
         {
             case LoginState.Connected:
@@ -1329,7 +1405,8 @@ sealed partial class MainView : UserControl
                 break;
             case LoginState.Connecting:
                 statusDot.Background = p.Accent;
-                statusText.Text = "Подключение...";
+                statusText.Text = "Соединение...";
+                statusText.Foreground = p.Accent;
                 break;
             case LoginState.NeedCode:
                 statusDot.Background = p.BadgeWarn;
@@ -1341,7 +1418,8 @@ sealed partial class MainView : UserControl
                 break;
             case LoginState.Error:
                 statusDot.Background = p.BadgeWarn;
-                statusText.Text = "Ошибка подключения";
+                statusText.Text = "Соединение...";
+                statusText.Foreground = p.Accent;
                 break;
             default:
                 statusDot.Background = p.TextMuted;
