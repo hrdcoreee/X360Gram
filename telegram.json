@@ -1,0 +1,11 @@
+{
+  "apiId": "",
+  "apiHash": "",
+  "phone": "",
+  "verificationCode": "",
+  "twoFactorPassword": "",
+  "sessionPath": "WTelegram.session",
+  "proxyUrl": "",
+  "proxyUser": "",
+  "proxyPass": ""
+}

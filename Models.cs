@@ -1,0 +1,188 @@
+using System;
+using System.Collections.Generic;
+using System.Text.Json.Serialization;
+
+namespace X360Gram;
+
+enum MediaKind
+{
+    None,
+    Photo,
+    Sticker,
+    Voice,
+    VideoNote,
+    Video,
+    Gif,
+    Audio,
+    File,
+    Poll,
+    Other,
+}
+
+sealed class TelegramConfig
+{
+    [JsonPropertyName("apiId")]
+    public string ApiId { get; set; } = "";
+
+    [JsonPropertyName("apiHash")]
+    public string ApiHash { get; set; } = "";
+
+    [JsonPropertyName("phone")]
+    public string Phone { get; set; } = "";
+
+    [JsonPropertyName("verificationCode")]
+    public string VerificationCode { get; set; } = "";
+
+    [JsonPropertyName("twoFactorPassword")]
+    public string TwoFactorPassword { get; set; } = "";
+
+    [JsonPropertyName("sessionPath")]
+    public string SessionPath { get; set; } = "WTelegram.session";
+
+    [JsonPropertyName("proxyUrl")]
+    public string ProxyUrl { get; set; } = "";
+
+    [JsonPropertyName("proxyUser")]
+    public string ProxyUser { get; set; } = "";
+
+    [JsonPropertyName("proxyPass")]
+    public string ProxyPass { get; set; } = "";
+
+    [JsonPropertyName("theme")]
+    public string Theme { get; set; } = "dark";
+
+    [JsonPropertyName("fontScale")]
+    public string FontScale { get; set; } = "normal";
+
+    [JsonPropertyName("autoLoadPhotos")]
+    public bool AutoLoadPhotos { get; set; } = true;
+
+    [JsonPropertyName("notifications")]
+    public bool NotificationsEnabled { get; set; } = true;
+
+    [JsonPropertyName("userId")]
+    public long UserId { get; set; }
+}
+
+sealed class ChatItem
+{
+    public long Id { get; set; }
+    public string Title { get; set; } = "";
+    public string Subtitle { get; set; } = "";
+    public string LastMessage { get; set; } = "";
+    public string Time { get; set; } = "";
+    public int Unread { get; set; }
+    public string Initials { get; set; } = "?";
+    public string AccentHex { get; set; } = "#2B5278";
+
+    public bool IsUser { get; set; }
+    public bool IsContact { get; set; }
+    public bool IsBot { get; set; }
+    public bool IsGroup { get; set; }
+    public bool IsChannel { get; set; }
+    public bool IsMuted { get; set; }
+    public bool IsArchived { get; set; }
+    public bool HasUnread { get; set; }
+    public bool HasPhoto { get; set; }
+    public long PhotoId { get; set; }
+}
+
+sealed class ChatFolder
+{
+    public int Id { get; set; }
+    public string Title { get; set; } = "";
+    public bool IsAllChats { get; set; }
+    public bool IsArchive { get; set; }
+    public HashSet<long> IncludedPeerIds { get; } = new();
+    public HashSet<long> ExcludedPeerIds { get; } = new();
+    public List<long> PinnedPeerIds { get; } = new();
+    public bool IncludeContacts { get; set; }
+    public bool IncludeNonContacts { get; set; }
+    public bool IncludeGroups { get; set; }
+    public bool IncludeBroadcasts { get; set; }
+    public bool IncludeBots { get; set; }
+    public bool ExcludeMuted { get; set; }
+    public bool ExcludeRead { get; set; }
+    public bool ExcludeArchived { get; set; }
+
+    public bool Matches(ChatItem chat)
+    {
+        if (IsArchive)
+            return chat.IsArchived;
+
+        if (IsAllChats)
+            return !chat.IsArchived;
+
+        if (ExcludedPeerIds.Contains(chat.Id))
+            return false;
+
+        if (IncludedPeerIds.Contains(chat.Id) || PinnedPeerIds.Contains(chat.Id))
+            return true;
+
+        if (ExcludeArchived && chat.IsArchived)
+            return false;
+
+        if (ExcludeMuted && chat.IsMuted)
+            return false;
+
+        if (ExcludeRead && !chat.HasUnread)
+            return false;
+
+        return (IncludeContacts && chat.IsUser && chat.IsContact)
+            || (IncludeNonContacts && chat.IsUser && !chat.IsContact && !chat.IsBot)
+            || (IncludeBots && chat.IsBot)
+            || (IncludeGroups && chat.IsGroup)
+            || (IncludeBroadcasts && chat.IsChannel);
+    }
+}
+
+sealed class MessageItem
+{
+    public long Id { get; set; }
+    public long SenderId { get; set; }
+    public string Sender { get; set; } = "";
+    public string SenderInitials { get; set; } = "?";
+    public string SenderAccentHex { get; set; } = "#2B5278";
+    public bool SenderHasPhoto { get; set; }
+    public long SenderPhotoId { get; set; }
+
+    public string Text { get; set; } = "";
+    public string Time { get; set; } = "";
+    public DateTime LocalDate { get; set; }
+    public bool IsOutgoing { get; set; }
+
+    public int ReplyToMsgId { get; set; }
+    public string ReplySender { get; set; } = "";
+    public string ReplySnippet { get; set; } = "";
+
+    public MediaKind MediaKind { get; set; }
+    public string MediaBadge { get; set; } = "";
+    public bool HasPhotoMedia { get; set; }
+    public long PhotoMediaId { get; set; }
+    public int PhotoWidth { get; set; }
+    public int PhotoHeight { get; set; }
+
+    public long DocumentId { get; set; }
+    public string DocumentMime { get; set; } = "";
+    public string DocumentFileName { get; set; } = "";
+    public long DocumentSize { get; set; }
+    public double MediaDuration { get; set; }
+    public byte[]? Waveform { get; set; }
+    public bool HasDocumentThumb { get; set; }
+}
+
+sealed class PeerProfileInfo
+{
+    public long PeerId { get; set; }
+    public string Title { get; set; } = "";
+    public string Subtitle { get; set; } = "";
+    public string Username { get; set; } = "";
+    public string Phone { get; set; } = "";
+    public string Bio { get; set; } = "";
+    public string Initials { get; set; } = "?";
+    public string AccentHex { get; set; } = "#2B5278";
+    public bool HasPhoto { get; set; }
+    public long PhotoId { get; set; }
+    public bool IsUser { get; set; }
+    public bool IsMuted { get; set; }
+}

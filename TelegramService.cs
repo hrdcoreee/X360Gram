@@ -1,0 +1,1827 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using TL;
+using WTelegram;
+
+namespace X360Gram;
+
+enum LoginState
+{
+    NotConfigured,
+    Connecting,
+    NeedCode,
+    NeedPassword,
+    Connected,
+    Error,
+}
+
+sealed class TelegramService : IDisposable
+{
+    const long MaxDownloadBytes = 15L * 1024 * 1024;
+    const int MaxCachedEntities = 1500;
+
+    static readonly string[] AvatarColors =
+    {
+        "#2E7D32", "#107C10", "#1E88E5", "#8E24AA", "#E65100", "#00838F", "#C62828",
+    };
+
+    static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+
+    public TelegramConfig Config { get; private set; }
+    public LoginState State { get; private set; } = LoginState.NotConfigured;
+    public bool IsUsingProxy { get; private set; }
+    public string ProxyLabel { get; private set; } = "";
+    public string LastError { get; private set; } = "";
+    public string AccountName { get; private set; } = "";
+    public long AccountUserId { get; private set; }
+    public string AccountUsername { get; private set; } = "";
+    public string AccountPhone { get; private set; } = "";
+    public bool AccountHasPhoto { get; private set; }
+    public long AccountPhotoId { get; private set; }
+
+    public event Action<long, MessageItem>? IncomingMessage;
+    public event Action<long, string>? TypingStatusChanged;
+    public event Action<long, string>? UserStatusChanged;
+
+    Client? client;
+    bool resumeOnlyMode;
+    readonly ConcurrentDictionary<long, InputPeer> peersById = new();
+    readonly ConcurrentDictionary<long, IPeerInfo> peerInfosById = new();
+    readonly ConcurrentDictionary<long, User> usersById = new();
+    readonly ConcurrentDictionary<long, ChatBase> chatsById = new();
+    readonly ConcurrentDictionary<long, Photo> messagePhotosById = new();
+    readonly ConcurrentDictionary<long, Document> messageDocumentsById = new();
+    readonly ConcurrentDictionary<long, byte> noAvatarPeers = new();
+    readonly SemaphoreSlim avatarSemaphore = new(1, 1);
+    readonly SemaphoreSlim photoSemaphore = new(1, 1);
+    readonly SemaphoreSlim docSemaphore = new(1, 1);
+    readonly string avatarCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "avatars");
+    readonly string photoCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "photos");
+    readonly string mediaCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "media");
+
+    public TelegramService()
+    {
+        Config = LoadConfig();
+        UpdateProxyState();
+        if (!HasCredentials())
+            State = LoginState.NotConfigured;
+    }
+
+    static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "telegram.json");
+
+    static TelegramConfig LoadConfig()
+    {
+        try
+        {
+            if (File.Exists(ConfigPath))
+            {
+                string json = File.ReadAllText(ConfigPath);
+                TelegramConfig? cfg = JsonSerializer.Deserialize<TelegramConfig>(json);
+                if (cfg is not null)
+                    return cfg;
+            }
+        }
+        catch
+        {
+            // Keep empty config.
+        }
+        return new TelegramConfig();
+    }
+
+    public void SaveConfig(TelegramConfig newConfig, bool resetClient = true)
+    {
+        Config = newConfig;
+        UpdateProxyState();
+        try
+        {
+            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(Config, JsonOptions));
+        }
+        catch (Exception ex)
+        {
+            LastError = $"Не удалось сохранить telegram.json: {ex.Message}";
+        }
+
+        if (resetClient)
+            ResetClient();
+    }
+
+    public void ClearChatMediaHandles()
+    {
+        messagePhotosById.Clear();
+        messageDocumentsById.Clear();
+    }
+
+    void ResetClient()
+    {
+        if (client is not null)
+        {
+            client.OnUpdates -= HandleUpdatesAsync;
+            client.Dispose();
+            client = null;
+        }
+        peersById.Clear();
+        peerInfosById.Clear();
+        usersById.Clear();
+        chatsById.Clear();
+        messagePhotosById.Clear();
+        messageDocumentsById.Clear();
+        noAvatarPeers.Clear();
+    }
+
+    Client CreateClient()
+    {
+        var c = new Client(GetWTelegramConfig);
+        if (IsUsingProxy && Uri.TryCreate(Config.ProxyUrl.Trim(), UriKind.Absolute, out Uri? proxyUri))
+        {
+            string user = Config.ProxyUser;
+            string pass = Config.ProxyPass;
+            c.TcpHandler = (address, port) =>
+                Socks5Connector.ConnectAsync(proxyUri, user, pass, address, port);
+        }
+        c.OnUpdates += HandleUpdatesAsync;
+        return c;
+    }
+
+    void UpdateProxyState()
+    {
+        if (!string.IsNullOrWhiteSpace(Config.ProxyUrl) && Uri.TryCreate(Config.ProxyUrl.Trim(), UriKind.Absolute, out Uri? uri))
+        {
+            IsUsingProxy = true;
+            ProxyLabel = $"{uri.Scheme.ToUpperInvariant()} {uri.Host}:{uri.Port}";
+        }
+        else
+        {
+            IsUsingProxy = false;
+            ProxyLabel = "";
+        }
+    }
+
+    public bool HasCredentials() =>
+        !string.IsNullOrWhiteSpace(Config.ApiId) &&
+        !string.IsNullOrWhiteSpace(Config.ApiHash);
+
+    public string SessionFilePath => Path.Combine(
+        AppContext.BaseDirectory,
+        string.IsNullOrWhiteSpace(Config.SessionPath) ? "WTelegram.session" : Config.SessionPath);
+
+    public bool HasSessionFile()
+    {
+        try
+        {
+            return File.Exists(SessionFilePath) && new FileInfo(SessionFilePath).Length > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public void DeleteSessionFile()
+    {
+        try
+        {
+            if (File.Exists(SessionFilePath))
+                File.Delete(SessionFilePath);
+        }
+        catch
+        {
+        }
+    }
+
+    static bool IsCorruptedSessionException(Exception ex) =>
+        ex is ArgumentNullException
+        || ex.Message.Contains("session file", StringComparison.OrdinalIgnoreCase)
+        || ex.Message.Contains("api_hash/id/key", StringComparison.OrdinalIgnoreCase);
+
+    void CaptureAccountProfile(User me)
+    {
+        AccountUserId = me.id;
+        AccountName = TextSanitizer.CleanName(FormatUserName(me), me.username, "Аккаунт");
+        AccountUsername = me.username ?? "";
+        AccountPhone = me.phone ?? "";
+        if (me.photo is UserProfilePhoto up)
+        {
+            AccountHasPhoto = true;
+            AccountPhotoId = up.photo_id;
+        }
+        else
+        {
+            AccountHasPhoto = false;
+            AccountPhotoId = 0;
+        }
+
+        usersById[me.id] = me;
+        peerInfosById[me.id] = me;
+
+        bool configChanged = Config.UserId != me.id;
+        if (configChanged)
+            Config.UserId = me.id;
+        if (!string.IsNullOrWhiteSpace(me.phone) && !string.Equals(Config.Phone, me.phone, StringComparison.Ordinal))
+        {
+            Config.Phone = me.phone;
+            configChanged = true;
+        }
+        if (configChanged)
+            SaveConfig(Config, resetClient: false);
+    }
+
+    void ClearAccountProfile()
+    {
+        AccountUserId = 0;
+        AccountName = "";
+        AccountUsername = "";
+        AccountPhone = "";
+        AccountHasPhoto = false;
+        AccountPhotoId = 0;
+    }
+
+    string? GetWTelegramConfig(string what) => what switch
+    {
+        "api_id" => string.IsNullOrWhiteSpace(Config.ApiId) ? null : Config.ApiId.Trim(),
+        "api_hash" => string.IsNullOrWhiteSpace(Config.ApiHash) ? null : Config.ApiHash.Trim(),
+        "user_id" => (Config.UserId > 0 ? Config.UserId : client?.UserId ?? 0) is long uid && uid > 0 ? uid.ToString() : null,
+        "phone_number" => string.IsNullOrWhiteSpace(Config.Phone) ? null : Config.Phone.Trim(),
+        "verification_code" => resumeOnlyMode || string.IsNullOrWhiteSpace(Config.VerificationCode) ? null : Config.VerificationCode.Trim(),
+        "password" => resumeOnlyMode || string.IsNullOrWhiteSpace(Config.TwoFactorPassword) ? null : Config.TwoFactorPassword,
+        "session_pathname" => Path.Combine(
+            AppContext.BaseDirectory,
+            string.IsNullOrWhiteSpace(Config.SessionPath) ? "WTelegram.session" : Config.SessionPath),
+        "device_model" => "Xbox 360",
+        "system_version" => "Xbox 360 Dashboard",
+        "app_version" => "X360Gram 1.2",
+        _ => null,
+    };
+
+    void IngestUsersAndChats(IDictionary<long, User>? users, IDictionary<long, ChatBase>? chats)
+    {
+        if (users is not null)
+        {
+            foreach (var kv in users)
+            {
+                if (usersById.Count >= MaxCachedEntities && !peersById.ContainsKey(kv.Key))
+                    continue;
+                usersById[kv.Key] = kv.Value;
+                peerInfosById[kv.Key] = kv.Value;
+            }
+        }
+        if (chats is not null)
+        {
+            foreach (var kv in chats)
+            {
+                if (chatsById.Count >= MaxCachedEntities && !peersById.ContainsKey(kv.Key))
+                    continue;
+                chatsById[kv.Key] = kv.Value;
+                peerInfosById[kv.Key] = kv.Value;
+            }
+        }
+    }
+
+    Task HandleUpdatesAsync(UpdatesBase updates)
+    {
+        try
+        {
+            IngestUsersAndChats(updates.Users, updates.Chats);
+
+            Update[]? list = updates.UpdateList;
+            if (list is null)
+                return Task.CompletedTask;
+
+            foreach (Update upd in list)
+            {
+                switch (upd)
+                {
+                    case UpdateNewMessage { message: Message m }:
+                        RaiseIncomingMessage(m);
+                        break;
+
+                    case UpdateUserTyping ut:
+                        TypingStatusChanged?.Invoke(ut.user_id, "печатает...");
+                        break;
+
+                    case UpdateChatUserTyping cut:
+                        {
+                            string who = ResolveSenderName(cut.from_id);
+                            string label = string.IsNullOrWhiteSpace(who) ? "печатает..." : $"{who} печатает...";
+                            TypingStatusChanged?.Invoke(cut.chat_id, label);
+                            break;
+                        }
+
+                    case UpdateChannelUserTyping chut:
+                        {
+                            string who = ResolveSenderName(chut.from_id);
+                            string label = string.IsNullOrWhiteSpace(who) ? "печатает..." : $"{who} печатает...";
+                            TypingStatusChanged?.Invoke(chut.channel_id, label);
+                            break;
+                        }
+
+                    case UpdateUserStatus us:
+                        {
+                            if (usersById.TryGetValue(us.user_id, out User? user))
+                                user.status = us.status;
+                            string text = FormatUserStatus(us.status);
+                            if (!string.IsNullOrEmpty(text))
+                                UserStatusChanged?.Invoke(us.user_id, text);
+                            break;
+                        }
+                }
+            }
+        }
+        catch
+        {
+            // Never allow update callback exceptions to break the MTProto receive loop.
+        }
+
+        return Task.CompletedTask;
+    }
+
+    void RaiseIncomingMessage(Message m)
+    {
+        if (m.Peer is null)
+            return;
+
+        MessageItem item = MapMessage(m, null);
+        IncomingMessage?.Invoke(m.Peer.ID, item);
+    }
+
+    public async Task<LoginState> ConnectExistingSessionAsync(CancellationToken ct = default)
+    {
+        if (!HasCredentials())
+        {
+            State = LoginState.NotConfigured;
+            LastError = "Укажите API ID и API Hash (my.telegram.org).";
+            return State;
+        }
+
+        if (!HasSessionFile())
+        {
+            State = LoginState.NotConfigured;
+            LastError = "";
+            return State;
+        }
+
+        State = LoginState.Connecting;
+        LastError = "";
+
+        try
+        {
+            client ??= CreateClient();
+            ct.ThrowIfCancellationRequested();
+
+            if (client.UserId == 0)
+            {
+                State = LoginState.NotConfigured;
+                LastError = "";
+                return State;
+            }
+
+            resumeOnlyMode = true;
+            User me;
+            try
+            {
+                me = await client.LoginUserIfNeeded(reloginOnFailedResume: false).ConfigureAwait(false);
+            }
+            finally
+            {
+                resumeOnlyMode = false;
+            }
+
+            if (me is null)
+            {
+                State = LoginState.NotConfigured;
+                LastError = "Сессия истекла или недействительна. Войдите заново.";
+                return State;
+            }
+
+            CaptureAccountProfile(me);
+            State = LoginState.Connected;
+            LastError = "";
+            return State;
+        }
+        catch (Exception ex) when (IsCorruptedSessionException(ex))
+        {
+            ResetClient();
+            DeleteSessionFile();
+            State = LoginState.NotConfigured;
+            LastError = "Файл сессии был повреждён и сброшен. Войдите заново.";
+            return State;
+        }
+        catch (Exception ex) when (
+            ex.Message.Contains("AUTH_KEY_UNREGISTERED", StringComparison.OrdinalIgnoreCase)
+            || ex.Message.Contains("SESSION_REVOKED", StringComparison.OrdinalIgnoreCase))
+        {
+            ResetClient();
+            DeleteSessionFile();
+            State = LoginState.NotConfigured;
+            LastError = "Сессия отозвана. Войдите заново.";
+            return State;
+        }
+        catch (Exception ex)
+        {
+            State = LoginState.Error;
+            LastError = ex.Message;
+            return State;
+        }
+    }
+
+    public async Task<LoginState> ConnectAsync(CancellationToken ct = default)
+    {
+        if (client?.User is not null && State == LoginState.Connected)
+            return State;
+
+        return await ConnectExistingSessionAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task<LoginState> StartPhoneLoginAsync(string phone, CancellationToken ct = default)
+    {
+        if (!HasCredentials())
+        {
+            State = LoginState.NotConfigured;
+            LastError = "Сначала укажите API ID и API Hash.";
+            return State;
+        }
+
+        State = LoginState.Connecting;
+        LastError = "";
+
+        try
+        {
+            ResetClient();
+            DeleteSessionFile();
+            Config.Phone = phone.Trim();
+            client = CreateClient();
+
+            ct.ThrowIfCancellationRequested();
+            string? needed = await client.Login(Config.Phone).ConfigureAwait(false);
+            return MapLoginStepResult(needed);
+        }
+        catch (Exception ex) when (IsCorruptedSessionException(ex))
+        {
+            ResetClient();
+            DeleteSessionFile();
+            State = LoginState.Error;
+            LastError = "Файл сессии был сброшен. Попробуйте ещё раз.";
+            return State;
+        }
+        catch (Exception ex)
+        {
+            State = LoginState.Error;
+            LastError = ex.Message;
+            return State;
+        }
+    }
+
+    public async Task<LoginState> SubmitVerificationCodeAsync(string code, CancellationToken ct = default)
+    {
+        if (client is null)
+        {
+            State = LoginState.NotConfigured;
+            LastError = "Сначала запросите код подтверждения.";
+            return State;
+        }
+
+        State = LoginState.Connecting;
+        LastError = "";
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            string? needed = await client.Login(code.Trim()).ConfigureAwait(false);
+            return MapLoginStepResult(needed);
+        }
+        catch (Exception ex)
+        {
+            State = LoginState.NeedCode;
+            LastError = ex.Message;
+            return State;
+        }
+    }
+
+    public async Task<LoginState> SubmitPasswordAsync(string password, CancellationToken ct = default)
+    {
+        if (client is null)
+        {
+            State = LoginState.NotConfigured;
+            LastError = "Сессия входа сброшена. Начните вход заново.";
+            return State;
+        }
+
+        State = LoginState.Connecting;
+        LastError = "";
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            string? needed = await client.Login(password).ConfigureAwait(false);
+            return MapLoginStepResult(needed);
+        }
+        catch (Exception ex)
+        {
+            State = LoginState.NeedPassword;
+            LastError = ex.Message;
+            return State;
+        }
+    }
+
+    LoginState MapLoginStepResult(string? needed)
+    {
+        if (client?.User is not null)
+        {
+            CaptureAccountProfile(client.User);
+            State = LoginState.Connected;
+            LastError = "";
+            return State;
+        }
+
+        if (needed == "verification_code")
+        {
+            State = LoginState.NeedCode;
+            LastError = "";
+            return State;
+        }
+
+        if (needed == "password")
+        {
+            State = LoginState.NeedPassword;
+            LastError = "";
+            return State;
+        }
+
+        State = LoginState.Error;
+        LastError = string.IsNullOrWhiteSpace(needed) ? "Не удалось завершить вход." : $"Требуется поле входа: {needed}";
+        return State;
+    }
+
+    public async Task<LoginState> LoginWithQrCodeAsync(Action<string, DateTime> onQrUrl, CancellationToken ct = default)
+    {
+        if (!HasCredentials())
+        {
+            State = LoginState.NotConfigured;
+            LastError = "Сначала укажите API ID и API Hash (my.telegram.org).";
+            return State;
+        }
+
+        State = LoginState.Connecting;
+        LastError = "";
+
+        try
+        {
+            ResetClient();
+            DeleteSessionFile();
+            client = CreateClient();
+
+            User me = await client.LoginWithQRCode(onQrUrl, ct: ct).ConfigureAwait(false);
+            CaptureAccountProfile(me);
+            State = LoginState.Connected;
+            LastError = "";
+            return State;
+        }
+        catch (OperationCanceledException)
+        {
+            State = LoginState.NotConfigured;
+            LastError = "";
+            return State;
+        }
+        catch (RpcException rex) when (rex.Message.Contains("SESSION_PASSWORD_NEEDED", StringComparison.OrdinalIgnoreCase))
+        {
+            State = LoginState.NeedPassword;
+            LastError = "QR подтверждён! Введите облачный пароль 2FA.";
+            return State;
+        }
+        catch (Exception ex) when (IsCorruptedSessionException(ex))
+        {
+            ResetClient();
+            DeleteSessionFile();
+            State = LoginState.Error;
+            LastError = "Повреждённый файл сессии сброшен. Попробуйте войти по QR ещё раз.";
+            return State;
+        }
+        catch (Exception ex)
+        {
+            State = LoginState.Error;
+            LastError = ex.Message;
+            return State;
+        }
+    }
+
+    public async Task LogoutAsync()
+    {
+        if (client is not null)
+        {
+            try
+            {
+                await client.Auth_LogOut().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        ResetClient();
+        DeleteSessionFile();
+        ClearAccountProfile();
+        Config.UserId = 0;
+        SaveConfig(Config, resetClient: false);
+        State = LoginState.NotConfigured;
+        LastError = "";
+    }
+
+    public long GetDiskCacheSizeBytes()
+    {
+        long total = 0;
+        foreach (string dir in new[] { avatarCacheDir, photoCacheDir, mediaCacheDir })
+        {
+            try
+            {
+                if (!Directory.Exists(dir))
+                    continue;
+                foreach (string file in Directory.EnumerateFiles(dir))
+                {
+                    try { total += new FileInfo(file).Length; } catch { }
+                }
+            }
+            catch
+            {
+            }
+        }
+        return total;
+    }
+
+    public void ClearDiskCache()
+    {
+        noAvatarPeers.Clear();
+        foreach (string dir in new[] { avatarCacheDir, photoCacheDir, mediaCacheDir })
+        {
+            try
+            {
+                if (!Directory.Exists(dir))
+                    continue;
+                foreach (string file in Directory.EnumerateFiles(dir))
+                {
+                    try { File.Delete(file); } catch { }
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    public async Task<List<ChatItem>> GetChatsAsync(CancellationToken ct = default)
+    {
+        LoginState state = await ConnectAsync(ct).ConfigureAwait(false);
+        if (state != LoginState.Connected || client is null)
+            return new List<ChatItem>();
+
+        try
+        {
+            Messages_Dialogs dialogs = await client.Messages_GetAllDialogs().ConfigureAwait(false);
+            peersById.Clear();
+            peerInfosById.Clear();
+
+            IngestUsersAndChats(dialogs.users, dialogs.chats);
+
+            DateTime nowUtc = DateTime.UtcNow;
+            var result = new List<ChatItem>();
+            foreach (DialogBase dialogBase in dialogs.dialogs)
+            {
+                if (dialogBase is not Dialog dialog)
+                    continue;
+
+                long peerId = dialog.peer.ID;
+                IPeerInfo? info = dialogs.UserOrChat(dialog.peer);
+                if (info is null)
+                    continue;
+
+                peersById[peerId] = info.ToInputPeer();
+                peerInfosById[peerId] = info;
+
+                string title = info switch
+                {
+                    User u => TextSanitizer.CleanName(FormatUserName(u), u.username, $"Чат {peerId}"),
+                    ChatBase c => TextSanitizer.CleanName(c.Title, fallback: $"Чат {peerId}"),
+                    _ => $"Чат {peerId}",
+                };
+
+                string subtitle = info switch
+                {
+                    User u => BuildUserSubtitle(u),
+                    Channel ch => ch.IsChannel ? "Канал" : "Супергруппа",
+                    Chat => "Группа",
+                    _ => "Чат",
+                };
+
+                bool isUser = false, isContact = false, isBot = false, isGroup = false, isChannel = false;
+                bool hasPhoto = false;
+                long photoId = 0;
+
+                switch (info)
+                {
+                    case User u:
+                        isUser = true;
+                        isContact = u.flags.HasFlag(User.Flags.contact);
+                        isBot = u.flags.HasFlag(User.Flags.bot);
+                        if (u.photo is UserProfilePhoto up)
+                        {
+                            hasPhoto = true;
+                            photoId = up.photo_id;
+                        }
+                        break;
+                    case Channel ch:
+                        isChannel = ch.IsChannel;
+                        isGroup = !ch.IsChannel;
+                        if (ch.photo is ChatPhoto cp)
+                        {
+                            hasPhoto = true;
+                            photoId = cp.photo_id;
+                        }
+                        break;
+                    case Chat c:
+                        isGroup = true;
+                        if (c.photo is ChatPhoto cp2)
+                        {
+                            hasPhoto = true;
+                            photoId = cp2.photo_id;
+                        }
+                        break;
+                }
+
+                bool isMuted = dialog.notify_settings is not null &&
+                    dialog.notify_settings.mute_until != default &&
+                    dialog.notify_settings.mute_until > nowUtc;
+
+                MessageBase? topMsg = dialogs.messages.FirstOrDefault(m => m.ID == dialog.top_message && m.Peer?.ID == peerId);
+                string lastText = topMsg switch
+                {
+                    Message m => TextSanitizer.Clean(BuildPreviewText(m)),
+                    MessageService => "Сервисное сообщение",
+                    _ => "",
+                };
+                string timeText = topMsg is Message tm ? FormatTime(tm.date.ToLocalTime()) : "";
+
+                result.Add(new ChatItem
+                {
+                    Id = peerId,
+                    Title = title,
+                    Subtitle = subtitle,
+                    LastMessage = lastText.Replace('\n', ' '),
+                    Time = timeText,
+                    Unread = dialog.unread_count,
+                    Initials = TextSanitizer.BuildInitials(title),
+                    AccentHex = AvatarColorFor(peerId),
+                    IsUser = isUser,
+                    IsContact = isContact,
+                    IsBot = isBot,
+                    IsGroup = isGroup,
+                    IsChannel = isChannel,
+                    IsMuted = isMuted,
+                    IsArchived = dialog.folder_id == 1,
+                    HasUnread = dialog.unread_count > 0 || dialog.flags.HasFlag(Dialog.Flags.unread_mark),
+                    HasPhoto = hasPhoto,
+                    PhotoId = photoId,
+                });
+            }
+
+            LastError = "";
+            return result;
+        }
+        catch (Exception ex)
+        {
+            State = LoginState.Error;
+            LastError = ex.Message;
+            return new List<ChatItem>();
+        }
+    }
+
+    public async Task<List<ChatFolder>> GetFoldersAsync(CancellationToken ct = default)
+    {
+        var folders = new List<ChatFolder>();
+        if (State != LoginState.Connected || client is null)
+        {
+            folders.Add(new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+            return folders;
+        }
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_DialogFilters res = await client.Messages_GetDialogFilters().ConfigureAwait(false);
+            long selfId = client.User?.id ?? 0;
+
+            foreach (DialogFilterBase fb in res.filters)
+            {
+                switch (fb)
+                {
+                    case null:
+                        folders.Add(new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+                        break;
+
+                    case DialogFilter f:
+                        {
+                            string title = TextSanitizer.CleanName(f.title?.text, fallback: "Папка");
+                            var folder = new ChatFolder
+                            {
+                                Id = f.id,
+                                Title = title,
+                                IncludeContacts = f.flags.HasFlag(DialogFilter.Flags.contacts),
+                                IncludeNonContacts = f.flags.HasFlag(DialogFilter.Flags.non_contacts),
+                                IncludeGroups = f.flags.HasFlag(DialogFilter.Flags.groups),
+                                IncludeBroadcasts = f.flags.HasFlag(DialogFilter.Flags.broadcasts),
+                                IncludeBots = f.flags.HasFlag(DialogFilter.Flags.bots),
+                                ExcludeMuted = f.flags.HasFlag(DialogFilter.Flags.exclude_muted),
+                                ExcludeRead = f.flags.HasFlag(DialogFilter.Flags.exclude_read),
+                                ExcludeArchived = f.flags.HasFlag(DialogFilter.Flags.exclude_archived),
+                            };
+                            AddPeerIds(f.pinned_peers, selfId, folder.PinnedPeerIds);
+                            AddPeerIds(f.include_peers, selfId, folder.IncludedPeerIds);
+                            AddPeerIds(f.exclude_peers, selfId, folder.ExcludedPeerIds);
+                            folders.Add(folder);
+                            break;
+                        }
+
+                    case DialogFilterChatlist cl:
+                        {
+                            string title = TextSanitizer.CleanName(cl.title?.text, fallback: "Папка");
+                            var folder = new ChatFolder
+                            {
+                                Id = cl.id,
+                                Title = title,
+                            };
+                            AddPeerIds(cl.pinned_peers, selfId, folder.PinnedPeerIds);
+                            AddPeerIds(cl.include_peers, selfId, folder.IncludedPeerIds);
+                            folders.Add(folder);
+                            break;
+                        }
+                }
+            }
+        }
+        catch
+        {
+            // Keep fallback "Все" folder if dialog filters request fails.
+        }
+
+        if (!folders.Any(f => f.IsAllChats))
+            folders.Insert(0, new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+
+        return folders;
+    }
+
+    static void AddPeerIds(InputPeer[]? peers, long selfId, ICollection<long> target)
+    {
+        if (peers is null)
+            return;
+
+        foreach (InputPeer p in peers)
+        {
+            long id = ExtractPeerId(p, selfId);
+            if (id != 0)
+                target.Add(id);
+        }
+    }
+
+    static long ExtractPeerId(InputPeer? peer, long selfId) => peer switch
+    {
+        InputPeerUser u => u.user_id,
+        InputPeerChat c => c.chat_id,
+        InputPeerChannel ch => ch.channel_id,
+        InputPeerSelf => selfId,
+        _ => 0,
+    };
+
+    public async Task MarkAsReadAsync(long chatId, int maxMessageId)
+    {
+        if (State != LoginState.Connected || client is null || maxMessageId <= 0)
+            return;
+
+        try
+        {
+            if (chatsById.TryGetValue(chatId, out ChatBase? cb) && cb is Channel ch)
+                await client.Channels_ReadHistory(ch, maxMessageId).ConfigureAwait(false);
+            else if (peersById.TryGetValue(chatId, out InputPeer? peer))
+                await client.Messages_ReadHistory(peer, maxMessageId).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Non-fatal.
+        }
+    }
+
+    public async Task<byte[]?> GetAvatarBytesAsync(long peerId, long photoId, CancellationToken ct = default)
+    {
+        if (noAvatarPeers.ContainsKey(peerId))
+            return null;
+
+        if (State != LoginState.Connected || client is null || !peerInfosById.TryGetValue(peerId, out IPeerInfo? info))
+            return null;
+
+        string? diskPath = photoId != 0
+            ? Path.Combine(avatarCacheDir, $"{peerId}_{photoId}.jpg")
+            : null;
+
+        if (diskPath is not null)
+        {
+            try
+            {
+                if (File.Exists(diskPath))
+                {
+                    byte[] fromDisk = await File.ReadAllBytesAsync(diskPath, ct).ConfigureAwait(false);
+                    if (fromDisk.Length > 0)
+                        return fromDisk;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        await avatarSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (noAvatarPeers.ContainsKey(peerId))
+                return null;
+
+            using var ms = new MemoryStream();
+            Storage_FileType fileType = await client.DownloadProfilePhotoAsync(info, ms, big: false, miniThumb: false)
+                .ConfigureAwait(false);
+
+            if (fileType == Storage_FileType.unknown || ms.Length == 0)
+            {
+                noAvatarPeers[peerId] = 1;
+                return null;
+            }
+
+            byte[] bytes = ms.ToArray();
+
+            if (diskPath is not null)
+            {
+                try
+                {
+                    Directory.CreateDirectory(avatarCacheDir);
+                    await File.WriteAllBytesAsync(diskPath, bytes, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+
+            return bytes;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            avatarSemaphore.Release();
+        }
+    }
+
+    public async Task<byte[]?> DownloadMessagePhotoAsync(long photoId, bool fullSize, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || !messagePhotosById.TryGetValue(photoId, out Photo? photo))
+            return null;
+
+        string suffix = fullSize ? "full" : "thumb";
+        string diskPath = Path.Combine(photoCacheDir, $"{photoId}_{suffix}.jpg");
+        try
+        {
+            if (File.Exists(diskPath))
+            {
+                byte[] fromDisk = await File.ReadAllBytesAsync(diskPath, ct).ConfigureAwait(false);
+                if (fromDisk.Length > 0)
+                    return fromDisk;
+            }
+        }
+        catch
+        {
+        }
+
+        PhotoSizeBase? chosenSize = PickPhotoSize(photo, fullSize);
+        if (chosenSize is null)
+            return null;
+
+        await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            using var ms = new MemoryStream();
+            Storage_FileType ft = await client.DownloadFileAsync(photo, ms, chosenSize).ConfigureAwait(false);
+            if (ft == Storage_FileType.unknown || ms.Length == 0)
+                return null;
+
+            byte[] bytes = ms.ToArray();
+            try
+            {
+                Directory.CreateDirectory(photoCacheDir);
+                await File.WriteAllBytesAsync(diskPath, bytes, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            return bytes;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            photoSemaphore.Release();
+        }
+    }
+
+    public async Task<byte[]?> DownloadDocumentThumbAsync(long docId, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
+            return null;
+
+        string diskPath = Path.Combine(photoCacheDir, $"doc_{docId}_thumb.bin");
+        try
+        {
+            if (File.Exists(diskPath))
+            {
+                byte[] fromDisk = await File.ReadAllBytesAsync(diskPath, ct).ConfigureAwait(false);
+                if (fromDisk.Length > 0)
+                    return fromDisk;
+            }
+        }
+        catch
+        {
+        }
+
+        await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            using var ms = new MemoryStream();
+            bool isSmallStaticImage =
+                doc.size > 0 && doc.size <= 512 * 1024 &&
+                (string.Equals(doc.mime_type, "image/webp", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(doc.mime_type, "image/png", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(doc.mime_type, "image/jpeg", StringComparison.OrdinalIgnoreCase));
+
+            if (isSmallStaticImage)
+            {
+                await client.DownloadFileAsync(doc, ms).ConfigureAwait(false);
+            }
+            else
+            {
+                PhotoSizeBase? thumb = doc.thumbs?.OfType<PhotoSize>().OrderByDescending(s => s.w).FirstOrDefault();
+                if (thumb is null)
+                    return null;
+                await client.DownloadFileAsync(doc, ms, thumb).ConfigureAwait(false);
+            }
+
+            if (ms.Length == 0)
+                return null;
+
+            byte[] bytes = ms.ToArray();
+            try
+            {
+                Directory.CreateDirectory(photoCacheDir);
+                await File.WriteAllBytesAsync(diskPath, bytes, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            return bytes;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            photoSemaphore.Release();
+        }
+    }
+
+    public async Task<string?> DownloadDocumentToFileAsync(long docId, string extension, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
+        {
+            LastError = "Медиафайл недоступен.";
+            return null;
+        }
+
+        if (doc.size > MaxDownloadBytes)
+        {
+            LastError = "Файл слишком большой (> 15 МБ).";
+            return null;
+        }
+
+        string safeExt = extension.TrimStart('.').ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(safeExt))
+            safeExt = "bin";
+
+        string targetPath = Path.Combine(mediaCacheDir, $"{docId}.{safeExt}");
+        try
+        {
+            if (File.Exists(targetPath) && new FileInfo(targetPath).Length > 0)
+                return targetPath;
+        }
+        catch
+        {
+        }
+
+        await docSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        string tmpPath = targetPath + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(mediaCacheDir);
+            if (File.Exists(tmpPath))
+                File.Delete(tmpPath);
+
+            using (var fs = File.Create(tmpPath))
+                await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
+
+            if (File.Exists(targetPath))
+                File.Delete(targetPath);
+            File.Move(tmpPath, targetPath);
+            LastError = "";
+            return targetPath;
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            LastError = $"Ошибка загрузки медиа: {ex.Message}";
+            return null;
+        }
+        finally
+        {
+            docSemaphore.Release();
+        }
+    }
+
+    static PhotoSizeBase? PickPhotoSize(Photo photo, bool fullSize)
+    {
+        if (photo.sizes is null || photo.sizes.Length == 0)
+            return null;
+
+        var concrete = photo.sizes.OfType<PhotoSize>().OrderBy(s => s.w).ToList();
+        if (concrete.Count == 0)
+            return null;
+
+        if (!fullSize)
+            return concrete.FirstOrDefault(s => s.w >= 420) ?? concrete[^1];
+
+        return concrete.LastOrDefault(s => s.w <= 1280) ?? concrete[^1];
+    }
+
+    public async Task<List<MessageItem>> GetMessagesAsync(long chatId, int offsetId = 0, int limit = 35, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return new List<MessageItem>();
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_MessagesBase history = await client.Messages_GetHistory(peer, offset_id: offsetId, limit: limit).ConfigureAwait(false);
+
+            // CRITICAL: Ingest message senders so group/supergroup avatars & names resolve cleanly!
+            if (history is Messages_Messages mm)
+                IngestUsersAndChats(mm.users, mm.chats);
+
+            var pageLookup = new Dictionary<int, Message>();
+            foreach (MessageBase mb in history.Messages)
+            {
+                if (mb is Message msg)
+                    pageLookup[msg.ID] = msg;
+            }
+
+            var items = new List<MessageItem>();
+            foreach (MessageBase msgBase in history.Messages.Reverse())
+            {
+                if (msgBase is not Message m)
+                    continue;
+
+                items.Add(MapMessage(m, pageLookup));
+            }
+
+            return items;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return new List<MessageItem>();
+        }
+    }
+
+    MessageItem MapMessage(Message m, Dictionary<int, Message>? pageLookup)
+    {
+        bool isOutgoing = m.flags.HasFlag(Message.Flags.out_);
+        Peer? fromPeer = m.from_id ?? m.peer_id;
+        long senderId = isOutgoing ? (client?.User?.id ?? 0) : (fromPeer?.ID ?? 0);
+        string sender = isOutgoing ? "Вы" : ResolveSenderName(fromPeer);
+        DateTime localDate = m.date.ToLocalTime();
+
+        var item = new MessageItem
+        {
+            Id = m.ID,
+            SenderId = senderId,
+            Sender = sender,
+            SenderInitials = TextSanitizer.BuildInitials(sender),
+            SenderAccentHex = AvatarColorFor(senderId),
+            Text = TextSanitizer.Clean(m.message),
+            LocalDate = localDate,
+            Time = localDate.ToString("HH:mm"),
+            IsOutgoing = isOutgoing,
+        };
+
+        if (!isOutgoing && senderId != 0)
+        {
+            if (usersById.TryGetValue(senderId, out User? senderUser) && senderUser.photo is UserProfilePhoto up)
+            {
+                item.SenderHasPhoto = true;
+                item.SenderPhotoId = up.photo_id;
+            }
+            else if (chatsById.TryGetValue(senderId, out ChatBase? senderChat) && senderChat.Photo is ChatPhoto cp)
+            {
+                item.SenderHasPhoto = true;
+                item.SenderPhotoId = cp.photo_id;
+            }
+        }
+
+        if (m.reply_to is MessageReplyHeader rh && rh.reply_to_msg_id > 0)
+        {
+            item.ReplyToMsgId = rh.reply_to_msg_id;
+            if (!string.IsNullOrWhiteSpace(rh.quote_text))
+                item.ReplySnippet = TextSanitizer.Clean(rh.quote_text).Replace('\n', ' ');
+
+            if (pageLookup is not null && pageLookup.TryGetValue(rh.reply_to_msg_id, out Message? target))
+            {
+                item.ReplySender = target.flags.HasFlag(Message.Flags.out_)
+                    ? "Вы"
+                    : ResolveSenderName(target.from_id ?? target.peer_id);
+                if (string.IsNullOrWhiteSpace(item.ReplySnippet))
+                    item.ReplySnippet = TextSanitizer.Clean(BuildPreviewText(target)).Replace('\n', ' ');
+            }
+            else if (string.IsNullOrWhiteSpace(item.ReplySnippet))
+            {
+                item.ReplySnippet = $"Ответ на сообщение #{rh.reply_to_msg_id}";
+            }
+        }
+
+        if (m.media is not null)
+            PopulateMediaInfo(m.media, item);
+
+        return item;
+    }
+
+    void PopulateMediaInfo(MessageMedia media, MessageItem item)
+    {
+        switch (media)
+        {
+            case MessageMediaPhoto { photo: Photo photo }:
+                messagePhotosById[photo.id] = photo;
+                item.MediaKind = MediaKind.Photo;
+                item.HasPhotoMedia = true;
+                item.PhotoMediaId = photo.id;
+                PhotoSize? best = photo.sizes?.OfType<PhotoSize>().OrderByDescending(s => s.w).FirstOrDefault();
+                if (best is not null)
+                {
+                    item.PhotoWidth = best.w;
+                    item.PhotoHeight = best.h;
+                }
+                item.MediaBadge = "Фото";
+                break;
+
+            case MessageMediaDocument { document: Document doc }:
+                messageDocumentsById[doc.id] = doc;
+                item.DocumentId = doc.id;
+                item.DocumentMime = doc.mime_type ?? "";
+                item.DocumentSize = doc.size;
+                item.HasDocumentThumb = doc.thumbs?.OfType<PhotoSize>().Any() == true;
+                DescribeDocumentIntoItem(doc, item);
+                break;
+
+            case MessageMediaPoll poll:
+                item.MediaKind = MediaKind.Poll;
+                string q = TextSanitizer.Clean(poll.poll?.question?.text);
+                item.MediaBadge = string.IsNullOrWhiteSpace(q) ? "Опрос" : $"Опрос: {q}";
+                break;
+
+            case MessageMediaGeo:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = "Геопозиция";
+                break;
+
+            case MessageMediaVenue venue:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = $"Место: {TextSanitizer.Clean(venue.title)}".TrimEnd(':', ' ');
+                break;
+
+            case MessageMediaContact contact:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = $"Контакт: {TextSanitizer.Clean($"{contact.first_name} {contact.last_name}")}".Trim();
+                break;
+
+            case MessageMediaDice dice:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = dice.value > 0 ? $"Игра: {dice.value}" : "Мини-игра";
+                break;
+
+            case MessageMediaStory:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = "История";
+                break;
+
+            case MessageMediaPaidMedia:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = "Платное медиа";
+                break;
+
+            case MessageMediaGame game:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = $"Игра: {TextSanitizer.Clean(game.game?.title)}".TrimEnd(':', ' ');
+                break;
+
+            case MessageMediaInvoice inv:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = $"Счёт: {TextSanitizer.Clean(inv.title)}".TrimEnd(':', ' ');
+                break;
+
+            case MessageMediaWebPage:
+                break;
+
+            case MessageMediaUnsupported:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = "Медиа (не поддерживается)";
+                break;
+
+            default:
+                item.MediaKind = MediaKind.Other;
+                item.MediaBadge = "Медиа";
+                break;
+        }
+    }
+
+    static void DescribeDocumentIntoItem(Document doc, MessageItem item)
+    {
+        DocumentAttribute[] attrs = doc.attributes ?? Array.Empty<DocumentAttribute>();
+
+        var sticker = attrs.OfType<DocumentAttributeSticker>().FirstOrDefault();
+        if (sticker is not null)
+        {
+            item.MediaKind = MediaKind.Sticker;
+            item.MediaBadge = "Стикер";
+            return;
+        }
+
+        if (attrs.OfType<DocumentAttributeAnimated>().Any())
+        {
+            item.MediaKind = MediaKind.Gif;
+            item.MediaBadge = "GIF";
+            return;
+        }
+
+        var video = attrs.OfType<DocumentAttributeVideo>().FirstOrDefault();
+        if (video is not null)
+        {
+            item.MediaDuration = video.duration;
+            string dur = FormatDuration(video.duration);
+            bool round = video.flags.HasFlag(DocumentAttributeVideo.Flags.round_message);
+            item.MediaKind = round ? MediaKind.VideoNote : MediaKind.Video;
+            item.MediaBadge = round ? $"Кружочек {dur}" : $"Видео {dur}";
+            return;
+        }
+
+        var audio = attrs.OfType<DocumentAttributeAudio>().FirstOrDefault();
+        if (audio is not null)
+        {
+            item.MediaDuration = audio.duration;
+            item.Waveform = audio.waveform;
+            string dur = FormatDuration(audio.duration);
+            if (audio.flags.HasFlag(DocumentAttributeAudio.Flags.voice))
+            {
+                item.MediaKind = MediaKind.Voice;
+                item.MediaBadge = $"Голосовое {dur}";
+            }
+            else
+            {
+                item.MediaKind = MediaKind.Audio;
+                string label = TextSanitizer.Clean(audio.title);
+                item.MediaBadge = string.IsNullOrWhiteSpace(label) ? $"Аудио {dur}" : $"{label} ({dur})";
+            }
+            return;
+        }
+
+        var file = attrs.OfType<DocumentAttributeFilename>().FirstOrDefault();
+        if (file is not null && !string.IsNullOrWhiteSpace(file.file_name))
+        {
+            item.DocumentFileName = TextSanitizer.Clean(file.file_name);
+            item.MediaKind = MediaKind.File;
+            item.MediaBadge = $"Файл: {item.DocumentFileName}";
+            return;
+        }
+
+        if (doc.mime_type is "image/webp" or "image/png" or "image/jpeg")
+        {
+            item.MediaKind = MediaKind.Sticker;
+            item.MediaBadge = "Изображение";
+            return;
+        }
+
+        item.MediaKind = MediaKind.File;
+        item.MediaBadge = "Файл";
+    }
+
+    static string BuildPreviewText(Message m)
+    {
+        if (!string.IsNullOrWhiteSpace(m.message))
+            return m.message;
+
+        return m.media switch
+        {
+            MessageMediaPhoto => "Фото",
+            MessageMediaDocument { document: Document doc } => DescribeDocumentShort(doc),
+            MessageMediaPoll poll => $"Опрос: {poll.poll?.question?.text ?? ""}".Trim(),
+            MessageMediaGeo => "Геопозиция",
+            MessageMediaVenue venue => $"Место: {venue.title}",
+            MessageMediaContact => "Контакт",
+            MessageMediaDice => "Мини-игра",
+            MessageMediaStory => "История",
+            MessageMediaPaidMedia => "Платное медиа",
+            not null and not MessageMediaWebPage => "Медиа",
+            _ => "",
+        };
+    }
+
+    static string DescribeDocumentShort(Document doc)
+    {
+        DocumentAttribute[] attrs = doc.attributes ?? Array.Empty<DocumentAttribute>();
+        if (attrs.OfType<DocumentAttributeSticker>().Any()) return "Стикер";
+        if (attrs.OfType<DocumentAttributeAnimated>().Any()) return "GIF";
+        var v = attrs.OfType<DocumentAttributeVideo>().FirstOrDefault();
+        if (v is not null) return v.flags.HasFlag(DocumentAttributeVideo.Flags.round_message) ? "Кружочек" : "Видео";
+        var a = attrs.OfType<DocumentAttributeAudio>().FirstOrDefault();
+        if (a is not null) return a.flags.HasFlag(DocumentAttributeAudio.Flags.voice) ? "Голосовое" : "Аудио";
+        var f = attrs.OfType<DocumentAttributeFilename>().FirstOrDefault();
+        if (f is not null && !string.IsNullOrWhiteSpace(f.file_name)) return $"Файл: {f.file_name}";
+        return "Файл";
+    }
+
+    public async Task<MessageItem?> SendMessageAsync(long chatId, string text, int replyToMsgId = 0, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+        {
+            LastError = "Нет активного подключения к Telegram.";
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(text))
+            return null;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Message sent = await client.SendMessageAsync(peer, text, reply_to_msg_id: replyToMsgId).ConfigureAwait(false);
+            LastError = "";
+            DateTime localDate = sent.date.ToLocalTime();
+            return new MessageItem
+            {
+                Id = sent.ID,
+                SenderId = client.User?.id ?? 0,
+                Sender = "Вы",
+                SenderInitials = "В",
+                SenderAccentHex = AvatarColorFor(client.User?.id ?? 0),
+                Text = TextSanitizer.Clean(sent.message),
+                LocalDate = localDate,
+                Time = localDate.ToString("HH:mm"),
+                IsOutgoing = true,
+                ReplyToMsgId = replyToMsgId,
+            };
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return null;
+        }
+    }
+
+    public async Task<string> GetPinnedMessagePreviewAsync(long chatId, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return "";
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_MessagesBase res = await client.Messages_Search(peer, null, new InputMessagesFilterPinned(), limit: 1)
+                .ConfigureAwait(false);
+
+            if (res.Messages is not null)
+            {
+                foreach (MessageBase mb in res.Messages)
+                {
+                    if (mb is Message m)
+                        return TextSanitizer.Clean(BuildPreviewText(m)).Replace('\n', ' ');
+                }
+            }
+        }
+        catch
+        {
+        }
+        return "";
+    }
+
+    public async Task<PeerProfileInfo?> GetPeerProfileAsync(long peerId, bool currentMuted, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || peerId == 0)
+            return null;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (usersById.TryGetValue(peerId, out User? u))
+            {
+                peersById[u.id] = u.ToInputPeer();
+                peerInfosById[u.id] = u;
+
+                string bio = "";
+                try
+                {
+                    Users_UserFull full = await client.Users_GetFullUser(u).ConfigureAwait(false);
+                    bio = TextSanitizer.Clean(full.full_user?.about);
+                }
+                catch
+                {
+                }
+
+                string title = TextSanitizer.CleanName(FormatUserName(u), u.username, $"Пользователь {u.id}");
+                return new PeerProfileInfo
+                {
+                    PeerId = u.id,
+                    Title = title,
+                    Subtitle = BuildUserSubtitle(u),
+                    Username = u.username ?? "",
+                    Phone = u.phone ?? "",
+                    Bio = bio,
+                    Initials = TextSanitizer.BuildInitials(title),
+                    AccentHex = AvatarColorFor(u.id),
+                    HasPhoto = u.photo is UserProfilePhoto,
+                    PhotoId = u.photo is UserProfilePhoto up ? up.photo_id : 0,
+                    IsUser = true,
+                    IsMuted = currentMuted,
+                };
+            }
+
+            if (chatsById.TryGetValue(peerId, out ChatBase? cb))
+            {
+                peersById[cb.ID] = cb.ToInputPeer();
+                peerInfosById[cb.ID] = cb;
+
+                string title = TextSanitizer.CleanName(cb.Title, fallback: $"Чат {cb.ID}");
+                string bio = "";
+                string subtitle = cb is Channel ch0 && ch0.IsChannel ? "Канал" : "Группа";
+                string username = "";
+
+                if (cb is Channel ch)
+                {
+                    username = ch.username ?? "";
+                    try
+                    {
+                        Messages_ChatFull full = await client.Channels_GetFullChannel(ch).ConfigureAwait(false);
+                        if (full.full_chat is ChannelFull cf)
+                        {
+                            bio = TextSanitizer.Clean(cf.about);
+                            if (cf.participants_count > 0)
+                            {
+                                subtitle = cf.online_count > 0
+                                    ? $"{cf.participants_count} участн. · {cf.online_count} в сети"
+                                    : $"{cf.participants_count} участн.";
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                else if (cb is Chat c)
+                {
+                    if (c.participants_count > 0)
+                        subtitle = $"{c.participants_count} участн.";
+                    try
+                    {
+                        Messages_ChatFull full = await client.Messages_GetFullChat(c.id).ConfigureAwait(false);
+                        if (full.full_chat is ChatFull cf)
+                            bio = TextSanitizer.Clean(cf.about);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                return new PeerProfileInfo
+                {
+                    PeerId = cb.ID,
+                    Title = title,
+                    Subtitle = subtitle,
+                    Username = username,
+                    Bio = bio,
+                    Initials = TextSanitizer.BuildInitials(title),
+                    AccentHex = AvatarColorFor(cb.ID),
+                    HasPhoto = cb.Photo is ChatPhoto,
+                    PhotoId = cb.Photo is ChatPhoto cp ? cp.photo_id : 0,
+                    IsUser = false,
+                    IsMuted = currentMuted,
+                };
+            }
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+        }
+
+        return null;
+    }
+
+    public ChatItem? CreateDirectChatItem(long userId)
+    {
+        if (!usersById.TryGetValue(userId, out User? u))
+            return null;
+
+        peersById[u.id] = u.ToInputPeer();
+        peerInfosById[u.id] = u;
+        string title = TextSanitizer.CleanName(FormatUserName(u), u.username, $"Пользователь {u.id}");
+        return new ChatItem
+        {
+            Id = u.id,
+            Title = title,
+            Subtitle = BuildUserSubtitle(u),
+            Initials = TextSanitizer.BuildInitials(title),
+            AccentHex = AvatarColorFor(u.id),
+            IsUser = true,
+            IsContact = u.flags.HasFlag(User.Flags.contact),
+            IsBot = u.flags.HasFlag(User.Flags.bot),
+            HasPhoto = u.photo is UserProfilePhoto,
+            PhotoId = u.photo is UserProfilePhoto up ? up.photo_id : 0,
+        };
+    }
+
+    public async Task<bool> SetChatMutedAsync(long peerId, bool mute)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(peerId, out InputPeer? peer))
+            return false;
+
+        try
+        {
+            var settings = new InputPeerNotifySettings
+            {
+                flags = InputPeerNotifySettings.Flags.has_mute_until,
+                mute_until = mute ? DateTime.UtcNow.AddYears(10) : DateTime.MinValue,
+            };
+            await client.Account_UpdateNotifySettings(new InputNotifyPeer { peer = peer }, settings).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public async Task<bool> ForwardMessageAsync(long fromChatId, int messageId, long toChatId)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(fromChatId, out InputPeer? fromPeer))
+            return false;
+
+        InputPeer? toPeer = toChatId == 0
+            ? InputPeer.Self
+            : peersById.TryGetValue(toChatId, out InputPeer? target) ? target : null;
+        if (toPeer is null)
+            return false;
+
+        try
+        {
+            await client.Messages_ForwardMessages(
+                fromPeer,
+                new[] { messageId },
+                new[] { Helpers.RandomLong() },
+                toPeer).ConfigureAwait(false);
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public async Task<bool> EditMessageAsync(long chatId, int messageId, string newText)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return false;
+
+        try
+        {
+            await client.Messages_EditMessage(peer, messageId, newText).ConfigureAwait(false);
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public async Task<bool> DeleteMessageAsync(long chatId, int messageId)
+    {
+        if (State != LoginState.Connected || client is null)
+            return false;
+
+        try
+        {
+            if (chatsById.TryGetValue(chatId, out ChatBase? cb) && cb is Channel ch)
+                await client.Channels_DeleteMessages(ch, new[] { messageId }).ConfigureAwait(false);
+            else
+                await client.Messages_DeleteMessages(new[] { messageId }, revoke: true).ConfigureAwait(false);
+
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    string ResolveSenderName(Peer? peer)
+    {
+        if (peer is null)
+            return "";
+
+        if (usersById.TryGetValue(peer.ID, out User? u))
+            return TextSanitizer.CleanName(FormatUserName(u), u.username);
+
+        if (chatsById.TryGetValue(peer.ID, out ChatBase? cb))
+            return TextSanitizer.CleanName(cb.Title, fallback: "Чат");
+
+        return "";
+    }
+
+    static string AvatarColorFor(long id) =>
+        AvatarColors[(int)(Math.Abs(id) % AvatarColors.Length)];
+
+    static string FormatUserName(User u) =>
+        string.Join(" ", new[] { u.first_name, u.last_name }.Where(s => !string.IsNullOrWhiteSpace(s)));
+
+    static string BuildUserSubtitle(User u)
+    {
+        string status = FormatUserStatus(u.status);
+        if (!string.IsNullOrEmpty(status))
+            return status;
+        return u.username is { Length: > 0 } ? $"@{u.username}" : "Личный чат";
+    }
+
+    static string FormatUserStatus(UserStatus? status) => status switch
+    {
+        UserStatusOnline => "в сети",
+        UserStatusOffline off => $"был(а) {FormatTime(off.was_online.ToLocalTime())}",
+        UserStatusRecently => "был(а) недавно",
+        UserStatusLastWeek => "был(а) на этой неделе",
+        UserStatusLastMonth => "был(а) в этом месяце",
+        _ => "",
+    };
+
+    static string FormatDuration(double seconds)
+    {
+        int total = Math.Max(0, (int)Math.Round(seconds));
+        return $"{total / 60}:{total % 60:00}";
+    }
+
+    static string FormatTime(DateTime dt) =>
+        dt.Date == DateTime.Today ? dt.ToString("HH:mm") : dt.ToString("dd.MM HH:mm");
+
+    public void Dispose()
+    {
+        ResetClient();
+        avatarSemaphore.Dispose();
+        photoSemaphore.Dispose();
+        docSemaphore.Dispose();
+    }
+}

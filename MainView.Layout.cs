@@ -1,0 +1,890 @@
+using Adk360.Controls;
+using Adk360.Input;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Shapes;
+using Avalonia.Layout;
+using Avalonia.Media;
+
+namespace X360Gram;
+
+partial class MainView
+{
+    readonly Border appIconCircle = new()
+    {
+        Width = 28,
+        Height = 28,
+        CornerRadius = new CornerRadius(14),
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(0, 0, 10, 0),
+        Child = CreatePaperPlaneIcon(18),
+    };
+    readonly TextBlock appTitleText = new()
+    {
+        Text = "X360Gram",
+        FontSize = 21,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(0, 0, 10, 0),
+    };
+    readonly Border statusDot = new()
+    {
+        Width = 8,
+        Height = 8,
+        CornerRadius = new CornerRadius(4),
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(0, 1, 12, 0),
+    };
+    readonly TextBlock searchBadgeText = new() { FontSize = 13, Foreground = Brushes.White, Text = "" };
+    readonly Border searchBadge = new()
+    {
+        CornerRadius = new CornerRadius(6),
+        Padding = new Thickness(9, 3),
+        VerticalAlignment = VerticalAlignment.Center,
+        IsVisible = false,
+    };
+    readonly TextBlock statusText = new()
+    {
+        FontSize = 14,
+        VerticalAlignment = VerticalAlignment.Center,
+        Text = "",
+    };
+
+    readonly StackPanel foldersPanel = new()
+    {
+        Orientation = Orientation.Horizontal,
+        Spacing = 6,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly HorizontalScrollBox foldersScroll = new();
+    readonly Border foldersBar = new()
+    {
+        CornerRadius = new CornerRadius(8),
+        Padding = new Thickness(8, 5),
+        ClipToBounds = true,
+    };
+
+    readonly Border chatsFocusBar = new() { Height = 2 };
+    readonly TileGrid chatListGrid = new()
+    {
+        Direction = ScrollDirection.Vertical,
+        Lines = 1,
+        TileWidth = 0,
+        TileHeight = 70,
+        Spacing = 3,
+        LeadTiles = 1,
+        ShowsSelectionUnfocused = true,
+        EmptyText = "В этой папке нет чатов",
+    };
+    readonly Border chatsContainer = new()
+    {
+        CornerRadius = new CornerRadius(10),
+        ClipToBounds = true,
+    };
+
+    readonly TextBlock chatHeaderInitials = new()
+    {
+        FontSize = 16,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+        Text = "",
+    };
+    readonly Border chatHeaderAvatar = new()
+    {
+        Width = 42,
+        Height = 42,
+        CornerRadius = new CornerRadius(21),
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(0, 0, 12, 0),
+    };
+    readonly TextBlock chatHeaderTitle = new() { FontSize = 20, FontWeight = FontWeight.SemiBold, Foreground = Brushes.White, Text = "Нет открытого чата" };
+    readonly TextBlock chatHeaderSubtitle = new() { FontSize = 14, Text = "" };
+    readonly Border messagesFocusBar = new() { Height = 2 };
+    readonly Border chatHeaderBorder = new() { Padding = new Thickness(16, 9) };
+
+    readonly Border pinnedAccentBar = new()
+    {
+        Width = 3,
+        CornerRadius = new CornerRadius(1.5),
+        Margin = new Thickness(0, 1, 10, 1),
+    };
+    readonly TextBlock pinnedBarLabel = new()
+    {
+        Text = "Закреплено",
+        FontSize = 11,
+        FontWeight = FontWeight.Bold,
+    };
+    readonly TextBlock pinnedBarText = new()
+    {
+        FontSize = 13,
+        Foreground = Brushes.Gainsboro,
+        TextTrimming = TextTrimming.CharacterEllipsis,
+        MaxLines = 1,
+    };
+    readonly Border pinnedBar = new()
+    {
+        Padding = new Thickness(16, 5),
+        IsVisible = false,
+    };
+
+    readonly TextBlock voiceBarTitle = new()
+    {
+        FontSize = 14,
+        FontWeight = FontWeight.SemiBold,
+        Foreground = Brushes.White,
+        VerticalAlignment = VerticalAlignment.Center,
+        TextTrimming = TextTrimming.CharacterEllipsis,
+    };
+    readonly TextBlock voiceBarTime = new()
+    {
+        FontSize = 13,
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(12, 0, 0, 0),
+        Text = "0:00",
+    };
+    readonly Border voiceBarFill = new()
+    {
+        Height = 3,
+        CornerRadius = new CornerRadius(1.5),
+        HorizontalAlignment = HorizontalAlignment.Left,
+        Width = 0,
+    };
+    readonly Border voiceBarTrack = new()
+    {
+        Height = 3,
+        CornerRadius = new CornerRadius(1.5),
+        Background = new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF)),
+        Width = 180,
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(14, 0, 0, 0),
+    };
+    readonly Border voicePlayerBar = new()
+    {
+        Padding = new Thickness(16, 7),
+        IsVisible = false,
+    };
+
+    readonly TextBlock loadingOlderBanner = new()
+    {
+        Text = "Загрузка старых сообщений...",
+        FontSize = 14,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        Margin = new Thickness(0, 4, 0, 6),
+        IsVisible = false,
+    };
+    readonly StackPanel messagesPanel = new() { Spacing = 0, Margin = new Thickness(12, 8, 20, 12) };
+    readonly VerticalScrollBox messagesScroll = new();
+    readonly Border messagesContainer = new()
+    {
+        CornerRadius = new CornerRadius(10),
+        ClipToBounds = true,
+    };
+
+    readonly Border composeInputPill = new()
+    {
+        CornerRadius = new CornerRadius(18),
+        Padding = new Thickness(14, 8),
+    };
+    readonly Border composeBar = new() { Padding = new Thickness(14, 8) };
+
+    readonly Grid chatsScreen = new()
+    {
+        Margin = new Thickness(14, 8),
+        RowDefinitions = new RowDefinitions("Auto,8,*"),
+        ColumnDefinitions = new ColumnDefinitions("366,10,*"),
+    };
+
+    // --- Auth Wizard ---
+    readonly Border authProxyDot = new()
+    {
+        Width = 8,
+        Height = 8,
+        CornerRadius = new CornerRadius(4),
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly TextBlock authProxyText = new()
+    {
+        FontSize = 14,
+        FontWeight = FontWeight.SemiBold,
+        Foreground = Brushes.White,
+        VerticalAlignment = VerticalAlignment.Center,
+        Text = "Прокси",
+    };
+    readonly Border authProxyChip = new()
+    {
+        CornerRadius = new CornerRadius(16),
+        Padding = new Thickness(12, 6),
+        BorderThickness = new Thickness(1),
+        HorizontalAlignment = HorizontalAlignment.Right,
+        VerticalAlignment = VerticalAlignment.Top,
+        Margin = new Thickness(0, 16, 22, 0),
+    };
+    readonly Border authEmblemCircle = new()
+    {
+        Width = 52,
+        Height = 52,
+        CornerRadius = new CornerRadius(26),
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(0, 0, 16, 0),
+        Child = CreatePaperPlaneIcon(28),
+    };
+    readonly TextBlock authStepTitle = new()
+    {
+        FontSize = 25,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+    };
+    readonly TextBlock authStepSubtitle = new()
+    {
+        FontSize = 15,
+        TextWrapping = TextWrapping.Wrap,
+    };
+    readonly TextBlock authErrorText = new()
+    {
+        FontSize = 14,
+        Foreground = new SolidColorBrush(Color.FromRgb(0xFF, 0xB4, 0xAB)),
+        TextWrapping = TextWrapping.Wrap,
+    };
+    readonly Border authErrorBanner = new()
+    {
+        Background = new SolidColorBrush(Color.FromArgb(0x55, 0xB7, 0x1C, 0x1C)),
+        BorderBrush = new SolidColorBrush(Color.FromRgb(0xEF, 0x53, 0x50)),
+        BorderThickness = new Thickness(1),
+        CornerRadius = new CornerRadius(8),
+        Padding = new Thickness(14, 9),
+        IsVisible = false,
+    };
+    readonly StackPanel authBodyPanel = new() { Spacing = 10 };
+    readonly TextBlock authTipText = new()
+    {
+        FontSize = 13,
+        TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(0, 6, 0, 0),
+    };
+    readonly Border authCard = new()
+    {
+        Width = 740,
+        CornerRadius = new CornerRadius(14),
+        Padding = new Thickness(32, 26),
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly Grid authScreen = new() { IsVisible = false };
+
+    readonly QrCodeView qrCodeView = new() { Width = 248, Height = 248 };
+    readonly TextBlock qrStatusText = new()
+    {
+        FontSize = 14,
+        TextWrapping = TextWrapping.Wrap,
+    };
+
+    // --- Android Telegram-style Settings ---
+    readonly TextBlock profileAvatarInitials = new()
+    {
+        FontSize = 26,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+        Text = "?",
+    };
+    readonly Border profileAvatarBorder = new()
+    {
+        Width = 76,
+        Height = 76,
+        CornerRadius = new CornerRadius(38),
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(0, 0, 20, 0),
+    };
+    readonly TextBlock profileNameText = new()
+    {
+        FontSize = 23,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+    };
+    readonly TextBlock profileStatusText = new()
+    {
+        FontSize = 14,
+        FontWeight = FontWeight.SemiBold,
+        Text = "в сети",
+    };
+    readonly TextBlock profileMetaText = new()
+    {
+        FontSize = 14,
+        TextWrapping = TextWrapping.Wrap,
+        Text = "",
+    };
+    readonly Border profileCard = new()
+    {
+        CornerRadius = new CornerRadius(12),
+        Padding = new Thickness(24, 18),
+        Margin = new Thickness(0, 0, 0, 14),
+    };
+    readonly StackPanel settingsItemsPanel = new() { Spacing = 6, Margin = new Thickness(0, 0, 12, 10) };
+    readonly VerticalScrollBox settingsScroll = new();
+    readonly Border settingsCard = new()
+    {
+        Width = 820,
+        CornerRadius = new CornerRadius(14),
+        Padding = new Thickness(24, 20),
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Stretch,
+    };
+    readonly Border settingsScreen = new()
+    {
+        Padding = new Thickness(20, 14),
+        IsVisible = false,
+    };
+
+    // --- Proxy Modal ---
+    readonly StackPanel proxyItemsPanel = new() { Spacing = 8 };
+    readonly TextBlock proxyStatusText = new()
+    {
+        FontSize = 14,
+        TextWrapping = TextWrapping.Wrap,
+        Text = "Укажите адрес SOCKS5 прокси для подключения к серверам Telegram.",
+    };
+    readonly Border proxyCard = new()
+    {
+        Width = 660,
+        CornerRadius = new CornerRadius(14),
+        Padding = new Thickness(28, 22),
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly Border proxyOverlay = new()
+    {
+        Background = new SolidColorBrush(Color.FromArgb(0xDC, 0x05, 0x09, 0x0E)),
+        IsVisible = false,
+    };
+
+    readonly Border topBar = new() { Padding = new Thickness(20, 9) };
+    readonly Border footer = new() { Padding = new Thickness(20, 8) };
+    readonly ButtonLegend footerLegend = new()
+    {
+        GlyphSize = 21,
+        FontSize = 15,
+        Foreground = Brushes.Gainsboro,
+        Text = "",
+    };
+
+    readonly Grid mainGrid = new() { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
+
+    // --- Toast Notification ---
+    readonly Border toastAccentBar = new()
+    {
+        Width = 4,
+        CornerRadius = new CornerRadius(2),
+        Margin = new Thickness(0, 2, 10, 2),
+    };
+    readonly TextBlock toastTitleText = new()
+    {
+        FontSize = 14,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+        TextTrimming = TextTrimming.CharacterEllipsis,
+    };
+    readonly TextBlock toastBodyText = new()
+    {
+        FontSize = 13,
+        Foreground = Brushes.Gainsboro,
+        TextWrapping = TextWrapping.Wrap,
+        MaxLines = 2,
+    };
+    readonly Border toastOverlay = new()
+    {
+        MaxWidth = 360,
+        CornerRadius = new CornerRadius(10),
+        Padding = new Thickness(12, 9),
+        Margin = new Thickness(0, 56, 20, 0),
+        HorizontalAlignment = HorizontalAlignment.Right,
+        VerticalAlignment = VerticalAlignment.Top,
+        IsHitTestVisible = false,
+        IsVisible = false,
+    };
+
+    // --- Action / Forward Picker Modal ---
+    readonly TextBlock actionModalTitle = new()
+    {
+        FontSize = 21,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+    };
+    readonly TextBlock actionModalSubtitle = new()
+    {
+        FontSize = 13,
+        TextWrapping = TextWrapping.Wrap,
+        MaxLines = 2,
+    };
+    readonly StackPanel actionItemsPanel = new() { Spacing = 7, Margin = new Thickness(0, 0, 10, 4) };
+    readonly VerticalScrollBox actionModalScroll = new();
+    readonly Border actionCard = new()
+    {
+        Width = 540,
+        MaxHeight = 520,
+        CornerRadius = new CornerRadius(14),
+        Padding = new Thickness(24, 20),
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly Border actionOverlay = new()
+    {
+        Background = new SolidColorBrush(Color.FromArgb(0xDC, 0x05, 0x09, 0x0E)),
+        IsVisible = false,
+    };
+
+    // --- Peer / Chat Profile Modal ---
+    readonly TextBlock peerAvatarInitials = new()
+    {
+        FontSize = 26,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+        Text = "?",
+    };
+    readonly Border peerAvatarBorder = new()
+    {
+        Width = 76,
+        Height = 76,
+        CornerRadius = new CornerRadius(38),
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(0, 0, 18, 0),
+    };
+    readonly TextBlock peerTitleText = new()
+    {
+        FontSize = 22,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+        TextWrapping = TextWrapping.Wrap,
+    };
+    readonly TextBlock peerSubtitleText = new()
+    {
+        FontSize = 14,
+        FontWeight = FontWeight.SemiBold,
+    };
+    readonly TextBlock peerMetaText = new()
+    {
+        FontSize = 13,
+        TextWrapping = TextWrapping.Wrap,
+    };
+    readonly TextBlock peerBioText = new()
+    {
+        FontSize = 14,
+        Foreground = Brushes.Gainsboro,
+        TextWrapping = TextWrapping.Wrap,
+    };
+    readonly Border peerBioBorder = new()
+    {
+        CornerRadius = new CornerRadius(8),
+        Padding = new Thickness(14, 10),
+        IsVisible = false,
+    };
+    readonly StackPanel peerActionsPanel = new() { Spacing = 8 };
+    readonly Border profileModalCard = new()
+    {
+        Width = 620,
+        CornerRadius = new CornerRadius(14),
+        Padding = new Thickness(26, 22),
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly Border profileOverlay = new()
+    {
+        Background = new SolidColorBrush(Color.FromArgb(0xDC, 0x05, 0x09, 0x0E)),
+        IsVisible = false,
+    };
+
+    readonly PhotoViewerOverlay photoViewer = new();
+    readonly MediaPlayerOverlay mediaPlayerOverlay = new();
+    readonly OnScreenKeyboard keyboard = new();
+
+    void InitializeLayout()
+    {
+        searchBadge.Child = searchBadgeText;
+
+        Control lbHint = ButtonGlyph.Make(GamePadButton.LeftShoulder, 22);
+        lbHint.Margin = new Thickness(0, 0, 8, 0);
+        lbHint.VerticalAlignment = VerticalAlignment.Center;
+
+        Control rbHint = ButtonGlyph.Make(GamePadButton.RightShoulder, 22);
+        rbHint.Margin = new Thickness(8, 0, 0, 0);
+        rbHint.VerticalAlignment = VerticalAlignment.Center;
+
+        foldersScroll.Content = foldersPanel;
+        var foldersDock = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(lbHint, Dock.Left);
+        DockPanel.SetDock(rbHint, Dock.Right);
+        foldersDock.Children.Add(lbHint);
+        foldersDock.Children.Add(rbHint);
+        foldersDock.Children.Add(foldersScroll);
+        foldersBar.Child = foldersDock;
+
+        var leftGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,*") };
+        var listHolder = new Border { Padding = new Thickness(6), Child = chatListGrid };
+        Grid.SetRow(chatsFocusBar, 0);
+        Grid.SetRow(listHolder, 1);
+        leftGrid.Children.Add(chatsFocusBar);
+        leftGrid.Children.Add(listHolder);
+        chatsContainer.Child = leftGrid;
+
+        messagesScroll.Content = messagesPanel;
+
+        Control startGlyph = ButtonGlyph.Make(GamePadButton.Start, 18);
+        startGlyph.VerticalAlignment = VerticalAlignment.Center;
+        composeInputPill.Child = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children =
+            {
+                startGlyph,
+                new TextBlock
+                {
+                    Text = "Написать сообщение...",
+                    FontSize = 15,
+                    Foreground = Brushes.Gainsboro,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            },
+        };
+        composeBar.Child = composeInputPill;
+
+        voiceBarTrack.Child = voiceBarFill;
+        var voiceDot = new Border
+        {
+            Width = 10,
+            Height = 10,
+            CornerRadius = new CornerRadius(5),
+            Background = AppTheme.Current.Accent,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 10, 0),
+        };
+        var voiceDock = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(voiceDot, Dock.Left);
+        DockPanel.SetDock(voiceBarTime, Dock.Right);
+        DockPanel.SetDock(voiceBarTrack, Dock.Right);
+        voiceDock.Children.Add(voiceDot);
+        voiceDock.Children.Add(voiceBarTime);
+        voiceDock.Children.Add(voiceBarTrack);
+        voiceDock.Children.Add(voiceBarTitle);
+        voicePlayerBar.Child = voiceDock;
+
+        chatHeaderAvatar.Child = chatHeaderInitials;
+        var chatHeaderText = new StackPanel
+        {
+            Spacing = 1,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { chatHeaderTitle, chatHeaderSubtitle },
+        };
+        var chatHeaderRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        Grid.SetColumn(chatHeaderAvatar, 0);
+        Grid.SetColumn(chatHeaderText, 1);
+        chatHeaderRow.Children.Add(chatHeaderAvatar);
+        chatHeaderRow.Children.Add(chatHeaderText);
+        chatHeaderBorder.Child = chatHeaderRow;
+
+        var pinnedGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        var pinnedStack = new StackPanel
+        {
+            Spacing = 1,
+            Children = { pinnedBarLabel, pinnedBarText },
+        };
+        Grid.SetColumn(pinnedAccentBar, 0);
+        Grid.SetColumn(pinnedStack, 1);
+        pinnedGrid.Children.Add(pinnedAccentBar);
+        pinnedGrid.Children.Add(pinnedStack);
+        pinnedBar.Child = pinnedGrid;
+
+        var rightGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,*,Auto") };
+        Grid.SetRow(messagesFocusBar, 0);
+        Grid.SetRow(chatHeaderBorder, 1);
+        Grid.SetRow(pinnedBar, 2);
+        Grid.SetRow(voicePlayerBar, 3);
+        Grid.SetRow(messagesScroll, 4);
+        Grid.SetRow(composeBar, 5);
+        rightGrid.Children.Add(messagesFocusBar);
+        rightGrid.Children.Add(chatHeaderBorder);
+        rightGrid.Children.Add(pinnedBar);
+        rightGrid.Children.Add(voicePlayerBar);
+        rightGrid.Children.Add(messagesScroll);
+        rightGrid.Children.Add(composeBar);
+        messagesContainer.Child = rightGrid;
+
+        Grid.SetRow(foldersBar, 0);
+        Grid.SetColumn(foldersBar, 0);
+        Grid.SetColumnSpan(foldersBar, 3);
+        Grid.SetRow(chatsContainer, 2);
+        Grid.SetColumn(chatsContainer, 0);
+        Grid.SetRow(messagesContainer, 2);
+        Grid.SetColumn(messagesContainer, 2);
+        chatsScreen.Children.Add(foldersBar);
+        chatsScreen.Children.Add(chatsContainer);
+        chatsScreen.Children.Add(messagesContainer);
+
+        // Build Auth Wizard screen
+        Control proxyBtnGlyph = ButtonGlyph.Make(GamePadButton.Y, 18);
+        proxyBtnGlyph.VerticalAlignment = VerticalAlignment.Center;
+        authProxyChip.Child = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { proxyBtnGlyph, authProxyDot, authProxyText },
+        };
+
+        authErrorBanner.Child = authErrorText;
+        var authHeaderRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        var authHeaderStack = new StackPanel
+        {
+            Spacing = 3,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { authStepTitle, authStepSubtitle },
+        };
+        Grid.SetColumn(authEmblemCircle, 0);
+        Grid.SetColumn(authHeaderStack, 1);
+        authHeaderRow.Children.Add(authEmblemCircle);
+        authHeaderRow.Children.Add(authHeaderStack);
+
+        authCard.Child = new StackPanel
+        {
+            Spacing = 16,
+            Children = { authHeaderRow, authErrorBanner, authBodyPanel, authTipText },
+        };
+
+        authScreen.Children.Add(authCard);
+        authScreen.Children.Add(authProxyChip);
+
+        // Build Android-style Settings screen
+        profileAvatarBorder.Child = profileAvatarInitials;
+        var profileTextStack = new StackPanel
+        {
+            Spacing = 3,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { profileNameText, profileStatusText, profileMetaText },
+        };
+        var profileRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        Grid.SetColumn(profileAvatarBorder, 0);
+        Grid.SetColumn(profileTextStack, 1);
+        profileRow.Children.Add(profileAvatarBorder);
+        profileRow.Children.Add(profileTextStack);
+        profileCard.Child = profileRow;
+
+        settingsScroll.Content = settingsItemsPanel;
+        var settingsGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,*") };
+        Grid.SetRow(profileCard, 0);
+        Grid.SetRow(settingsScroll, 1);
+        settingsGrid.Children.Add(profileCard);
+        settingsGrid.Children.Add(settingsScroll);
+        settingsCard.Child = settingsGrid;
+        settingsScreen.Child = settingsCard;
+
+        // Build Proxy Modal
+        proxyCard.Child = new StackPanel
+        {
+            Spacing = 12,
+            Children =
+            {
+                new TextBlock
+                {
+                    Text = "Настройки прокси (SOCKS5)",
+                    FontSize = 22,
+                    FontWeight = FontWeight.Bold,
+                    Foreground = Brushes.White,
+                },
+                proxyStatusText,
+                proxyItemsPanel,
+                new ButtonLegend
+                {
+                    GlyphSize = 20,
+                    FontSize = 15,
+                    Foreground = Brushes.Gainsboro,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 6, 0, 0),
+                    Text = "A Выбрать   B Закрыть",
+                },
+            },
+        };
+        proxyOverlay.Child = proxyCard;
+
+        topBar.Child = new DockPanel
+        {
+            LastChildFill = false,
+            Children = { appIconCircle, appTitleText, statusDot, searchBadge, statusText },
+        };
+        DockPanel.SetDock(statusText, Dock.Right);
+
+        footer.Child = footerLegend;
+
+        Grid.SetRow(topBar, 0);
+        Grid.SetRow(authScreen, 1);
+        Grid.SetRow(chatsScreen, 1);
+        Grid.SetRow(settingsScreen, 1);
+        Grid.SetRow(footer, 2);
+        mainGrid.Children.Add(topBar);
+        mainGrid.Children.Add(authScreen);
+        mainGrid.Children.Add(chatsScreen);
+        mainGrid.Children.Add(settingsScreen);
+        mainGrid.Children.Add(footer);
+
+        // Build Toast Notification
+        var toastGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        var toastStack = new StackPanel { Spacing = 2, Children = { toastTitleText, toastBodyText } };
+        Grid.SetColumn(toastAccentBar, 0);
+        Grid.SetColumn(toastStack, 1);
+        toastGrid.Children.Add(toastAccentBar);
+        toastGrid.Children.Add(toastStack);
+        toastOverlay.Child = toastGrid;
+
+        // Build Action / Forward Picker Modal
+        actionModalScroll.Content = actionItemsPanel;
+        var actionHeader = new StackPanel
+        {
+            Spacing = 3,
+            Margin = new Thickness(0, 0, 0, 10),
+            Children = { actionModalTitle, actionModalSubtitle },
+        };
+        var actionFooter = new ButtonLegend
+        {
+            GlyphSize = 20,
+            FontSize = 14,
+            Foreground = Brushes.Gainsboro,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 10, 0, 0),
+            Text = "A Выбрать   B Закрыть",
+        };
+        var actionLayout = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
+        Grid.SetRow(actionHeader, 0);
+        Grid.SetRow(actionModalScroll, 1);
+        Grid.SetRow(actionFooter, 2);
+        actionLayout.Children.Add(actionHeader);
+        actionLayout.Children.Add(actionModalScroll);
+        actionLayout.Children.Add(actionFooter);
+        actionCard.Child = actionLayout;
+        actionOverlay.Child = actionCard;
+
+        // Build Peer / Chat Profile Modal
+        peerAvatarBorder.Child = peerAvatarInitials;
+        var peerHeroText = new StackPanel
+        {
+            Spacing = 3,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { peerTitleText, peerSubtitleText, peerMetaText },
+        };
+        var peerHero = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        Grid.SetColumn(peerAvatarBorder, 0);
+        Grid.SetColumn(peerHeroText, 1);
+        peerHero.Children.Add(peerAvatarBorder);
+        peerHero.Children.Add(peerHeroText);
+        peerBioBorder.Child = peerBioText;
+        profileModalCard.Child = new StackPanel
+        {
+            Spacing = 14,
+            Children =
+            {
+                peerHero,
+                peerBioBorder,
+                peerActionsPanel,
+                new ButtonLegend
+                {
+                    GlyphSize = 20,
+                    FontSize = 14,
+                    Foreground = Brushes.Gainsboro,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Text = "A Выбрать   B Закрыть",
+                },
+            },
+        };
+        profileOverlay.Child = profileModalCard;
+
+        var overlayRoot = new Grid();
+        overlayRoot.Children.Add(mainGrid);
+        overlayRoot.Children.Add(toastOverlay);
+        overlayRoot.Children.Add(proxyOverlay);
+        overlayRoot.Children.Add(actionOverlay);
+        overlayRoot.Children.Add(profileOverlay);
+        overlayRoot.Children.Add(keyboard);
+        overlayRoot.Children.Add(photoViewer);
+        overlayRoot.Children.Add(mediaPlayerOverlay);
+
+        Content = overlayRoot;
+        ApplyThemeToLayout();
+    }
+
+    static Control CreatePaperPlaneIcon(double size) => new Path
+    {
+        Data = StreamGeometry.Parse("M 4 11 L 19 4 L 15.5 18.5 L 10.5 13.5 L 8 16.5 L 8.2 12.2 L 15.2 6.8 L 7.5 11.2 Z"),
+        Fill = Brushes.White,
+        Width = size,
+        Height = size,
+        Stretch = Stretch.Uniform,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+
+    void ApplyThemeToLayout()
+    {
+        ThemePalette p = AppTheme.Current;
+
+        mainGrid.Background = p.BgRoot;
+        topBar.Background = p.BgHeader;
+        appIconCircle.Background = p.Accent;
+        authEmblemCircle.Background = p.Accent;
+        footer.Background = p.BgPanel;
+        foldersBar.Background = p.BgPanel;
+        chatsContainer.Background = p.BgPanel;
+        messagesContainer.Background = p.BgChat;
+        chatHeaderBorder.Background = p.BgHeader;
+        voicePlayerBar.Background = p.BgSelectedUnfocused;
+        voiceBarFill.Background = p.Accent;
+        composeBar.Background = p.BgHeader;
+        composeInputPill.Background = p.BgRoot;
+
+        authScreen.Background = p.BgRoot;
+        authCard.Background = p.BgPanel;
+        authProxyChip.Background = p.BgHeader;
+        authProxyChip.BorderBrush = p.BorderSubtle;
+        authStepSubtitle.Foreground = p.TextMuted;
+        authTipText.Foreground = p.TextMuted;
+        qrStatusText.Foreground = p.TextMuted;
+
+        settingsScreen.Background = p.BgRoot;
+        settingsCard.Background = p.BgPanel;
+        profileCard.Background = p.BgHeader;
+        profileStatusText.Foreground = p.Accent;
+        profileMetaText.Foreground = p.TextMuted;
+
+        proxyCard.Background = p.BgPanel;
+        proxyStatusText.Foreground = p.TextMuted;
+
+        pinnedBar.Background = p.BgPanel;
+        pinnedAccentBar.Background = p.Accent;
+        pinnedBarLabel.Foreground = p.Accent;
+
+        toastOverlay.Background = p.BgHeader;
+        toastOverlay.BorderBrush = p.BorderSubtle;
+        toastOverlay.BorderThickness = new Thickness(1);
+        toastAccentBar.Background = p.Accent;
+
+        actionCard.Background = p.BgPanel;
+        actionModalSubtitle.Foreground = p.TextMuted;
+
+        profileModalCard.Background = p.BgPanel;
+        peerSubtitleText.Foreground = p.Accent;
+        peerMetaText.Foreground = p.TextMuted;
+        peerBioBorder.Background = p.FieldBg;
+
+        searchBadge.Background = p.Accent;
+        statusText.Foreground = p.TextMuted;
+        voiceBarTime.Foreground = p.TextMuted;
+        chatHeaderSubtitle.Foreground = p.TextMuted;
+        loadingOlderBanner.Foreground = p.TextMuted;
+
+        chatHeaderTitle.FontSize = AppTheme.Fs(20);
+        chatHeaderSubtitle.FontSize = AppTheme.Fs(14);
+    }
+}

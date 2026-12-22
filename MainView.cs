@@ -1,0 +1,3689 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Adk360.Controls;
+using Adk360.Input;
+using Adk360.Platform;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
+
+namespace X360Gram;
+
+sealed partial class MainView : UserControl
+{
+    enum ScreenMode { Auth, Chats, Settings }
+    enum AuthStep { ApiKeys, Method, QrCode, Phone, Code, Password2FA }
+
+    const int MaxCachedAvatarBitmaps = 40;
+    const int MaxCachedPhotoBitmaps = 10;
+    const int HistoryPageSize = 25;
+    const int MaxLoadedMessages = 75;
+
+    static readonly StreamGeometry PlayTriangleGeometry = StreamGeometry.Parse("M 0 0 L 12 7 L 0 14 Z");
+    static readonly IBrush OnlineDotBrush = new SolidColorBrush(Color.FromRgb(0x2E, 0xCC, 0x71));
+    static readonly IBrush MutedFolderBadgeBrush = new SolidColorBrush(Color.FromRgb(0x3A, 0x4A, 0x5A));
+    static readonly IBrush OverlayScrimBrush = new SolidColorBrush(Color.FromArgb(0xA8, 0x0B, 0x12, 0x1B));
+    static readonly IBrush DurationPillBrush = new SolidColorBrush(Color.FromArgb(0xB8, 0x0B, 0x12, 0x1B));
+    static readonly IBrush DangerBgBrush = new SolidColorBrush(Color.FromArgb(0x40, 0xC6, 0x28, 0x28));
+    static readonly IBrush DangerTextBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0x8A, 0x80));
+
+    static readonly string[] RuMonths =
+    {
+        "января", "февраля", "марта", "апреля", "мая", "июня",
+        "июля", "августа", "сентября", "октября", "ноября", "декабря",
+    };
+
+    sealed class MenuRowEntry
+    {
+        public string Label { get; }
+        public string Placeholder { get; }
+        public bool IsSecret { get; }
+        public bool IsAction { get; }
+        public bool IsPrimary { get; }
+        public bool IsDanger { get; }
+        public bool IsReadOnlyInfo { get; }
+        public Func<string> ValueGetter { get; }
+        public Action<string> ValueSetter { get; }
+        public Func<Task>? Callback { get; }
+        public Border RowBorder { get; set; } = new();
+
+        public MenuRowEntry(string label, string placeholder, bool isSecret, Func<string> getter, Action<string> setter)
+        {
+            Label = label;
+            Placeholder = placeholder;
+            IsSecret = isSecret;
+            ValueGetter = getter;
+            ValueSetter = setter;
+        }
+
+        public MenuRowEntry(string label, Func<string> valueGetter, Func<Task> callback, bool isDanger = false)
+        {
+            Label = label;
+            Placeholder = "";
+            IsReadOnlyInfo = true;
+            IsDanger = isDanger;
+            ValueGetter = valueGetter;
+            ValueSetter = _ => { };
+            Callback = callback;
+        }
+
+        public MenuRowEntry(string label, bool isPrimary, Func<Task> callback, bool isDanger = false)
+        {
+            Label = label;
+            Placeholder = "";
+            IsAction = true;
+            IsPrimary = isPrimary;
+            IsDanger = isDanger;
+            ValueGetter = () => "";
+            ValueSetter = _ => { };
+            Callback = callback;
+        }
+    }
+
+    sealed class VoiceBubbleUi
+    {
+        public long DocumentId { get; init; }
+        public required WaveformView Waveform { get; init; }
+        public required Control PlayIcon { get; init; }
+        public required Control PauseIcon { get; init; }
+    }
+
+    readonly TelegramService service = new();
+    readonly List<ChatItem> allChats = new();
+    readonly List<ChatItem> chats = new();
+    readonly List<ChatFolder> folders = new();
+    readonly List<Border> folderTabs = new();
+    readonly Dictionary<int, int> folderUnreadCounts = new();
+    readonly List<MessageItem> loadedMessages = new();
+    readonly List<Border> messageBubbleBorders = new();
+    readonly List<bool> messageBubbleIsSticker = new();
+
+    readonly List<MenuRowEntry> authEntries = new();
+    readonly List<MenuRowEntry> settingsEntries = new();
+    readonly List<MenuRowEntry> proxyEntries = new();
+    readonly List<MenuRowEntry> actionEntries = new();
+    readonly List<MenuRowEntry> profileEntries = new();
+
+    readonly Dictionary<long, Bitmap> avatarBitmaps = new();
+    readonly LinkedList<long> avatarBitmapOrder = new();
+    readonly HashSet<long> avatarsInFlight = new();
+    readonly Dictionary<long, List<(Border Avatar, TextBlock Initials)>> senderAvatarTargets = new();
+
+    readonly Dictionary<long, Bitmap> photoThumbBitmaps = new();
+    readonly LinkedList<long> photoThumbOrder = new();
+    readonly Dictionary<long, (Image Img, TextBlock? Status)> photoTargets = new();
+    readonly Dictionary<long, (Image Img, TextBlock? Status)> docThumbTargets = new();
+    readonly HashSet<long> photosInFlight = new();
+    readonly HashSet<long> docThumbsInFlight = new();
+
+    readonly Dictionary<long, VoiceBubbleUi> voiceBubbleUis = new();
+    readonly DispatcherTimer voiceProgressTimer;
+    readonly DispatcherTimer toastTimer;
+    readonly DispatcherTimer typingTimer;
+
+    readonly ChatTileTemplate chatTileTemplate;
+
+    MediaPlayer? inlineVoicePlayer;
+    long activeVoiceDocId;
+    long loadingVoiceDocId;
+
+    CancellationTokenSource? avatarLoadCts;
+    CancellationTokenSource? photoLoadCts;
+    CancellationTokenSource? qrCts;
+    TopLevel? attachedTopLevel;
+
+    ScreenMode currentScreen = ScreenMode.Auth;
+    AuthStep authStep = AuthStep.ApiKeys;
+    int selectedAuthIndex;
+    int selectedSettingsIndex;
+    int selectedProxyIndex;
+    int selectedActionIndex;
+    int selectedProfileIndex;
+    string pendingCode = "";
+    string pendingPassword = "";
+
+    string draftProxyUrl = "";
+    string draftProxyUser = "";
+    string draftProxyPass = "";
+
+    long activeChatId;
+    bool activeChatIsGroup;
+    string baseChatSubtitle = "";
+    string searchQuery = "";
+    int selectedFolderIndex;
+    int selectedChatIndex;
+    int selectedMessageIndex = -1;
+    int oldestLoadedMessageId;
+    bool hasMoreHistory;
+    bool isLoadingOlderMessages;
+    bool focusOnMessages;
+    bool isBusy;
+
+    List<MessageItem> viewerPhotos = new();
+    int viewerPhotoIndex;
+    Bitmap? viewerFullBitmap;
+
+    int lastLeftStickDirY;
+    int lastLeftStickDirX;
+    long nextLeftStickRepeatMs;
+
+    public MainView(double seconds)
+    {
+        Focusable = true;
+        TileGrid.AheadLines = 3;
+        TileGrid.KeepDistance = 16;
+        AppTheme.Apply(service.Config.Theme, service.Config.FontScale);
+
+        voiceProgressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+        voiceProgressTimer.Tick += (_, _) => UpdateVoiceProgress();
+
+        toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        toastTimer.Tick += (_, _) =>
+        {
+            toastTimer.Stop();
+            toastOverlay.IsVisible = false;
+        };
+
+        typingTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        typingTimer.Tick += (_, _) =>
+        {
+            typingTimer.Stop();
+            chatHeaderSubtitle.Text = baseChatSubtitle;
+            chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
+        };
+
+        chatTileTemplate = new ChatTileTemplate(GetCachedAvatarBitmap, ParseBrush);
+        InitializeLayout();
+
+        chatListGrid.TileTemplate = chatTileTemplate;
+        chatListGrid.TileKey = item => ((ChatItem)item).Id.ToString();
+        chatListGrid.SelectionChanged += OnChatSelectionChanged;
+        chatListGrid.ItemInvoked += (_, _) =>
+        {
+            _ = OpenSelectedChatAsync();
+            SetFocusOnMessages(true);
+        };
+        chatListGrid.EdgeReached += (_, e) =>
+        {
+            if (e.Edge == Edge.Right)
+            {
+                SetFocusOnMessages(true);
+                e.Handled = true;
+            }
+        };
+
+        service.IncomingMessage += OnServiceIncomingMessage;
+        service.TypingStatusChanged += OnServiceTypingChanged;
+        service.UserStatusChanged += OnServiceUserStatusChanged;
+
+        AttachedToVisualTree += OnAttached;
+        DetachedFromVisualTree += OnDetached;
+
+        if (service.HasCredentials() && service.HasSessionFile())
+        {
+            SwitchScreen(ScreenMode.Chats);
+            _ = LoadChatsAsync();
+        }
+        else
+        {
+            ShowAuth(service.HasCredentials() ? AuthStep.Method : AuthStep.ApiKeys);
+        }
+
+        Dispatcher.UIThread.Post(SplashScreen.Dismiss, DispatcherPriority.Background);
+
+        if (seconds > 0)
+        {
+            DispatcherTimer.RunOnce(() =>
+            {
+                Console.WriteLine($"X360Gram: {XboxApp.Frames} frames, {XboxApp.Presented} presented, state={service.State}");
+                XboxApp.Exit();
+            }, TimeSpan.FromSeconds(seconds));
+        }
+    }
+
+    Bitmap? GetCachedAvatarBitmap(long peerId) =>
+        avatarBitmaps.TryGetValue(peerId, out Bitmap? bmp) ? bmp : null;
+
+    void OnAttached(object? sender, VisualTreeAttachmentEventArgs e)
+    {
+        attachedTopLevel = TopLevel.GetTopLevel(this);
+        if (attachedTopLevel is not null)
+        {
+            attachedTopLevel.AddHandler(GamePad.ButtonDownEvent, OnGamePadButtonDown, handledEventsToo: false);
+            attachedTopLevel.AddHandler(GamePad.ThumbStickMovedEvent, OnThumbStickMoved, handledEventsToo: false);
+        }
+        RestoreFocus();
+    }
+
+    void OnDetached(object? sender, VisualTreeAttachmentEventArgs e)
+    {
+        avatarLoadCts?.Cancel();
+        photoLoadCts?.Cancel();
+        qrCts?.Cancel();
+        toastTimer.Stop();
+        typingTimer.Stop();
+        StopVoicePlayback();
+        mediaPlayerOverlay.Close();
+
+        if (attachedTopLevel is not null)
+        {
+            attachedTopLevel.RemoveHandler(GamePad.ButtonDownEvent, OnGamePadButtonDown);
+            attachedTopLevel.RemoveHandler(GamePad.ThumbStickMovedEvent, OnThumbStickMoved);
+            attachedTopLevel = null;
+        }
+    }
+
+    void SwitchScreen(ScreenMode mode)
+    {
+        currentScreen = mode;
+        authScreen.IsVisible = mode == ScreenMode.Auth;
+        chatsScreen.IsVisible = mode == ScreenMode.Chats;
+        settingsScreen.IsVisible = mode == ScreenMode.Settings;
+        UpdateStatusBadge();
+        UpdateFooterLegend();
+        RestoreFocus();
+    }
+
+    void RestoreFocus()
+    {
+        if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !photoViewer.IsOpen && !mediaPlayerOverlay.IsOpen && !focusOnMessages)
+            FocusHelper.Focus(chatListGrid);
+        else
+            FocusHelper.Focus(this);
+    }
+
+    void SetFocusOnMessages(bool onMessages)
+    {
+        focusOnMessages = onMessages;
+        if (onMessages && loadedMessages.Count > 0 && (selectedMessageIndex < 0 || selectedMessageIndex >= loadedMessages.Count))
+            selectedMessageIndex = loadedMessages.Count - 1;
+
+        UpdatePanelFocus();
+        HighlightSelectedMessage();
+        UpdateFooterLegend();
+        RestoreFocus();
+    }
+
+    void UpdateFooterLegend()
+    {
+        if (proxyOverlay.IsVisible || actionOverlay.IsVisible || profileOverlay.IsVisible)
+        {
+            footerLegend.Text = "A Выбрать   B Закрыть";
+            return;
+        }
+
+        if (currentScreen == ScreenMode.Auth)
+        {
+            footerLegend.Text = authStep == AuthStep.QrCode
+                ? "Y Прокси   B Назад   BACK START Выход"
+                : "A Выбрать   Y Прокси   B Назад   BACK START Выход";
+            return;
+        }
+
+        if (currentScreen == ScreenMode.Settings)
+        {
+            footerLegend.Text = "A Выбрать   B К чатам   BACK START Выход";
+            return;
+        }
+
+        if (!focusOnMessages)
+        {
+            footerLegend.Text = string.IsNullOrEmpty(searchQuery)
+                ? "A Открыть   LB RB Папки   BACK Поиск   START Написать   X Настройки   Y Обновить"
+                : "A Открыть   B Сброс поиска   LB RB Папки   X Настройки   Y Обновить";
+            return;
+        }
+
+        string aAction = "Ответить";
+        if (selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count)
+        {
+            MessageItem sel = loadedMessages[selectedMessageIndex];
+            aAction = sel.MediaKind switch
+            {
+                MediaKind.Photo => "Открыть фото",
+                MediaKind.Voice or MediaKind.Audio =>
+                    activeVoiceDocId == sel.DocumentId && inlineVoicePlayer?.State == MediaState.Playing
+                        ? "Пауза"
+                        : "Слушать",
+                MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => "Смотреть",
+                _ => "Ответить",
+            };
+        }
+
+        footerLegend.Text = $"A {aAction}   Y Действия   START Написать   B К чатам   X Настройки";
+    }
+
+    void UpdateAuthProxyChip()
+    {
+        if (service.IsUsingProxy)
+        {
+            authProxyDot.Background = OnlineDotBrush;
+            authProxyText.Text = service.ProxyLabel;
+        }
+        else
+        {
+            authProxyDot.Background = AppTheme.Current.TextMuted;
+            authProxyText.Text = "Прокси";
+        }
+    }
+
+    // ==================== AUTH WIZARD ====================
+
+    void ShowAuth(AuthStep step, string? error = null)
+    {
+        qrCts?.Cancel();
+        qrCts?.Dispose();
+        qrCts = null;
+
+        authStep = step;
+        selectedAuthIndex = 0;
+        authEntries.Clear();
+        authBodyPanel.Children.Clear();
+        UpdateAuthProxyChip();
+        SetAuthError(error);
+
+        switch (step)
+        {
+            case AuthStep.ApiKeys:
+                authStepTitle.Text = "Добро пожаловать в X360Gram";
+                authStepSubtitle.Text = "Шаг 1 · Введите ключи приложения с my.telegram.org";
+                authTipText.Text = "Вы также можете вставить apiId и apiHash напрямую в файл telegram.json рядом с default.xex.";
+                authEntries.Add(new MenuRowEntry("API ID", "например 12345678", false, () => service.Config.ApiId, v => service.Config.ApiId = v));
+                authEntries.Add(new MenuRowEntry("API Hash", "32-символьный hex-ключ", false, () => service.Config.ApiHash, v => service.Config.ApiHash = v));
+                authEntries.Add(new MenuRowEntry("Продолжить", true, () =>
+                {
+                    if (!service.HasCredentials())
+                    {
+                        SetAuthError("Заполните оба поля: API ID и API Hash.");
+                        return Task.CompletedTask;
+                    }
+                    service.SaveConfig(service.Config, resetClient: false);
+                    ShowAuth(AuthStep.Method);
+                    return Task.CompletedTask;
+                }));
+                RenderMenuList(authBodyPanel, authEntries, selectedAuthIndex);
+                break;
+
+            case AuthStep.Method:
+                authStepTitle.Text = "Вход в аккаунт";
+                authStepSubtitle.Text = "Шаг 2 · Выберите удобный способ авторизации";
+                authTipText.Text = "Ключи и прокси сохраняются в telegram.json — при следующем запуске вход произойдёт автоматически.";
+                authEntries.Add(new MenuRowEntry("Войти по QR-коду", true, () =>
+                {
+                    ShowAuth(AuthStep.QrCode);
+                    _ = RunQrAuthAsync();
+                    return Task.CompletedTask;
+                }));
+                authEntries.Add(new MenuRowEntry("Войти по номеру телефона", false, () =>
+                {
+                    ShowAuth(AuthStep.Phone);
+                    return Task.CompletedTask;
+                }));
+                authEntries.Add(new MenuRowEntry("Изменить ключи API", false, () =>
+                {
+                    ShowAuth(AuthStep.ApiKeys);
+                    return Task.CompletedTask;
+                }));
+                RenderMenuList(authBodyPanel, authEntries, selectedAuthIndex);
+                break;
+
+            case AuthStep.QrCode:
+                authStepTitle.Text = "Вход по QR-коду";
+                authStepSubtitle.Text = "Отсканируйте код камерой приложения Telegram на телефоне";
+                authTipText.Text = "Если QR-код не грузится, проверьте прокси кнопкой Y в правом верхнем углу.";
+                RenderQrAuthContent();
+                break;
+
+            case AuthStep.Phone:
+                authStepTitle.Text = "Вход по номеру телефона";
+                authStepSubtitle.Text = "Укажите номер в международном формате, например +79001234567";
+                authTipText.Text = "На этот номер Telegram отправит код подтверждения.";
+                authEntries.Add(new MenuRowEntry("Номер телефона", "+79001234567", false, () => service.Config.Phone, v => service.Config.Phone = v));
+                authEntries.Add(new MenuRowEntry("Получить код", true, StartPhoneStepAsync));
+                authEntries.Add(new MenuRowEntry("Назад", false, () =>
+                {
+                    ShowAuth(AuthStep.Method);
+                    return Task.CompletedTask;
+                }));
+                RenderMenuList(authBodyPanel, authEntries, selectedAuthIndex);
+                break;
+
+            case AuthStep.Code:
+                authStepTitle.Text = "Ожидание кода подтверждения";
+                authStepSubtitle.Text = $"Код отправлен в Telegram (или SMS) на {service.Config.Phone}";
+                authTipText.Text = "Введите код из сообщения Telegram и нажмите «Подтвердить».";
+                pendingCode = "";
+                authEntries.Add(new MenuRowEntry("Код подтверждения", "например 12345", false, () => pendingCode, v => pendingCode = v));
+                authEntries.Add(new MenuRowEntry("Подтвердить", true, SubmitCodeStepAsync));
+                authEntries.Add(new MenuRowEntry("Изменить номер", false, () =>
+                {
+                    ShowAuth(AuthStep.Phone);
+                    return Task.CompletedTask;
+                }));
+                RenderMenuList(authBodyPanel, authEntries, selectedAuthIndex);
+                break;
+
+            case AuthStep.Password2FA:
+                authStepTitle.Text = "Двухфакторная защита (2FA)";
+                authStepSubtitle.Text = "На аккаунте включён облачный пароль Telegram";
+                authTipText.Text = "Пароль не сохраняется в telegram.json — нужен только один раз для входа.";
+                pendingPassword = "";
+                authEntries.Add(new MenuRowEntry("Облачный пароль", "введите пароль 2FA", true, () => pendingPassword, v => pendingPassword = v));
+                authEntries.Add(new MenuRowEntry("Войти", true, SubmitPasswordStepAsync));
+                authEntries.Add(new MenuRowEntry("Назад к способу входа", false, () =>
+                {
+                    ShowAuth(AuthStep.Method);
+                    return Task.CompletedTask;
+                }));
+                RenderMenuList(authBodyPanel, authEntries, selectedAuthIndex);
+                break;
+        }
+
+        SwitchScreen(ScreenMode.Auth);
+    }
+
+    void SetAuthError(string? error)
+    {
+        if (string.IsNullOrWhiteSpace(error))
+        {
+            authErrorBanner.IsVisible = false;
+            authErrorText.Text = "";
+        }
+        else
+        {
+            authErrorText.Text = TextSanitizer.Clean(error);
+            authErrorBanner.IsVisible = true;
+        }
+    }
+
+    void RenderQrAuthContent()
+    {
+        qrCodeView.SetUrl(null);
+        qrStatusText.Text = "Создание новой сессии и генерация QR-кода...";
+
+        var qrHolder = new Border
+        {
+            Background = Brushes.White,
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(6),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = qrCodeView,
+        };
+
+        var instructions = new StackPanel
+        {
+            Spacing = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children =
+            {
+                new TextBlock { Text = "1. Откройте Telegram на телефоне", FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = "2. Настройки → Устройства", FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = "3. Нажмите «Подключить устройство»", FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = "4. Наведите камеру на QR-код слева", FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
+                qrStatusText,
+            },
+        };
+
+        var row = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("Auto,24,*"),
+            Margin = new Thickness(0, 6, 0, 4),
+        };
+        Grid.SetColumn(qrHolder, 0);
+        Grid.SetColumn(instructions, 2);
+        row.Children.Add(qrHolder);
+        row.Children.Add(instructions);
+        authBodyPanel.Children.Add(row);
+
+        authEntries.Add(new MenuRowEntry("Повторить QR-код", false, () =>
+        {
+            SetAuthError(null);
+            _ = RunQrAuthAsync();
+            return Task.CompletedTask;
+        }));
+        authEntries.Add(new MenuRowEntry("Войти по номеру телефона", false, () =>
+        {
+            ShowAuth(AuthStep.Phone);
+            return Task.CompletedTask;
+        }));
+        var buttonsPanel = new StackPanel { Spacing = 8, Margin = new Thickness(0, 6, 0, 0) };
+        RenderMenuList(buttonsPanel, authEntries, selectedAuthIndex);
+        authBodyPanel.Children.Add(buttonsPanel);
+    }
+
+    async Task RunQrAuthAsync()
+    {
+        qrCts?.Cancel();
+        qrCts?.Dispose();
+        qrCts = new CancellationTokenSource();
+        CancellationToken ct = qrCts.Token;
+
+        SetAuthError(null);
+        qrStatusText.Text = "Генерация QR-кода...";
+
+        LoginState result = await service.LoginWithQrCodeAsync((url, expires) =>
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (currentScreen == ScreenMode.Auth && authStep == AuthStep.QrCode)
+                {
+                    qrCodeView.SetUrl(url);
+                    qrStatusText.Text = $"Ожидание подтверждения... (обновится в {expires.ToLocalTime():HH:mm:ss})";
+                }
+            });
+        }, ct);
+
+        if (ct.IsCancellationRequested)
+            return;
+
+        if (result == LoginState.Connected)
+        {
+            ResetAvatarBitmaps();
+            SwitchScreen(ScreenMode.Chats);
+            await LoadChatsAsync();
+        }
+        else if (result == LoginState.NeedPassword)
+        {
+            ShowAuth(AuthStep.Password2FA, service.LastError);
+        }
+        else
+        {
+            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? "Не удалось войти по QR-коду." : service.LastError);
+            qrStatusText.Text = "Нажмите «Повторить QR-код» или проверьте прокси (Y).";
+        }
+    }
+
+    async Task StartPhoneStepAsync()
+    {
+        if (string.IsNullOrWhiteSpace(service.Config.Phone))
+        {
+            SetAuthError("Введите номер телефона.");
+            return;
+        }
+
+        service.SaveConfig(service.Config, resetClient: false);
+        SetAuthError(null);
+        authStepSubtitle.Text = "Отправка запроса в Telegram...";
+
+        LoginState result = await service.StartPhoneLoginAsync(service.Config.Phone);
+        if (result == LoginState.NeedCode)
+            ShowAuth(AuthStep.Code);
+        else if (result == LoginState.NeedPassword)
+            ShowAuth(AuthStep.Password2FA);
+        else if (result == LoginState.Connected)
+        {
+            ResetAvatarBitmaps();
+            SwitchScreen(ScreenMode.Chats);
+            await LoadChatsAsync();
+        }
+        else
+        {
+            authStepSubtitle.Text = "Укажите номер в международном формате, например +79001234567";
+            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? "Не удалось отправить код." : service.LastError);
+        }
+    }
+
+    async Task SubmitCodeStepAsync()
+    {
+        if (string.IsNullOrWhiteSpace(pendingCode))
+        {
+            SetAuthError("Введите код подтверждения.");
+            return;
+        }
+
+        SetAuthError(null);
+        LoginState result = await service.SubmitVerificationCodeAsync(pendingCode);
+        if (result == LoginState.Connected)
+        {
+            ResetAvatarBitmaps();
+            SwitchScreen(ScreenMode.Chats);
+            await LoadChatsAsync();
+        }
+        else if (result == LoginState.NeedPassword)
+        {
+            ShowAuth(AuthStep.Password2FA);
+        }
+        else
+        {
+            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? "Неверный код." : service.LastError);
+        }
+    }
+
+    async Task SubmitPasswordStepAsync()
+    {
+        if (string.IsNullOrWhiteSpace(pendingPassword))
+        {
+            SetAuthError("Введите облачный пароль.");
+            return;
+        }
+
+        SetAuthError(null);
+        LoginState result = await service.SubmitPasswordAsync(pendingPassword);
+        if (result == LoginState.Connected)
+        {
+            pendingPassword = "";
+            ResetAvatarBitmaps();
+            SwitchScreen(ScreenMode.Chats);
+            await LoadChatsAsync();
+        }
+        else
+        {
+            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? "Неверный пароль 2FA." : service.LastError);
+        }
+    }
+
+    // ==================== PROXY MODAL ====================
+
+    void OpenProxyModal()
+    {
+        draftProxyUrl = service.Config.ProxyUrl;
+        draftProxyUser = service.Config.ProxyUser;
+        draftProxyPass = service.Config.ProxyPass;
+        selectedProxyIndex = 0;
+
+        proxyEntries.Clear();
+        proxyEntries.Add(new MenuRowEntry("Адрес SOCKS5", "socks5://192.168.1.5:7897", false, () => draftProxyUrl, v => draftProxyUrl = v));
+        proxyEntries.Add(new MenuRowEntry("Логин", "необязательно", false, () => draftProxyUser, v => draftProxyUser = v));
+        proxyEntries.Add(new MenuRowEntry("Пароль", "необязательно", true, () => draftProxyPass, v => draftProxyPass = v));
+        proxyEntries.Add(new MenuRowEntry("Сохранить прокси", true, SaveProxyModalAsync));
+        proxyEntries.Add(new MenuRowEntry("Отключить прокси", false, DisableProxyModalAsync));
+
+        proxyStatusText.Text = "Изменения сохраняются в telegram.json.";
+        RenderMenuList(proxyItemsPanel, proxyEntries, selectedProxyIndex);
+        proxyOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    Task SaveProxyModalAsync()
+    {
+        bool changed = !string.Equals(service.Config.ProxyUrl, draftProxyUrl, StringComparison.Ordinal)
+            || !string.Equals(service.Config.ProxyUser, draftProxyUser, StringComparison.Ordinal)
+            || !string.Equals(service.Config.ProxyPass, draftProxyPass, StringComparison.Ordinal);
+
+        service.Config.ProxyUrl = draftProxyUrl.Trim();
+        service.Config.ProxyUser = draftProxyUser.Trim();
+        service.Config.ProxyPass = draftProxyPass;
+        service.SaveConfig(service.Config, resetClient: changed && currentScreen == ScreenMode.Auth);
+
+        CloseProxyModal();
+        if (currentScreen == ScreenMode.Settings)
+            RenderSettingsScreen();
+        return Task.CompletedTask;
+    }
+
+    Task DisableProxyModalAsync()
+    {
+        service.Config.ProxyUrl = "";
+        service.Config.ProxyUser = "";
+        service.Config.ProxyPass = "";
+        service.SaveConfig(service.Config, resetClient: currentScreen == ScreenMode.Auth);
+
+        CloseProxyModal();
+        if (currentScreen == ScreenMode.Settings)
+            RenderSettingsScreen();
+        return Task.CompletedTask;
+    }
+
+    void CloseProxyModal()
+    {
+        proxyOverlay.IsVisible = false;
+        UpdateAuthProxyChip();
+        UpdateFooterLegend();
+        RestoreFocus();
+    }
+
+    // ==================== ANDROID-STYLE SETTINGS ====================
+
+    void ShowSettings()
+    {
+        selectedSettingsIndex = 0;
+        RenderSettingsScreen();
+        SwitchScreen(ScreenMode.Settings);
+    }
+
+    void RenderSettingsScreen()
+    {
+        string displayName = string.IsNullOrWhiteSpace(service.AccountName) ? "Аккаунт Telegram" : service.AccountName;
+        profileNameText.Text = displayName;
+        profileStatusText.Text = "в сети";
+
+        var metaParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(service.AccountUsername))
+            metaParts.Add($"@{service.AccountUsername}");
+        if (!string.IsNullOrWhiteSpace(service.AccountPhone))
+            metaParts.Add($"+{service.AccountPhone.TrimStart('+')}");
+        if (service.AccountUserId != 0)
+            metaParts.Add($"ID {service.AccountUserId}");
+        profileMetaText.Text = string.Join("   ·   ", metaParts);
+
+        if (service.AccountUserId != 0 && avatarBitmaps.TryGetValue(service.AccountUserId, out Bitmap? myBmp))
+        {
+            ApplyBitmapToAvatar(profileAvatarBorder, profileAvatarInitials, myBmp);
+        }
+        else
+        {
+            profileAvatarBorder.Background = AppTheme.Current.BadgeBlue;
+            profileAvatarInitials.Text = TextSanitizer.BuildInitials(displayName);
+            profileAvatarInitials.IsVisible = true;
+            if (service.AccountHasPhoto && service.AccountUserId != 0)
+                _ = LoadProfileAvatarAsync(service.AccountUserId, service.AccountPhotoId);
+        }
+
+        settingsEntries.Clear();
+        settingsItemsPanel.Children.Clear();
+
+        void AddSection(string title)
+        {
+            settingsItemsPanel.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = AppTheme.Fs(13),
+                FontWeight = FontWeight.Bold,
+                Foreground = AppTheme.Current.Accent,
+                Margin = new Thickness(6, 10, 0, 2),
+            });
+        }
+
+        void AddEntry(MenuRowEntry entry)
+        {
+            int idx = settingsEntries.Count;
+            settingsEntries.Add(entry);
+            Border row = BuildMenuRow(entry, idx == selectedSettingsIndex);
+            entry.RowBorder = row;
+            settingsItemsPanel.Children.Add(row);
+        }
+
+        AddSection("ВНЕШНИЙ ВИД");
+        AddEntry(new MenuRowEntry("Тема оформления", () => AppTheme.ThemeLabel(service.Config.Theme), CycleThemeAsync));
+        AddEntry(new MenuRowEntry("Размер шрифта", () => AppTheme.FontScaleLabel(service.Config.FontScale), CycleFontScaleAsync));
+
+        AddSection("СЕТЬ И ДАННЫЕ");
+        AddEntry(new MenuRowEntry("Автозагрузка фото", () => service.Config.AutoLoadPhotos ? "Включена" : "Только по A", () =>
+        {
+            service.Config.AutoLoadPhotos = !service.Config.AutoLoadPhotos;
+            service.SaveConfig(service.Config, resetClient: false);
+            RenderSettingsScreen();
+            return Task.CompletedTask;
+        }));
+        AddEntry(new MenuRowEntry("Уведомления", () => service.Config.NotificationsEnabled ? "Включены" : "Выключены", () =>
+        {
+            service.Config.NotificationsEnabled = !service.Config.NotificationsEnabled;
+            service.SaveConfig(service.Config, resetClient: false);
+            RenderSettingsScreen();
+            return Task.CompletedTask;
+        }));
+        AddEntry(new MenuRowEntry("Прокси (SOCKS5)", () => service.IsUsingProxy ? service.ProxyLabel : "Выключен", () =>
+        {
+            OpenProxyModal();
+            return Task.CompletedTask;
+        }));
+        AddEntry(new MenuRowEntry("Очистить кэш", FormatCacheSize, ClearCacheFromSettingsAsync));
+
+        AddSection("АККАУНТ");
+        AddEntry(new MenuRowEntry("Выйти из аккаунта", () => "Удалить сессию", PerformLogoutAsync, isDanger: true));
+
+        EnsureSelectedSettingVisible();
+    }
+
+    async Task LoadProfileAvatarAsync(long userId, long photoId)
+    {
+        try
+        {
+            byte[]? bytes = await service.GetAvatarBytesAsync(userId, photoId);
+            if (bytes is null || bytes.Length == 0)
+                return;
+
+            using var ms = new MemoryStream(bytes);
+            Bitmap bmp = Bitmap.DecodeToWidth(ms, 84, BitmapInterpolationMode.MediumQuality);
+            Dispatcher.UIThread.Post(() =>
+            {
+                CacheAvatarBitmap(userId, bmp);
+                ApplyBitmapToAvatar(profileAvatarBorder, profileAvatarInitials, bmp);
+            });
+        }
+        catch
+        {
+        }
+    }
+
+    string FormatCacheSize()
+    {
+        long bytes = service.GetDiskCacheSizeBytes();
+        if (bytes < 1024)
+            return $"{bytes} Б";
+        if (bytes < 1024 * 1024)
+            return $"{bytes / 1024.0:F0} КБ";
+        return $"{bytes / (1024.0 * 1024.0):F1} МБ";
+    }
+
+    Task ClearCacheFromSettingsAsync()
+    {
+        service.ClearDiskCache();
+        DisposeAllPhotoBitmaps();
+        RenderSettingsScreen();
+        return Task.CompletedTask;
+    }
+
+    async Task PerformLogoutAsync()
+    {
+        StopVoicePlayback();
+        mediaPlayerOverlay.Close();
+        ClosePhotoViewer();
+        ResetPhotoState();
+        DisposeAllPhotoBitmaps();
+        ResetAvatarBitmaps();
+
+        await service.LogoutAsync();
+
+        allChats.Clear();
+        chats.Clear();
+        folders.Clear();
+        folderUnreadCounts.Clear();
+        loadedMessages.Clear();
+        activeChatId = 0;
+        selectedMessageIndex = -1;
+        searchQuery = "";
+        chatListGrid.Items = Array.Empty<object>();
+        messagesPanel.Children.Clear();
+
+        ShowAuth(service.HasCredentials() ? AuthStep.Method : AuthStep.ApiKeys);
+    }
+
+    Task CycleThemeAsync()
+    {
+        service.Config.Theme = AppTheme.NextThemeKey(service.Config.Theme);
+        service.SaveConfig(service.Config, resetClient: false);
+        ApplyThemeLive();
+        return Task.CompletedTask;
+    }
+
+    Task CycleFontScaleAsync()
+    {
+        service.Config.FontScale = AppTheme.NextFontScaleKey(service.Config.FontScale);
+        service.SaveConfig(service.Config, resetClient: false);
+        ApplyThemeLive();
+        return Task.CompletedTask;
+    }
+
+    void ApplyThemeLive()
+    {
+        AppTheme.Apply(service.Config.Theme, service.Config.FontScale);
+        ApplyThemeToLayout();
+        chatTileTemplate.ApplyTheme();
+        UpdatePanelFocus();
+        UpdateStatusBadge();
+        RenderFoldersBar();
+        if (currentScreen == ScreenMode.Settings)
+            RenderSettingsScreen();
+        if (loadedMessages.Count > 0)
+            RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+    }
+
+    void RenderMenuList(StackPanel container, List<MenuRowEntry> entries, int selectedIndex)
+    {
+        container.Children.Clear();
+        for (int i = 0; i < entries.Count; i++)
+        {
+            MenuRowEntry entry = entries[i];
+            Border row = BuildMenuRow(entry, i == selectedIndex);
+            entry.RowBorder = row;
+            container.Children.Add(row);
+        }
+    }
+
+    Border BuildMenuRow(MenuRowEntry entry, bool selected)
+    {
+        ThemePalette p = AppTheme.Current;
+
+        if (entry.IsAction)
+        {
+            IBrush bg = entry.IsDanger ? DangerBgBrush : (entry.IsPrimary ? p.ActionGreen : p.BgHeader);
+            return new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(18, 11),
+                Background = bg,
+                BorderBrush = selected ? p.Accent : Brushes.Transparent,
+                BorderThickness = new Thickness(2),
+                Child = new TextBlock
+                {
+                    Text = entry.Label,
+                    FontSize = AppTheme.Fs(16),
+                    FontWeight = FontWeight.SemiBold,
+                    Foreground = entry.IsDanger ? DangerTextBrush : Brushes.White,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                },
+            };
+        }
+
+        string rawValue = entry.ValueGetter();
+        string displayValue = string.IsNullOrEmpty(rawValue)
+            ? entry.Placeholder
+            : entry.IsSecret ? new string('•', Math.Min(rawValue.Length, 16)) : rawValue;
+
+        var valueBlock = new TextBlock
+        {
+            Text = displayValue,
+            FontSize = AppTheme.Fs(15),
+            Foreground = entry.IsDanger
+                ? DangerTextBrush
+                : (string.IsNullOrEmpty(rawValue) ? p.TextMuted : Brushes.White),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            HorizontalAlignment = entry.IsReadOnlyInfo ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var rowGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("220,*") };
+        var labelBlock = new TextBlock
+        {
+            Text = entry.Label,
+            FontSize = AppTheme.Fs(15),
+            FontWeight = FontWeight.SemiBold,
+            Foreground = entry.IsDanger ? DangerTextBrush : Brushes.Gainsboro,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(labelBlock, 0);
+        Grid.SetColumn(valueBlock, 1);
+        rowGrid.Children.Add(labelBlock);
+        rowGrid.Children.Add(valueBlock);
+
+        IBrush bgRow = entry.IsDanger
+            ? (selected ? new SolidColorBrush(Color.FromArgb(0x66, 0xC6, 0x28, 0x28)) : DangerBgBrush)
+            : (selected ? p.FieldFocusedBg : p.FieldBg);
+
+        return new Border
+        {
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(16, 10),
+            Background = bgRow,
+            BorderBrush = selected ? (entry.IsDanger ? DangerTextBrush : p.Accent) : p.BorderSubtle,
+            BorderThickness = new Thickness(selected ? 2 : 1),
+            Child = rowGrid,
+        };
+    }
+
+    void HighlightMenuList(List<MenuRowEntry> entries, int selectedIndex)
+    {
+        ThemePalette p = AppTheme.Current;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            MenuRowEntry entry = entries[i];
+            bool selected = i == selectedIndex;
+            if (entry.IsAction)
+            {
+                entry.RowBorder.BorderBrush = selected ? p.Accent : Brushes.Transparent;
+            }
+            else if (entry.IsDanger)
+            {
+                entry.RowBorder.Background = selected
+                    ? new SolidColorBrush(Color.FromArgb(0x66, 0xC6, 0x28, 0x28))
+                    : DangerBgBrush;
+                entry.RowBorder.BorderBrush = selected ? DangerTextBrush : p.BorderSubtle;
+                entry.RowBorder.BorderThickness = new Thickness(selected ? 2 : 1);
+            }
+            else
+            {
+                entry.RowBorder.Background = selected ? p.FieldFocusedBg : p.FieldBg;
+                entry.RowBorder.BorderBrush = selected ? p.Accent : p.BorderSubtle;
+                entry.RowBorder.BorderThickness = new Thickness(selected ? 2 : 1);
+            }
+        }
+    }
+
+    void EnsureSelectedSettingVisible()
+    {
+        if (selectedSettingsIndex >= 0 && selectedSettingsIndex < settingsEntries.Count)
+            settingsScroll.EnsureChildVisible(settingsEntries[selectedSettingsIndex].RowBorder, padding: 12);
+    }
+
+    // ==================== CHATS & FOLDERS ====================
+
+    void OnChatSelectionChanged(object? sender, EventArgs e)
+    {
+        selectedChatIndex = chatListGrid.SelectedIndex;
+        if (avatarLoadCts is not null && selectedChatIndex >= 0)
+            QueueAvatarsForRange(selectedChatIndex, 6, avatarLoadCts.Token);
+    }
+
+    async Task LoadChatsAsync()
+    {
+        if (isBusy)
+            return;
+
+        isBusy = true;
+        statusText.Text = "Подключение...";
+        UpdateStatusBadge();
+
+        List<ChatItem> loaded = await service.GetChatsAsync();
+        allChats.Clear();
+        allChats.AddRange(loaded);
+
+        if (service.State == LoginState.Connected)
+        {
+            List<ChatFolder> loadedFolders = await service.GetFoldersAsync();
+            if (allChats.Any(c => c.IsArchived))
+                loadedFolders.Add(new ChatFolder { Id = -1, Title = "Архив", IsArchive = true });
+
+            folders.Clear();
+            folders.AddRange(loadedFolders);
+            if (folders.Count == 0)
+                folders.Add(new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+
+            if (selectedFolderIndex >= folders.Count)
+                selectedFolderIndex = 0;
+
+            RebuildFolderUnreadCounts();
+            await ApplyActiveFolderAsync(openFirstChat: true);
+            UpdateStatusBadge();
+            UpdatePanelFocus();
+        }
+        else
+        {
+            chats.Clear();
+            folders.Clear();
+            folderUnreadCounts.Clear();
+            chatListGrid.Items = Array.Empty<object>();
+            RenderFoldersBar();
+            ShowAuth(service.HasCredentials() ? AuthStep.Method : AuthStep.ApiKeys, service.LastError);
+        }
+
+        isBusy = false;
+    }
+
+    void RebuildFolderUnreadCounts()
+    {
+        folderUnreadCounts.Clear();
+        for (int i = 0; i < folders.Count; i++)
+        {
+            ChatFolder folder = folders[i];
+            int count = 0;
+            for (int j = 0; j < allChats.Count; j++)
+            {
+                ChatItem chat = allChats[j];
+                if (chat.HasUnread && folder.Matches(chat))
+                    count++;
+            }
+            folderUnreadCounts[i] = count;
+        }
+    }
+
+    async Task ApplyActiveFolderAsync(bool openFirstChat)
+    {
+        avatarLoadCts?.Cancel();
+        avatarLoadCts?.Dispose();
+        avatarLoadCts = new CancellationTokenSource();
+        CancellationToken ct = avatarLoadCts.Token;
+
+        chats.Clear();
+        if (folders.Count > 0)
+        {
+            ChatFolder folder = folders[selectedFolderIndex];
+            IEnumerable<ChatItem> filtered = allChats.Where(folder.Matches);
+            if (!string.IsNullOrWhiteSpace(searchQuery))
+            {
+                string q = searchQuery.Trim();
+                filtered = filtered.Where(c => c.Title.Contains(q, StringComparison.OrdinalIgnoreCase));
+            }
+            List<ChatItem> matched = filtered.ToList();
+
+            if (folder.PinnedPeerIds.Count > 0 && string.IsNullOrWhiteSpace(searchQuery))
+            {
+                var pinnedOrder = new Dictionary<long, int>();
+                for (int i = 0; i < folder.PinnedPeerIds.Count; i++)
+                    pinnedOrder.TryAdd(folder.PinnedPeerIds[i], i);
+
+                var pinned = matched
+                    .Where(c => pinnedOrder.ContainsKey(c.Id))
+                    .OrderBy(c => pinnedOrder[c.Id])
+                    .ToList();
+                var unpinned = matched.Where(c => !pinnedOrder.ContainsKey(c.Id)).ToList();
+                chats.AddRange(pinned);
+                chats.AddRange(unpinned);
+            }
+            else
+            {
+                chats.AddRange(matched);
+            }
+        }
+
+        searchBadge.IsVisible = !string.IsNullOrWhiteSpace(searchQuery);
+        searchBadgeText.Text = $"Поиск: {searchQuery}";
+
+        selectedChatIndex = 0;
+        RenderFoldersBar();
+        chatListGrid.Items = chats.Cast<object>().ToList();
+        if (chats.Count > 0)
+            chatListGrid.SelectedIndex = 0;
+
+        UpdateStatusBadge();
+        UpdateFooterLegend();
+        QueueAvatarsForRange(0, 10, ct);
+
+        if (openFirstChat)
+        {
+            if (chats.Count > 0)
+            {
+                await OpenSelectedChatAsync();
+            }
+            else
+            {
+                activeChatId = 0;
+                activeChatIsGroup = false;
+                selectedMessageIndex = -1;
+                loadedMessages.Clear();
+                ResetPhotoState();
+                oldestLoadedMessageId = 0;
+                hasMoreHistory = false;
+                chatHeaderTitle.Text = string.IsNullOrWhiteSpace(searchQuery) ? "В этой папке нет чатов" : "Ничего не найдено";
+                chatHeaderSubtitle.Text = "";
+                SetHeaderAvatarFallback("", "#2B5278");
+                messagesPanel.Children.Clear();
+            }
+        }
+    }
+
+    void RenderFoldersBar()
+    {
+        ThemePalette p = AppTheme.Current;
+        foldersPanel.Children.Clear();
+        folderTabs.Clear();
+
+        for (int i = 0; i < folders.Count; i++)
+        {
+            ChatFolder folder = folders[i];
+            bool active = i == selectedFolderIndex;
+            int unreadCount = folderUnreadCounts.GetValueOrDefault(i);
+
+            var pillContent = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            pillContent.Children.Add(new TextBlock
+            {
+                Text = folder.Title,
+                FontSize = AppTheme.Fs(14),
+                FontWeight = active ? FontWeight.Bold : FontWeight.SemiBold,
+                Foreground = active ? Brushes.White : p.TextMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+
+            if (unreadCount > 0)
+            {
+                pillContent.Children.Add(new Border
+                {
+                    Background = active ? p.Accent : MutedFolderBadgeBrush,
+                    CornerRadius = new CornerRadius(9),
+                    Padding = new Thickness(6, 1),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = unreadCount > 99 ? "99+" : unreadCount.ToString(),
+                        FontSize = 11,
+                        FontWeight = FontWeight.Bold,
+                        Foreground = Brushes.White,
+                    },
+                });
+            }
+
+            var underline = new Border
+            {
+                Height = 2,
+                CornerRadius = new CornerRadius(1),
+                Background = active ? p.Accent : Brushes.Transparent,
+                Margin = new Thickness(0, 3, 0, 0),
+            };
+
+            var tab = new Border
+            {
+                Background = active ? p.BgSelectedUnfocused : Brushes.Transparent,
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(12, 4, 12, 3),
+                Child = new StackPanel { Children = { pillContent, underline } },
+            };
+
+            folderTabs.Add(tab);
+            foldersPanel.Children.Add(tab);
+        }
+
+        if (selectedFolderIndex >= 0 && selectedFolderIndex < folderTabs.Count)
+            foldersScroll.EnsureChildVisible(folderTabs[selectedFolderIndex], padding: 32);
+    }
+
+    void SwitchFolder(int delta)
+    {
+        if (folders.Count <= 1)
+            return;
+
+        selectedFolderIndex = (selectedFolderIndex + delta + folders.Count) % folders.Count;
+        SetFocusOnMessages(false);
+        _ = ApplyActiveFolderAsync(openFirstChat: true);
+    }
+
+    void OpenSearchPrompt()
+    {
+        if (service.State != LoginState.Connected)
+            return;
+
+        _ = PromptTextAsync(
+            "Поиск чатов",
+            "Введите часть названия (оставьте пустым для сброса)",
+            searchQuery,
+            query =>
+            {
+                searchQuery = query.Trim();
+                SetFocusOnMessages(false);
+                _ = ApplyActiveFolderAsync(openFirstChat: true);
+            });
+    }
+
+    void UpdateStatusBadge()
+    {
+        ThemePalette p = AppTheme.Current;
+        switch (service.State)
+        {
+            case LoginState.Connected:
+                statusDot.Background = OnlineDotBrush;
+                statusText.Text = string.IsNullOrWhiteSpace(service.AccountName) ? "В сети" : service.AccountName;
+                break;
+            case LoginState.Connecting:
+                statusDot.Background = p.Accent;
+                statusText.Text = "Подключение...";
+                break;
+            case LoginState.NeedCode:
+                statusDot.Background = p.BadgeWarn;
+                statusText.Text = "Ожидание кода";
+                break;
+            case LoginState.NeedPassword:
+                statusDot.Background = p.BadgeWarn;
+                statusText.Text = "Пароль 2FA";
+                break;
+            case LoginState.Error:
+                statusDot.Background = p.BadgeWarn;
+                statusText.Text = "Ошибка подключения";
+                break;
+            default:
+                statusDot.Background = p.TextMuted;
+                statusText.Text = "Не выполнен вход";
+                break;
+        }
+    }
+
+    void ShowToast(string title, string body)
+    {
+        if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(body))
+            return;
+
+        toastTitleText.Text = string.IsNullOrWhiteSpace(title) ? "X360Gram" : title;
+        toastBodyText.Text = body;
+        toastOverlay.IsVisible = true;
+        toastTimer.Stop();
+        toastTimer.Start();
+    }
+
+    // ==================== MESSAGE ACTIONS, FORWARD & PROFILE ====================
+
+    void OpenMessageActionMenu()
+    {
+        if (selectedMessageIndex < 0 || selectedMessageIndex >= loadedMessages.Count || activeChatId == 0)
+            return;
+
+        MessageItem msg = loadedMessages[selectedMessageIndex];
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+
+        actionModalTitle.Text = "Действия с сообщением";
+        string preview = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : msg.MediaBadge;
+        actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Sender) ? preview : $"{msg.Sender}: {preview}";
+
+        actionEntries.Add(new MenuRowEntry("Ответить", true, () =>
+        {
+            CloseActionModal();
+            OpenComposer(replyTo: msg);
+            return Task.CompletedTask;
+        }));
+
+        actionEntries.Add(new MenuRowEntry("В Избранное", false, async () =>
+        {
+            CloseActionModal();
+            bool ok = await service.ForwardMessageAsync(activeChatId, (int)msg.Id, 0);
+            ShowToast(ok ? "X360Gram" : "Ошибка", ok ? "Сохранено в Избранное" : service.LastError);
+        }));
+
+        actionEntries.Add(new MenuRowEntry("Переслать в чат...", false, () =>
+        {
+            OpenForwardPicker(msg);
+            return Task.CompletedTask;
+        }));
+
+        if (activeChatIsGroup && !msg.IsOutgoing && msg.SenderId != 0)
+        {
+            actionEntries.Add(new MenuRowEntry($"Профиль: {msg.Sender}", false, () =>
+            {
+                CloseActionModal();
+                _ = OpenPeerProfileAsync(msg.SenderId);
+                return Task.CompletedTask;
+            }));
+        }
+
+        actionEntries.Add(new MenuRowEntry("Инфо о чате", false, () =>
+        {
+            CloseActionModal();
+            _ = OpenPeerProfileAsync(activeChatId);
+            return Task.CompletedTask;
+        }));
+
+        if (msg.IsOutgoing && !string.IsNullOrWhiteSpace(msg.Text))
+        {
+            actionEntries.Add(new MenuRowEntry("Редактировать", false, () =>
+            {
+                CloseActionModal();
+                _ = PromptTextAsync("Редактировать сообщение", "Измените текст", msg.Text, async newText =>
+                {
+                    if (string.IsNullOrWhiteSpace(newText) || newText == msg.Text)
+                        return;
+                    bool ok = await service.EditMessageAsync(activeChatId, (int)msg.Id, newText);
+                    if (ok)
+                    {
+                        msg.Text = TextSanitizer.Clean(newText);
+                        RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                        ShowToast("X360Gram", "Сообщение изменено");
+                    }
+                    else
+                    {
+                        ShowToast("Ошибка", service.LastError);
+                    }
+                });
+                return Task.CompletedTask;
+            }));
+        }
+
+        if (msg.IsOutgoing)
+        {
+            actionEntries.Add(new MenuRowEntry("Удалить сообщение", false, async () =>
+            {
+                CloseActionModal();
+                bool ok = await service.DeleteMessageAsync(activeChatId, (int)msg.Id);
+                if (ok)
+                {
+                    loadedMessages.Remove(msg);
+                    if (selectedMessageIndex >= loadedMessages.Count)
+                        selectedMessageIndex = loadedMessages.Count - 1;
+                    RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                    UpdateFooterLegend();
+                    ShowToast("X360Gram", "Сообщение удалено");
+                }
+                else
+                {
+                    ShowToast("Ошибка", service.LastError);
+                }
+            }, isDanger: true));
+        }
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionModalScroll.ScrollToTop();
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    void OpenForwardPicker(MessageItem msg)
+    {
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+
+        actionModalTitle.Text = "Переслать в чат";
+        actionModalSubtitle.Text = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : msg.MediaBadge;
+
+        actionEntries.Add(new MenuRowEntry("Избранное", true, async () =>
+        {
+            CloseActionModal();
+            bool ok = await service.ForwardMessageAsync(activeChatId, (int)msg.Id, 0);
+            ShowToast(ok ? "X360Gram" : "Ошибка", ok ? "Переслано в Избранное" : service.LastError);
+        }));
+
+        int limit = Math.Min(allChats.Count, 24);
+        for (int i = 0; i < limit; i++)
+        {
+            ChatItem target = allChats[i];
+            actionEntries.Add(new MenuRowEntry(target.Title, () => target.Subtitle, async () =>
+            {
+                CloseActionModal();
+                bool ok = await service.ForwardMessageAsync(activeChatId, (int)msg.Id, target.Id);
+                ShowToast(ok ? "X360Gram" : "Ошибка", ok ? $"Переслано: {target.Title}" : service.LastError);
+            }));
+        }
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionModalScroll.ScrollToTop();
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    void CloseActionModal()
+    {
+        actionOverlay.IsVisible = false;
+        UpdateFooterLegend();
+        RestoreFocus();
+    }
+
+    async Task OpenPeerProfileAsync(long peerId)
+    {
+        if (peerId == 0)
+            return;
+
+        ChatItem? existingChat = null;
+        for (int i = 0; i < allChats.Count; i++)
+        {
+            if (allChats[i].Id == peerId)
+            {
+                existingChat = allChats[i];
+                break;
+            }
+        }
+
+        peerTitleText.Text = existingChat?.Title ?? "Загрузка...";
+        peerSubtitleText.Text = existingChat?.Subtitle ?? "";
+        peerMetaText.Text = "";
+        peerBioBorder.IsVisible = false;
+        peerAvatarBorder.Background = ParseBrush(existingChat?.AccentHex ?? "#2B5278", "#2B5278");
+        peerAvatarInitials.Text = existingChat?.Initials ?? "?";
+        peerAvatarInitials.IsVisible = true;
+
+        profileEntries.Clear();
+        selectedProfileIndex = 0;
+        profileOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+
+        if (avatarBitmaps.TryGetValue(peerId, out Bitmap? cachedBmp))
+            ApplyBitmapToAvatar(peerAvatarBorder, peerAvatarInitials, cachedBmp);
+
+        PeerProfileInfo? info = await service.GetPeerProfileAsync(peerId, existingChat?.IsMuted ?? false);
+        if (!profileOverlay.IsVisible)
+            return;
+
+        if (info is null)
+        {
+            peerTitleText.Text = existingChat?.Title ?? "Профиль недоступен";
+            peerSubtitleText.Text = service.LastError;
+            profileEntries.Add(new MenuRowEntry("Закрыть", false, () =>
+            {
+                CloseProfileModal();
+                return Task.CompletedTask;
+            }));
+            RenderMenuList(peerActionsPanel, profileEntries, selectedProfileIndex);
+            return;
+        }
+
+        peerTitleText.Text = info.Title;
+        peerSubtitleText.Text = info.Subtitle;
+
+        var metaParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(info.Username))
+            metaParts.Add($"@{info.Username}");
+        if (!string.IsNullOrWhiteSpace(info.Phone))
+            metaParts.Add($"+{info.Phone.TrimStart('+')}");
+        peerMetaText.Text = string.Join("   ·   ", metaParts);
+
+        if (!string.IsNullOrWhiteSpace(info.Bio))
+        {
+            peerBioText.Text = info.Bio;
+            peerBioBorder.IsVisible = true;
+        }
+
+        if (info.HasPhoto && !avatarBitmaps.ContainsKey(peerId))
+            _ = LoadPeerModalAvatarAsync(peerId, info.PhotoId);
+
+        if (info.IsUser && peerId != activeChatId)
+        {
+            profileEntries.Add(new MenuRowEntry("Написать в ЛС", true, () =>
+            {
+                CloseProfileModal();
+                _ = OpenDirectChatAndComposeAsync(peerId);
+                return Task.CompletedTask;
+            }));
+        }
+        else if (peerId == activeChatId)
+        {
+            profileEntries.Add(new MenuRowEntry("Написать сообщение", true, () =>
+            {
+                CloseProfileModal();
+                OpenComposer(replyTo: null);
+                return Task.CompletedTask;
+            }));
+        }
+
+        bool isMuted = info.IsMuted;
+        profileEntries.Add(new MenuRowEntry("Уведомления", () => isMuted ? "Без звука" : "Включены", async () =>
+        {
+            bool nextMuted = !isMuted;
+            bool ok = await service.SetChatMutedAsync(peerId, nextMuted);
+            if (ok)
+            {
+                isMuted = nextMuted;
+                if (existingChat is not null)
+                {
+                    existingChat.IsMuted = nextMuted;
+                    chatTileTemplate.UpdateChatRow(existingChat);
+                }
+                RenderMenuList(peerActionsPanel, profileEntries, selectedProfileIndex);
+                ShowToast("X360Gram", nextMuted ? "Уведомления отключены" : "Уведомления включены");
+            }
+        }));
+
+        profileEntries.Add(new MenuRowEntry("Закрыть", false, () =>
+        {
+            CloseProfileModal();
+            return Task.CompletedTask;
+        }));
+
+        RenderMenuList(peerActionsPanel, profileEntries, selectedProfileIndex);
+    }
+
+    async Task LoadPeerModalAvatarAsync(long peerId, long photoId)
+    {
+        try
+        {
+            byte[]? bytes = await service.GetAvatarBytesAsync(peerId, photoId);
+            if (bytes is null || bytes.Length == 0 || !profileOverlay.IsVisible)
+                return;
+
+            using var ms = new MemoryStream(bytes);
+            Bitmap bmp = Bitmap.DecodeToWidth(ms, 84, BitmapInterpolationMode.MediumQuality);
+            Dispatcher.UIThread.Post(() =>
+            {
+                CacheAvatarBitmap(peerId, bmp);
+                if (profileOverlay.IsVisible)
+                    ApplyBitmapToAvatar(peerAvatarBorder, peerAvatarInitials, bmp);
+            });
+        }
+        catch
+        {
+        }
+    }
+
+    async Task OpenDirectChatAndComposeAsync(long userId)
+    {
+        ChatItem? existing = null;
+        for (int i = 0; i < allChats.Count; i++)
+        {
+            if (allChats[i].Id == userId)
+            {
+                existing = allChats[i];
+                break;
+            }
+        }
+
+        if (existing is null)
+        {
+            existing = service.CreateDirectChatItem(userId);
+            if (existing is null)
+                return;
+            allChats.Insert(0, existing);
+        }
+
+        selectedFolderIndex = 0;
+        searchQuery = "";
+        await ApplyActiveFolderAsync(openFirstChat: false);
+
+        int idx = chats.IndexOf(existing);
+        if (idx >= 0)
+        {
+            chatListGrid.SelectedIndex = idx;
+            await OpenSelectedChatAsync();
+            SetFocusOnMessages(true);
+            OpenComposer(replyTo: null);
+        }
+    }
+
+    void CloseProfileModal()
+    {
+        profileOverlay.IsVisible = false;
+        UpdateFooterLegend();
+        RestoreFocus();
+    }
+
+    async Task LoadPinnedBannerAsync(long chatId)
+    {
+        string text = await service.GetPinnedMessagePreviewAsync(chatId);
+        if (activeChatId != chatId)
+            return;
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (activeChatId != chatId)
+                return;
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                pinnedBarText.Text = text;
+                pinnedBar.IsVisible = true;
+            }
+            else
+            {
+                pinnedBar.IsVisible = false;
+            }
+        });
+    }
+
+    // ==================== MESSAGES & MEDIA ====================
+
+    async Task OpenSelectedChatAsync()
+    {
+        int idx = chatListGrid.SelectedIndex;
+        if (idx < 0 || idx >= chats.Count)
+            return;
+
+        selectedChatIndex = idx;
+        ChatItem chat = chats[idx];
+        activeChatId = chat.Id;
+        activeChatIsGroup = chat.IsGroup;
+        baseChatSubtitle = chat.Subtitle;
+        selectedMessageIndex = -1;
+        oldestLoadedMessageId = 0;
+        hasMoreHistory = false;
+        isLoadingOlderMessages = false;
+        typingTimer.Stop();
+        pinnedBar.IsVisible = false;
+
+        ResetPhotoState();
+        photoLoadCts = new CancellationTokenSource();
+
+        chatHeaderTitle.Text = chat.Title;
+        chatHeaderSubtitle.Text = chat.Subtitle;
+        chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
+        ApplyHeaderAvatar(chat);
+
+        if (chat.HasPhoto && !avatarBitmaps.ContainsKey(chat.Id) && avatarLoadCts is not null)
+            _ = LoadAvatarAsync(chat, chat.PhotoId, avatarLoadCts.Token);
+
+        loadedMessages.Clear();
+        loadingOlderBanner.IsVisible = false;
+        messagesPanel.Children.Clear();
+        messagesPanel.Children.Add(loadingOlderBanner);
+        messagesPanel.Children.Add(new TextBlock
+        {
+            Text = "Загрузка сообщений...",
+            FontSize = AppTheme.Fs(15),
+            Foreground = AppTheme.Current.TextMuted,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 24, 0, 0),
+        });
+        messagesScroll.ScrollToBottom();
+
+        DisposeAllPhotoBitmaps();
+        service.ClearChatMediaHandles();
+
+        List<MessageItem> messages = await service.GetMessagesAsync(chat.Id, offsetId: 0, limit: HistoryPageSize);
+        if (activeChatId != chat.Id)
+            return;
+
+        loadedMessages.AddRange(messages);
+        if (messages.Count > 0)
+        {
+            selectedMessageIndex = loadedMessages.Count - 1;
+            oldestLoadedMessageId = (int)messages[0].Id;
+            hasMoreHistory = messages.Count >= HistoryPageSize;
+
+            if (chat.HasUnread)
+            {
+                int newestId = (int)messages[^1].Id;
+                _ = MarkChatReadAsync(chat, newestId);
+            }
+        }
+
+        RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
+        UpdateFooterLegend();
+        _ = LoadPinnedBannerAsync(chat.Id);
+    }
+
+    async Task MarkChatReadAsync(ChatItem chat, int maxMessageId)
+    {
+        await service.MarkAsReadAsync(chat.Id, maxMessageId);
+        chat.Unread = 0;
+        chat.HasUnread = false;
+        Dispatcher.UIThread.Post(() =>
+        {
+            chatTileTemplate.UpdateChatRow(chat);
+            RebuildFolderUnreadCounts();
+            RenderFoldersBar();
+        });
+    }
+
+    void TryLoadOlderMessages()
+    {
+        if (isLoadingOlderMessages || !hasMoreHistory || oldestLoadedMessageId <= 0 || activeChatId == 0 || loadedMessages.Count >= MaxLoadedMessages)
+            return;
+
+        _ = LoadOlderMessagesAsync(activeChatId);
+    }
+
+    async Task LoadOlderMessagesAsync(long chatId)
+    {
+        if (isLoadingOlderMessages || !hasMoreHistory || oldestLoadedMessageId <= 0)
+            return;
+
+        isLoadingOlderMessages = true;
+        loadingOlderBanner.IsVisible = true;
+
+        int fetchOffsetId = oldestLoadedMessageId;
+        List<MessageItem> older = await service.GetMessagesAsync(chatId, offsetId: fetchOffsetId, limit: HistoryPageSize);
+
+        loadingOlderBanner.IsVisible = false;
+        if (activeChatId != chatId)
+        {
+            isLoadingOlderMessages = false;
+            return;
+        }
+
+        if (older.Count == 0)
+        {
+            hasMoreHistory = false;
+        }
+        else
+        {
+            loadedMessages.InsertRange(0, older);
+            if (selectedMessageIndex >= 0)
+                selectedMessageIndex += older.Count;
+            oldestLoadedMessageId = (int)older[0].Id;
+            hasMoreHistory = older.Count >= HistoryPageSize;
+            RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+            UpdateFooterLegend();
+        }
+
+        isLoadingOlderMessages = false;
+    }
+
+    void AppendSingleMessage(MessageItem msg, bool scrollToBottom)
+    {
+        DateTime msgDate = msg.LocalDate == default ? DateTime.Today : msg.LocalDate.Date;
+        MessageItem? prev = loadedMessages.Count >= 2 ? loadedMessages[^2] : null;
+        DateTime? prevDate = prev is null ? null : (prev.LocalDate == default ? DateTime.Today : prev.LocalDate.Date);
+
+        if (prevDate != msgDate)
+        {
+            messagesPanel.Children.Add(BuildDateSeparator(msgDate));
+            prev = null;
+        }
+
+        bool groupedWithPrev = prev is not null
+            && prev.IsOutgoing == msg.IsOutgoing
+            && prev.SenderId == msg.SenderId
+            && (msg.LocalDate - prev.LocalDate).TotalMinutes <= 5;
+
+        bool showSenderAvatar = activeChatIsGroup && !msg.IsOutgoing;
+        Control row = BuildMessageRow(msg, groupedWithPrev, showSenderAvatar);
+        messagesPanel.Children.Add(row);
+
+        HighlightSelectedMessage();
+        UpdateVoiceProgress();
+
+        if (scrollToBottom)
+            messagesScroll.ScrollToBottom();
+    }
+
+    void RebuildMessageViews(bool preserveScroll, bool scrollToBottom)
+    {
+        if (preserveScroll)
+            messagesScroll.PreserveScrollAfterPrepend();
+
+        photoTargets.Clear();
+        docThumbTargets.Clear();
+        senderAvatarTargets.Clear();
+        voiceBubbleUis.Clear();
+        messageBubbleBorders.Clear();
+        messageBubbleIsSticker.Clear();
+        messagesPanel.Children.Clear();
+        messagesPanel.Children.Add(loadingOlderBanner);
+
+        DateTime? lastDate = null;
+        MessageItem? prev = null;
+
+        for (int i = 0; i < loadedMessages.Count; i++)
+        {
+            MessageItem msg = loadedMessages[i];
+            DateTime msgDate = msg.LocalDate == default ? DateTime.Today : msg.LocalDate.Date;
+
+            if (lastDate != msgDate)
+            {
+                messagesPanel.Children.Add(BuildDateSeparator(msgDate));
+                lastDate = msgDate;
+                prev = null;
+            }
+
+            bool groupedWithPrev = prev is not null
+                && prev.IsOutgoing == msg.IsOutgoing
+                && prev.SenderId == msg.SenderId
+                && (msg.LocalDate - prev.LocalDate).TotalMinutes <= 5;
+
+            MessageItem? next = i + 1 < loadedMessages.Count ? loadedMessages[i + 1] : null;
+            bool nextSameDate = next is not null && (next.LocalDate == default ? DateTime.Today : next.LocalDate.Date) == msgDate;
+            bool groupedWithNext = next is not null
+                && nextSameDate
+                && next.IsOutgoing == msg.IsOutgoing
+                && next.SenderId == msg.SenderId
+                && (next.LocalDate - msg.LocalDate).TotalMinutes <= 5;
+
+            bool showSenderAvatar = activeChatIsGroup && !msg.IsOutgoing && !groupedWithNext;
+            Control row = BuildMessageRow(msg, groupedWithPrev, showSenderAvatar);
+            messagesPanel.Children.Add(row);
+            prev = msg;
+        }
+
+        HighlightSelectedMessage();
+        UpdateVoiceProgress();
+
+        if (scrollToBottom)
+            messagesScroll.ScrollToBottom();
+    }
+
+    void HighlightSelectedMessage()
+    {
+        ThemePalette p = AppTheme.Current;
+        for (int i = 0; i < messageBubbleBorders.Count; i++)
+        {
+            bool selected = focusOnMessages && i == selectedMessageIndex;
+            Border b = messageBubbleBorders[i];
+            b.BorderBrush = selected ? p.Accent : Brushes.Transparent;
+            b.BorderThickness = new Thickness(selected ? 2 : 0);
+        }
+    }
+
+    static Control BuildDateSeparator(DateTime date)
+    {
+        string text;
+        if (date == DateTime.Today)
+            text = "Сегодня";
+        else if (date == DateTime.Today.AddDays(-1))
+            text = "Вчера";
+        else if (date.Year == DateTime.Today.Year)
+            text = $"{date.Day} {RuMonths[date.Month - 1]}";
+        else
+            text = $"{date.Day} {RuMonths[date.Month - 1]} {date.Year}";
+
+        return new Border
+        {
+            Background = AppTheme.Current.DatePillBg,
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(13, 3),
+            Margin = new Thickness(0, 12, 0, 7),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = text,
+                FontSize = AppTheme.Fs(12),
+                FontWeight = FontWeight.SemiBold,
+                Foreground = Brushes.Gainsboro,
+            },
+        };
+    }
+
+    Control BuildMessageRow(MessageItem msg, bool grouped, bool showSenderAvatar)
+    {
+        ThemePalette p = AppTheme.Current;
+        bool isPureSticker = msg.MediaKind == MediaKind.Sticker && string.IsNullOrWhiteSpace(msg.Text) && msg.ReplyToMsgId == 0;
+        var content = new StackPanel { Spacing = 5 };
+
+        if (!msg.IsOutgoing && !grouped && !isPureSticker && activeChatIsGroup && !string.IsNullOrWhiteSpace(msg.Sender))
+        {
+            content.Children.Add(new TextBlock
+            {
+                Text = msg.Sender,
+                FontSize = AppTheme.Fs(13),
+                FontWeight = FontWeight.SemiBold,
+                Foreground = AppTheme.GetSenderBrush(msg.SenderId),
+            });
+        }
+
+        if (msg.ReplyToMsgId > 0)
+        {
+            var replyContent = new StackPanel { Spacing = 1 };
+            if (!string.IsNullOrWhiteSpace(msg.ReplySender))
+            {
+                replyContent.Children.Add(new TextBlock
+                {
+                    Text = msg.ReplySender,
+                    FontSize = AppTheme.Fs(12),
+                    FontWeight = FontWeight.SemiBold,
+                    Foreground = p.Accent,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                });
+            }
+            replyContent.Children.Add(new TextBlock
+            {
+                Text = msg.ReplySnippet,
+                FontSize = AppTheme.Fs(13),
+                Foreground = Brushes.Gainsboro,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 1,
+            });
+
+            var replyGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+            var bar = new Border
+            {
+                Width = 3,
+                Background = p.Accent,
+                CornerRadius = new CornerRadius(1.5),
+                Margin = new Thickness(0, 2, 9, 2),
+            };
+            Grid.SetColumn(bar, 0);
+            Grid.SetColumn(replyContent, 1);
+            replyGrid.Children.Add(bar);
+            replyGrid.Children.Add(replyContent);
+
+            content.Children.Add(new Border
+            {
+                Background = p.ReplyBg,
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(8, 5, 11, 5),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                MaxWidth = 520,
+                Child = replyGrid,
+            });
+        }
+
+        Control? mediaControl = BuildMediaControl(msg);
+        if (mediaControl is not null)
+            content.Children.Add(mediaControl);
+
+        if (!string.IsNullOrWhiteSpace(msg.Text))
+        {
+            content.Children.Add(new TextBlock
+            {
+                Text = msg.Text,
+                FontSize = AppTheme.Fs(17),
+                Foreground = Brushes.White,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
+
+        content.Children.Add(new TextBlock
+        {
+            Text = msg.Time,
+            FontSize = AppTheme.Fs(11),
+            Foreground = p.TextMuted,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        });
+
+        CornerRadius radius = msg.IsOutgoing
+            ? new CornerRadius(12, grouped ? 4 : 12, 4, 12)
+            : new CornerRadius(grouped ? 4 : 12, 12, 12, 4);
+
+        var bubble = new Border
+        {
+            MaxWidth = 650,
+            Background = isPureSticker ? Brushes.Transparent : (msg.IsOutgoing ? p.BgOutgoing : p.BgIncoming),
+            BorderBrush = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            CornerRadius = radius,
+            Padding = isPureSticker ? new Thickness(4) : new Thickness(13, 8),
+            Margin = new Thickness(0, grouped ? 3 : 8, 0, 0),
+            HorizontalAlignment = msg.IsOutgoing ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+            Child = content,
+        };
+
+        messageBubbleBorders.Add(bubble);
+        messageBubbleIsSticker.Add(isPureSticker);
+
+        if (!activeChatIsGroup || msg.IsOutgoing)
+            return bubble;
+
+        var rowGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("44,*") };
+        if (showSenderAvatar)
+        {
+            var initials = new TextBlock
+            {
+                Text = msg.SenderInitials,
+                FontSize = 13,
+                FontWeight = FontWeight.Bold,
+                Foreground = Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var avatar = new Border
+            {
+                Width = 36,
+                Height = 36,
+                CornerRadius = new CornerRadius(18),
+                Background = ParseBrush(msg.SenderAccentHex, "#2B5278"),
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 8, 0),
+                Child = initials,
+            };
+
+            if (avatarBitmaps.TryGetValue(msg.SenderId, out Bitmap? cachedBmp))
+            {
+                ApplyBitmapToAvatar(avatar, initials, cachedBmp);
+            }
+            else if (msg.SenderHasPhoto && msg.SenderId != 0 && avatarLoadCts is not null)
+            {
+                if (!senderAvatarTargets.TryGetValue(msg.SenderId, out var list))
+                {
+                    list = new List<(Border, TextBlock)>();
+                    senderAvatarTargets[msg.SenderId] = list;
+                }
+                list.Add((avatar, initials));
+                _ = LoadSenderAvatarAsync(msg.SenderId, msg.SenderPhotoId, avatarLoadCts.Token);
+            }
+
+            Grid.SetColumn(avatar, 0);
+            rowGrid.Children.Add(avatar);
+        }
+
+        Grid.SetColumn(bubble, 1);
+        rowGrid.Children.Add(bubble);
+        return rowGrid;
+    }
+
+    Control? BuildMediaControl(MessageItem msg)
+    {
+        ThemePalette p = AppTheme.Current;
+
+        switch (msg.MediaKind)
+        {
+            case MediaKind.Photo when msg.PhotoMediaId != 0:
+                {
+                    if (!service.Config.AutoLoadPhotos && !photoThumbBitmaps.ContainsKey(msg.PhotoMediaId))
+                    {
+                        return new Border
+                        {
+                            Background = p.ReplyBg,
+                            CornerRadius = new CornerRadius(8),
+                            Padding = new Thickness(14, 10),
+                            HorizontalAlignment = HorizontalAlignment.Left,
+                            Child = new TextBlock
+                            {
+                                Text = "Фото  ·  A — загрузить и открыть",
+                                FontSize = AppTheme.Fs(14),
+                                FontWeight = FontWeight.SemiBold,
+                                Foreground = p.Accent,
+                            },
+                        };
+                    }
+
+                    var img = new Image { Stretch = Stretch.Uniform, MaxWidth = 400, MaxHeight = 260 };
+                    var statusLbl = new TextBlock
+                    {
+                        Text = "Загрузка фото...",
+                        FontSize = AppTheme.Fs(13),
+                        Foreground = p.TextMuted,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(26, 36),
+                    };
+                    var frameGrid = new Grid();
+                    frameGrid.Children.Add(statusLbl);
+                    frameGrid.Children.Add(img);
+
+                    var frame = new Border
+                    {
+                        Background = p.ReplyBg,
+                        CornerRadius = new CornerRadius(8),
+                        ClipToBounds = true,
+                        Child = frameGrid,
+                    };
+
+                    if (photoThumbBitmaps.TryGetValue(msg.PhotoMediaId, out Bitmap? cached))
+                    {
+                        img.Source = cached;
+                        statusLbl.IsVisible = false;
+                    }
+                    else if (photoLoadCts is not null)
+                    {
+                        photoTargets[msg.PhotoMediaId] = (img, statusLbl);
+                        _ = LoadMessagePhotoThumbAsync(msg.PhotoMediaId, photoLoadCts.Token);
+                    }
+                    return frame;
+                }
+
+            case MediaKind.Sticker when msg.DocumentId != 0:
+                {
+                    var img = new Image { Stretch = Stretch.Uniform, Width = 172, Height = 172 };
+                    var statusLbl = new TextBlock
+                    {
+                        Text = "Стикер",
+                        FontSize = AppTheme.Fs(13),
+                        Foreground = p.TextMuted,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    };
+                    var holder = new Grid { Width = 172, Height = 172 };
+                    holder.Children.Add(statusLbl);
+                    holder.Children.Add(img);
+
+                    long cacheKey = -msg.DocumentId;
+                    if (photoThumbBitmaps.TryGetValue(cacheKey, out Bitmap? cached))
+                    {
+                        img.Source = cached;
+                        statusLbl.IsVisible = false;
+                    }
+                    else if (photoLoadCts is not null)
+                    {
+                        docThumbTargets[msg.DocumentId] = (img, statusLbl);
+                        _ = LoadDocumentThumbAsync(msg.DocumentId, 180, photoLoadCts.Token);
+                    }
+                    return holder;
+                }
+
+            case MediaKind.Voice:
+            case MediaKind.Audio:
+                return BuildVoiceBubbleControl(msg);
+
+            case MediaKind.VideoNote when msg.DocumentId != 0:
+                return BuildVideoPreviewControl(msg, isRound: true);
+
+            case MediaKind.Video when msg.DocumentId != 0:
+            case MediaKind.Gif when msg.DocumentId != 0:
+                return BuildVideoPreviewControl(msg, isRound: false);
+
+            default:
+                if (string.IsNullOrWhiteSpace(msg.MediaBadge))
+                    return null;
+                return new Border
+                {
+                    Background = p.ReplyBg,
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(10, 5),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Child = new TextBlock
+                    {
+                        Text = msg.MediaBadge,
+                        FontSize = AppTheme.Fs(13),
+                        FontWeight = FontWeight.SemiBold,
+                        Foreground = p.Accent,
+                        TextWrapping = TextWrapping.Wrap,
+                    },
+                };
+        }
+    }
+
+    Control BuildVoiceBubbleControl(MessageItem msg)
+    {
+        ThemePalette p = AppTheme.Current;
+
+        var playIcon = CreatePlayTriangle(14, Brushes.White);
+        playIcon.Margin = new Thickness(2, 0, 0, 0);
+        var pauseIcon = CreatePauseBars(12, Brushes.White);
+        pauseIcon.IsVisible = false;
+
+        var playCircle = new Border
+        {
+            Width = 38,
+            Height = 38,
+            CornerRadius = new CornerRadius(19),
+            Background = p.Accent,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new Grid { Children = { playIcon, pauseIcon } },
+        };
+
+        var waveformView = new WaveformView(msg.Waveform, 26)
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var ui = new VoiceBubbleUi
+        {
+            DocumentId = msg.DocumentId,
+            Waveform = waveformView,
+            PlayIcon = playIcon,
+            PauseIcon = pauseIcon,
+        };
+
+        if (msg.DocumentId != 0)
+            voiceBubbleUis[msg.DocumentId] = ui;
+
+        var rightCol = new StackPanel
+        {
+            Spacing = 3,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children =
+            {
+                waveformView,
+                new TextBlock
+                {
+                    Text = msg.MediaKind == MediaKind.Voice
+                        ? $"Голосовое · {FormatDuration(msg.MediaDuration)}"
+                        : msg.MediaBadge,
+                    FontSize = AppTheme.Fs(12),
+                    Foreground = p.TextMuted,
+                },
+            },
+        };
+
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        Grid.SetColumn(playCircle, 0);
+        Grid.SetColumn(rightCol, 1);
+        rightCol.Margin = new Thickness(11, 0, 4, 0);
+        grid.Children.Add(playCircle);
+        grid.Children.Add(rightCol);
+        return grid;
+    }
+
+    Control BuildVideoPreviewControl(MessageItem msg, bool isRound)
+    {
+        ThemePalette p = AppTheme.Current;
+        double w = isRound ? 210 : 320;
+        double h = isRound ? 210 : 196;
+
+        var img = new Image { Stretch = Stretch.UniformToFill, Width = w, Height = h };
+        var playCircle = new Border
+        {
+            Width = 52,
+            Height = 52,
+            CornerRadius = new CornerRadius(26),
+            Background = OverlayScrimBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = CreatePlayTriangle(20, Brushes.White),
+        };
+        ((Control)playCircle.Child).Margin = new Thickness(3, 0, 0, 0);
+
+        var pill = new Border
+        {
+            Background = DurationPillBrush,
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(8, 2),
+            HorizontalAlignment = isRound ? HorizontalAlignment.Center : HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(isRound ? 0 : 10, 0, 0, 10),
+            Child = new TextBlock
+            {
+                Text = msg.MediaKind == MediaKind.Gif ? "GIF" : FormatDuration(msg.MediaDuration),
+                FontSize = 12,
+                FontWeight = FontWeight.SemiBold,
+                Foreground = Brushes.White,
+            },
+        };
+
+        var overlayGrid = new Grid { Width = w, Height = h };
+        overlayGrid.Children.Add(img);
+        overlayGrid.Children.Add(playCircle);
+        overlayGrid.Children.Add(pill);
+
+        long cacheKey = -msg.DocumentId;
+        if (photoThumbBitmaps.TryGetValue(cacheKey, out Bitmap? cached))
+        {
+            img.Source = cached;
+        }
+        else if (msg.HasDocumentThumb && photoLoadCts is not null)
+        {
+            docThumbTargets[msg.DocumentId] = (img, null);
+            _ = LoadDocumentThumbAsync(msg.DocumentId, 240, photoLoadCts.Token);
+        }
+
+        return new Border
+        {
+            Width = w,
+            Height = h,
+            CornerRadius = new CornerRadius(isRound ? w / 2 : 10),
+            Background = p.ReplyBg,
+            BorderBrush = isRound ? p.Accent : Brushes.Transparent,
+            BorderThickness = new Thickness(isRound ? 2 : 0),
+            ClipToBounds = true,
+            Child = overlayGrid,
+        };
+    }
+
+    static Control CreatePlayTriangle(double size, IBrush fill) => new Avalonia.Controls.Shapes.Path
+    {
+        Data = PlayTriangleGeometry,
+        Fill = fill,
+        Width = size,
+        Height = size,
+        Stretch = Stretch.Uniform,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+
+    static Control CreatePauseBars(double height, IBrush fill) => new StackPanel
+    {
+        Orientation = Orientation.Horizontal,
+        Spacing = 3,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+        Children =
+        {
+            new Border { Width = 3.5, Height = height, CornerRadius = new CornerRadius(1), Background = fill },
+            new Border { Width = 3.5, Height = height, CornerRadius = new CornerRadius(1), Background = fill },
+        },
+    };
+
+    static string FormatDuration(double seconds)
+    {
+        int total = Math.Max(0, (int)Math.Round(seconds));
+        return $"{total / 60}:{total % 60:00}";
+    }
+
+    void TrimMemoryBeforeMediaPlayback()
+    {
+        LinkedListNode<long>? node = avatarBitmapOrder.First;
+        while (node is not null && avatarBitmapOrder.Count > 18)
+        {
+            LinkedListNode<long>? next = node.Next;
+            long id = node.Value;
+            if (!chatTileTemplate.IsPeerRealized(id) && !senderAvatarTargets.ContainsKey(id) && id != activeChatId)
+            {
+                avatarBitmapOrder.Remove(node);
+                if (avatarBitmaps.Remove(id, out Bitmap? bmp))
+                    bmp.Dispose();
+            }
+            node = next;
+        }
+        GC.Collect(1, GCCollectionMode.Optimized, false);
+    }
+
+    void ActivateSelectedMessage()
+    {
+        if (selectedMessageIndex < 0 || selectedMessageIndex >= loadedMessages.Count)
+        {
+            OpenComposer(replyTo: null);
+            return;
+        }
+
+        MessageItem msg = loadedMessages[selectedMessageIndex];
+        switch (msg.MediaKind)
+        {
+            case MediaKind.Photo when msg.PhotoMediaId != 0:
+                OpenPhotoViewer(msg.PhotoMediaId);
+                break;
+
+            case MediaKind.Voice when msg.DocumentId != 0:
+            case MediaKind.Audio when msg.DocumentId != 0:
+                _ = ToggleVoicePlaybackAsync(msg);
+                break;
+
+            case MediaKind.VideoNote when msg.DocumentId != 0:
+            case MediaKind.Video when msg.DocumentId != 0:
+            case MediaKind.Gif when msg.DocumentId != 0:
+                _ = OpenVideoOverlayAsync(msg);
+                break;
+
+            default:
+                OpenComposer(replyTo: msg);
+                break;
+        }
+    }
+
+    async Task ToggleVoicePlaybackAsync(MessageItem msg)
+    {
+        if (activeVoiceDocId == msg.DocumentId && inlineVoicePlayer is not null)
+        {
+            if (inlineVoicePlayer.State == MediaState.Playing)
+            {
+                inlineVoicePlayer.Pause();
+            }
+            else
+            {
+                if (inlineVoicePlayer.State == MediaState.Ended)
+                    inlineVoicePlayer.Seek(TimeSpan.Zero);
+                inlineVoicePlayer.Play();
+            }
+            UpdateVoiceProgress();
+            UpdateFooterLegend();
+            return;
+        }
+
+        if (loadingVoiceDocId == msg.DocumentId)
+            return;
+
+        StopVoicePlayback();
+        mediaPlayerOverlay.Close();
+
+        loadingVoiceDocId = msg.DocumentId;
+        activeVoiceDocId = msg.DocumentId;
+        string author = string.IsNullOrWhiteSpace(msg.Sender) ? "Голосовое" : msg.Sender;
+        voiceBarTitle.Text = $"Загрузка: {author}...";
+        voiceBarTime.Text = FormatDuration(msg.MediaDuration);
+        voiceBarFill.Width = 0;
+        voicePlayerBar.IsVisible = true;
+
+        string ext = msg.DocumentMime.Contains("mpeg", StringComparison.OrdinalIgnoreCase) ? "mp3"
+            : msg.DocumentMime.Contains("wav", StringComparison.OrdinalIgnoreCase) ? "wav"
+            : "ogg";
+
+        string? filePath = await service.DownloadDocumentToFileAsync(msg.DocumentId, ext);
+        if (loadingVoiceDocId != msg.DocumentId)
+            return;
+        loadingVoiceDocId = 0;
+
+        if (string.IsNullOrEmpty(filePath))
+        {
+            voiceBarTitle.Text = string.IsNullOrWhiteSpace(service.LastError) ? "Ошибка загрузки аудио" : service.LastError;
+            activeVoiceDocId = 0;
+            return;
+        }
+
+        try
+        {
+            TrimMemoryBeforeMediaPlayback();
+            MediaPlayer opened = await MediaPlayer.OpenAsync(filePath);
+            if (activeVoiceDocId != msg.DocumentId)
+            {
+                opened.Dispose();
+                return;
+            }
+
+            inlineVoicePlayer = opened;
+            inlineVoicePlayer.Ended += () => StopVoicePlayback();
+            inlineVoicePlayer.Failed += () =>
+            {
+                voiceBarTitle.Text = "Ошибка воспроизведения аудио";
+                StopVoicePlayback(keepBarText: true);
+            };
+            inlineVoicePlayer.Play();
+            voiceBarTitle.Text = $"{(msg.MediaKind == MediaKind.Voice ? "Голосовое" : "Аудио")} · {author}";
+            voiceProgressTimer.Start();
+            UpdateVoiceProgress();
+            UpdateFooterLegend();
+        }
+        catch (Exception ex)
+        {
+            voiceBarTitle.Text = $"Не удалось воспроизвести: {ex.Message}";
+            activeVoiceDocId = 0;
+        }
+    }
+
+    void StopVoicePlayback(bool keepBarText = false)
+    {
+        voiceProgressTimer.Stop();
+        loadingVoiceDocId = 0;
+        activeVoiceDocId = 0;
+
+        if (inlineVoicePlayer is not null)
+        {
+            inlineVoicePlayer.Dispose();
+            inlineVoicePlayer = null;
+        }
+
+        if (!keepBarText)
+            voicePlayerBar.IsVisible = false;
+
+        UpdateVoiceProgress();
+        UpdateFooterLegend();
+    }
+
+    void UpdateVoiceProgress()
+    {
+        double ratio = 0;
+        if (inlineVoicePlayer is not null && inlineVoicePlayer.Duration is TimeSpan dur && dur.TotalSeconds > 0.1)
+        {
+            ratio = Math.Clamp(inlineVoicePlayer.Position.TotalSeconds / dur.TotalSeconds, 0, 1);
+            voiceBarFill.Width = voiceBarTrack.Width * ratio;
+            voiceBarTime.Text = $"{FormatDuration(inlineVoicePlayer.Position.TotalSeconds)} / {FormatDuration(dur.TotalSeconds)}";
+        }
+
+        foreach (var kv in voiceBubbleUis)
+        {
+            VoiceBubbleUi ui = kv.Value;
+            bool isThis = kv.Key == activeVoiceDocId && inlineVoicePlayer is not null;
+            bool playing = isThis && inlineVoicePlayer!.State == MediaState.Playing;
+
+            ui.PlayIcon.IsVisible = !playing;
+            ui.PauseIcon.IsVisible = playing;
+            ui.Waveform.SetProgress(isThis ? ratio : 0);
+        }
+    }
+
+    async Task OpenVideoOverlayAsync(MessageItem msg)
+    {
+        StopVoicePlayback();
+
+        bool isRound = msg.MediaKind == MediaKind.VideoNote;
+        string title = string.IsNullOrWhiteSpace(msg.Sender) ? msg.MediaBadge : $"{msg.Sender} · {msg.MediaBadge}";
+        mediaPlayerOverlay.ShowLoading(title, msg.Text, isRound);
+        FocusHelper.Focus(this);
+
+        string? filePath = await service.DownloadDocumentToFileAsync(msg.DocumentId, "mp4");
+        if (!mediaPlayerOverlay.IsOpen)
+            return;
+
+        if (string.IsNullOrEmpty(filePath))
+        {
+            mediaPlayerOverlay.ShowError(string.IsNullOrWhiteSpace(service.LastError) ? "Не удалось скачать видео" : service.LastError);
+            return;
+        }
+
+        TrimMemoryBeforeMediaPlayback();
+        await mediaPlayerOverlay.StartFileAsync(filePath, loop: msg.MediaKind == MediaKind.Gif);
+    }
+
+    async Task LoadSenderAvatarAsync(long senderId, long photoId, CancellationToken ct)
+    {
+        if (!avatarsInFlight.Add(senderId))
+            return;
+
+        try
+        {
+            byte[]? bytes = await service.GetAvatarBytesAsync(senderId, photoId, ct);
+            if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
+                return;
+
+            Bitmap? bitmap = null;
+            try
+            {
+                using var ms = new MemoryStream(bytes);
+                bitmap = Bitmap.DecodeToWidth(ms, 44, BitmapInterpolationMode.MediumQuality);
+            }
+            catch
+            {
+                return;
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                bitmap.Dispose();
+                return;
+            }
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    bitmap.Dispose();
+                    return;
+                }
+
+                CacheAvatarBitmap(senderId, bitmap);
+                chatTileTemplate.ApplyAvatar(senderId, bitmap);
+
+                if (senderAvatarTargets.TryGetValue(senderId, out var targets))
+                {
+                    for (int i = 0; i < targets.Count; i++)
+                        ApplyBitmapToAvatar(targets[i].Avatar, targets[i].Initials, bitmap);
+                }
+
+                if (activeChatId == senderId)
+                    ApplyBitmapToAvatar(chatHeaderAvatar, chatHeaderInitials, bitmap);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            avatarsInFlight.Remove(senderId);
+        }
+    }
+
+    async Task LoadDocumentThumbAsync(long docId, int targetWidth, CancellationToken ct)
+    {
+        if (!docThumbsInFlight.Add(docId))
+            return;
+
+        try
+        {
+            byte[]? bytes = await service.DownloadDocumentThumbAsync(docId, ct);
+            if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
+                return;
+
+            Bitmap? bitmap = null;
+            try
+            {
+                using var ms = new MemoryStream(bytes);
+                bitmap = Bitmap.DecodeToWidth(ms, targetWidth, BitmapInterpolationMode.MediumQuality);
+            }
+            catch
+            {
+                return;
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                bitmap.Dispose();
+                return;
+            }
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    bitmap.Dispose();
+                    return;
+                }
+
+                CachePhotoThumb(-docId, bitmap);
+                if (docThumbTargets.TryGetValue(docId, out var target))
+                {
+                    target.Img.Source = bitmap;
+                    if (target.Status is not null)
+                        target.Status.IsVisible = false;
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            docThumbsInFlight.Remove(docId);
+        }
+    }
+
+    async Task LoadMessagePhotoThumbAsync(long photoId, CancellationToken ct)
+    {
+        if (!photosInFlight.Add(photoId))
+            return;
+
+        try
+        {
+            byte[]? bytes = await service.DownloadMessagePhotoAsync(photoId, fullSize: false, ct);
+            if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (photoTargets.TryGetValue(photoId, out var t) && t.Status is not null)
+                        t.Status.Text = "Фото";
+                });
+                return;
+            }
+
+            Bitmap? bitmap = null;
+            try
+            {
+                using var ms = new MemoryStream(bytes);
+                bitmap = Bitmap.DecodeToWidth(ms, 320, BitmapInterpolationMode.MediumQuality);
+            }
+            catch
+            {
+                return;
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                bitmap.Dispose();
+                return;
+            }
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    bitmap.Dispose();
+                    return;
+                }
+
+                CachePhotoThumb(photoId, bitmap);
+                if (photoTargets.TryGetValue(photoId, out var target))
+                {
+                    target.Img.Source = bitmap;
+                    if (target.Status is not null)
+                        target.Status.IsVisible = false;
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            photosInFlight.Remove(photoId);
+        }
+    }
+
+    void CachePhotoThumb(long photoKey, Bitmap bitmap)
+    {
+        if (photoThumbBitmaps.TryGetValue(photoKey, out Bitmap? existing))
+        {
+            if (ReferenceEquals(existing, bitmap))
+                return;
+            photoThumbOrder.Remove(photoKey);
+            photoThumbBitmaps[photoKey] = bitmap;
+            photoThumbOrder.AddLast(photoKey);
+            return;
+        }
+
+        photoThumbBitmaps[photoKey] = bitmap;
+        photoThumbOrder.AddLast(photoKey);
+
+        while (photoThumbOrder.Count > MaxCachedPhotoBitmaps)
+        {
+            LinkedListNode<long>? first = photoThumbOrder.First;
+            if (first is null)
+                break;
+            long oldId = first.Value;
+            if ((oldId > 0 && photoTargets.ContainsKey(oldId)) || (oldId < 0 && docThumbTargets.ContainsKey(-oldId)))
+                break;
+            photoThumbOrder.RemoveFirst();
+            if (photoThumbBitmaps.Remove(oldId, out Bitmap? oldBmp))
+                oldBmp.Dispose();
+        }
+    }
+
+    void DisposeAllPhotoBitmaps()
+    {
+        foreach (Bitmap bmp in photoThumbBitmaps.Values)
+            bmp.Dispose();
+        photoThumbBitmaps.Clear();
+        photoThumbOrder.Clear();
+    }
+
+    void ResetPhotoState()
+    {
+        photoLoadCts?.Cancel();
+        photoLoadCts?.Dispose();
+        photoLoadCts = null;
+        photoTargets.Clear();
+        docThumbTargets.Clear();
+        senderAvatarTargets.Clear();
+        photosInFlight.Clear();
+        docThumbsInFlight.Clear();
+    }
+
+    void OpenPhotoViewer(long targetPhotoId = 0)
+    {
+        viewerPhotos = loadedMessages.Where(m => m.HasPhotoMedia && m.PhotoMediaId != 0).ToList();
+        if (viewerPhotos.Count == 0)
+            return;
+
+        int found = targetPhotoId != 0 ? viewerPhotos.FindIndex(m => m.PhotoMediaId == targetPhotoId) : -1;
+        viewerPhotoIndex = found >= 0 ? found : viewerPhotos.Count - 1;
+        ShowViewerPhotoAtIndex();
+    }
+
+    void StepViewerPhoto(int delta)
+    {
+        if (viewerPhotos.Count <= 1)
+            return;
+
+        viewerPhotoIndex = (viewerPhotoIndex + delta + viewerPhotos.Count) % viewerPhotos.Count;
+        ShowViewerPhotoAtIndex();
+    }
+
+    void ShowViewerPhotoAtIndex()
+    {
+        MessageItem msg = viewerPhotos[viewerPhotoIndex];
+        viewerFullBitmap?.Dispose();
+        viewerFullBitmap = null;
+
+        photoThumbBitmaps.TryGetValue(msg.PhotoMediaId, out Bitmap? preview);
+        string title = string.IsNullOrWhiteSpace(msg.Sender) ? chatHeaderTitle.Text ?? "Фото" : $"{msg.Sender} · {msg.Time}";
+        string counter = $"{viewerPhotoIndex + 1} / {viewerPhotos.Count}";
+        photoViewer.Show(title, msg.Text, counter, preview);
+        FocusHelper.Focus(this);
+
+        _ = LoadViewerFullPhotoAsync(msg.PhotoMediaId);
+    }
+
+    async Task LoadViewerFullPhotoAsync(long photoId)
+    {
+        byte[]? bytes = await service.DownloadMessagePhotoAsync(photoId, fullSize: true);
+        if (!photoViewer.IsOpen || viewerPhotos.Count == 0 || viewerPhotos[viewerPhotoIndex].PhotoMediaId != photoId)
+            return;
+
+        if (bytes is null || bytes.Length == 0)
+            return;
+
+        try
+        {
+            using var ms = new MemoryStream(bytes);
+            Bitmap bmp = Bitmap.DecodeToWidth(ms, 960, BitmapInterpolationMode.MediumQuality);
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!photoViewer.IsOpen || viewerPhotos[viewerPhotoIndex].PhotoMediaId != photoId)
+                {
+                    bmp.Dispose();
+                    return;
+                }
+                viewerFullBitmap?.Dispose();
+                viewerFullBitmap = bmp;
+                photoViewer.SetBitmap(bmp);
+            });
+        }
+        catch
+        {
+        }
+    }
+
+    void ClosePhotoViewer()
+    {
+        photoViewer.Close();
+        viewerFullBitmap?.Dispose();
+        viewerFullBitmap = null;
+        RestoreFocus();
+    }
+
+    void OnServiceIncomingMessage(long chatId, MessageItem item)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            ChatItem? chat = null;
+            for (int i = 0; i < allChats.Count; i++)
+            {
+                if (allChats[i].Id == chatId)
+                {
+                    chat = allChats[i];
+                    break;
+                }
+            }
+
+            if (chat is not null)
+            {
+                string preview = !string.IsNullOrWhiteSpace(item.Text) ? item.Text : item.MediaBadge;
+                chat.LastMessage = preview.Replace('\n', ' ');
+                chat.Time = item.Time;
+
+                bool unreadFlipped = false;
+                if (chatId != activeChatId && !item.IsOutgoing)
+                {
+                    unreadFlipped = !chat.HasUnread;
+                    chat.Unread++;
+                    chat.HasUnread = true;
+                }
+
+                MoveChatToTopOfSection(chat);
+                chatTileTemplate.UpdateChatRow(chat);
+                if (unreadFlipped)
+                {
+                    RebuildFolderUnreadCounts();
+                    RenderFoldersBar();
+                }
+
+                if (service.Config.NotificationsEnabled
+                    && currentScreen == ScreenMode.Chats
+                    && chatId != activeChatId
+                    && !item.IsOutgoing
+                    && !chat.IsMuted)
+                {
+                    ShowToast(chat.Title, preview);
+                }
+            }
+
+            if (chatId == activeChatId)
+            {
+                bool exists = false;
+                for (int i = loadedMessages.Count - 1; i >= 0; i--)
+                {
+                    if (loadedMessages[i].Id == item.Id)
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+
+                if (!exists)
+                {
+                    bool wasAtBottom = selectedMessageIndex >= loadedMessages.Count - 1;
+                    loadedMessages.Add(item);
+                    if (wasAtBottom)
+                        selectedMessageIndex = loadedMessages.Count - 1;
+                    AppendSingleMessage(item, scrollToBottom: wasAtBottom);
+                    UpdateFooterLegend();
+                }
+
+                if (!item.IsOutgoing && chat is not null)
+                    _ = MarkChatReadAsync(chat, (int)item.Id);
+            }
+        });
+    }
+
+    void OnServiceTypingChanged(long chatId, string label)
+    {
+        if (chatId != activeChatId)
+            return;
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (chatId != activeChatId)
+                return;
+
+            chatHeaderSubtitle.Text = label;
+            chatHeaderSubtitle.Foreground = AppTheme.Current.Accent;
+            typingTimer.Stop();
+            typingTimer.Start();
+        });
+    }
+
+    void OnServiceUserStatusChanged(long userId, string statusTextValue)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            for (int i = 0; i < allChats.Count; i++)
+            {
+                if (allChats[i].Id == userId)
+                {
+                    allChats[i].Subtitle = statusTextValue;
+                    break;
+                }
+            }
+
+            if (userId == activeChatId)
+            {
+                baseChatSubtitle = statusTextValue;
+                if (!typingTimer.IsEnabled)
+                {
+                    chatHeaderSubtitle.Text = statusTextValue;
+                    chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
+                }
+            }
+        });
+    }
+
+    void MoveChatToTopOfSection(ChatItem chat)
+    {
+        int allIdx = allChats.IndexOf(chat);
+        if (allIdx > 0)
+        {
+            allChats.RemoveAt(allIdx);
+            allChats.Insert(0, chat);
+        }
+
+        int currentIdx = chats.IndexOf(chat);
+        if (currentIdx <= 0 || folders.Count == 0)
+            return;
+
+        HashSet<long> pinnedSet = new(folders[selectedFolderIndex].PinnedPeerIds);
+        if (pinnedSet.Contains(chat.Id))
+            return;
+
+        int targetIdx = 0;
+        while (targetIdx < chats.Count && pinnedSet.Contains(chats[targetIdx].Id))
+            targetIdx++;
+
+        if (currentIdx <= targetIdx)
+            return;
+
+        long prevSelectedId = chatListGrid.SelectedIndex >= 0 && chatListGrid.SelectedIndex < chats.Count
+            ? chats[chatListGrid.SelectedIndex].Id
+            : chat.Id;
+
+        chats.RemoveAt(currentIdx);
+        chats.Insert(targetIdx, chat);
+
+        int newSelectedIdx = chats.FindIndex(c => c.Id == prevSelectedId);
+        if (newSelectedIdx < 0)
+            newSelectedIdx = 0;
+
+        selectedChatIndex = newSelectedIdx;
+        chatListGrid.ShowItems(chats.Cast<object>().ToList(), newSelectedIdx, 0, o => ((ChatItem)o).Id);
+    }
+
+    void QueueAvatarsForRange(int startIndex, int count, CancellationToken ct)
+    {
+        if (chats.Count == 0 || ct.IsCancellationRequested)
+            return;
+
+        int start = Math.Clamp(startIndex, 0, chats.Count - 1);
+        int end = Math.Min(chats.Count, start + count);
+        for (int i = start; i < end; i++)
+        {
+            ChatItem chat = chats[i];
+            if (!chat.HasPhoto || avatarBitmaps.ContainsKey(chat.Id))
+                continue;
+
+            _ = LoadAvatarAsync(chat, chat.PhotoId, ct);
+        }
+    }
+
+    async Task LoadAvatarAsync(ChatItem chat, long photoId, CancellationToken ct)
+    {
+        if (!avatarsInFlight.Add(chat.Id))
+            return;
+
+        try
+        {
+            byte[]? bytes = await service.GetAvatarBytesAsync(chat.Id, photoId, ct);
+            if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
+                return;
+
+            Bitmap? bitmap = null;
+            try
+            {
+                using var ms = new MemoryStream(bytes);
+                bitmap = Bitmap.DecodeToWidth(ms, 44, BitmapInterpolationMode.MediumQuality);
+            }
+            catch
+            {
+                return;
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                bitmap.Dispose();
+                return;
+            }
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    bitmap.Dispose();
+                    return;
+                }
+
+                CacheAvatarBitmap(chat.Id, bitmap);
+                chatTileTemplate.ApplyAvatar(chat.Id, bitmap);
+
+                if (activeChatId == chat.Id)
+                    ApplyBitmapToAvatar(chatHeaderAvatar, chatHeaderInitials, bitmap);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            avatarsInFlight.Remove(chat.Id);
+        }
+    }
+
+    void CacheAvatarBitmap(long peerId, Bitmap bitmap)
+    {
+        if (avatarBitmaps.TryGetValue(peerId, out Bitmap? existing))
+        {
+            if (ReferenceEquals(existing, bitmap))
+                return;
+
+            avatarBitmapOrder.Remove(peerId);
+            avatarBitmaps[peerId] = bitmap;
+            avatarBitmapOrder.AddLast(peerId);
+            return;
+        }
+
+        avatarBitmaps[peerId] = bitmap;
+        avatarBitmapOrder.AddLast(peerId);
+
+        if (avatarBitmapOrder.Count <= MaxCachedAvatarBitmaps)
+            return;
+
+        LinkedListNode<long>? node = avatarBitmapOrder.First;
+        while (node is not null && avatarBitmapOrder.Count > MaxCachedAvatarBitmaps)
+        {
+            LinkedListNode<long>? next = node.Next;
+            long candidateId = node.Value;
+            if (!chatTileTemplate.IsPeerRealized(candidateId)
+                && !senderAvatarTargets.ContainsKey(candidateId)
+                && candidateId != activeChatId
+                && candidateId != service.AccountUserId)
+            {
+                avatarBitmapOrder.Remove(node);
+                if (avatarBitmaps.Remove(candidateId, out Bitmap? oldBmp))
+                    oldBmp.Dispose();
+            }
+            node = next;
+        }
+    }
+
+    void ResetAvatarBitmaps()
+    {
+        avatarLoadCts?.Cancel();
+        avatarsInFlight.Clear();
+        foreach (Bitmap bmp in avatarBitmaps.Values)
+            bmp.Dispose();
+        avatarBitmaps.Clear();
+        avatarBitmapOrder.Clear();
+    }
+
+    static void ApplyBitmapToAvatar(Border avatarBorder, TextBlock initialsBlock, Bitmap bitmap)
+    {
+        avatarBorder.Background = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
+        initialsBlock.IsVisible = false;
+    }
+
+    void SetHeaderAvatarFallback(string initials, string accentHex)
+    {
+        chatHeaderAvatar.Background = ParseBrush(accentHex, "#2B5278");
+        chatHeaderInitials.Text = initials;
+        chatHeaderInitials.IsVisible = !string.IsNullOrEmpty(initials);
+    }
+
+    void ApplyHeaderAvatar(ChatItem chat)
+    {
+        if (avatarBitmaps.TryGetValue(chat.Id, out Bitmap? bmp))
+            ApplyBitmapToAvatar(chatHeaderAvatar, chatHeaderInitials, bmp);
+        else
+            SetHeaderAvatarFallback(chat.Initials, chat.AccentHex);
+    }
+
+    async Task PromptTextAsync(string title, string description, string initialValue, Action<string> onResult)
+    {
+        if (Guide.IsAvailable && !Guide.IsVisible)
+        {
+            try
+            {
+                string? entered = await Guide.ShowKeyboardAsync(title, description, initialValue, maxLength: 512);
+                RestoreFocus();
+                if (entered is not null)
+                    onResult(entered);
+                return;
+            }
+            catch
+            {
+            }
+        }
+
+        keyboard.Open(title, initialValue, onResult, RestoreFocus);
+    }
+
+    void OpenComposer(MessageItem? replyTo)
+    {
+        if (service.State != LoginState.Connected || activeChatId == 0)
+            return;
+
+        ChatItem? chat = chats.FirstOrDefault(c => c.Id == activeChatId);
+        if (chat is null)
+            return;
+
+        string title = replyTo is not null
+            ? $"Ответ ({replyTo.Sender})"
+            : $"Сообщение: {chat.Title}";
+        string desc = replyTo is not null && !string.IsNullOrWhiteSpace(replyTo.Text)
+            ? $"На: {replyTo.Text[..Math.Min(48, replyTo.Text.Length)]}"
+            : "Введите текст сообщения";
+
+        _ = PromptTextAsync(
+            title,
+            desc,
+            "",
+            text =>
+            {
+                if (!string.IsNullOrWhiteSpace(text))
+                    _ = SendMessageAndRefreshAsync(chat, text, replyTo);
+            });
+    }
+
+    async Task SendMessageAndRefreshAsync(ChatItem chat, string text, MessageItem? replyTo)
+    {
+        statusText.Text = "Отправка...";
+        int replyId = replyTo is not null ? (int)replyTo.Id : 0;
+        MessageItem? sent = await service.SendMessageAsync(chat.Id, text, replyId);
+        if (sent is not null)
+        {
+            if (replyTo is not null)
+            {
+                sent.ReplySender = replyTo.Sender;
+                sent.ReplySnippet = !string.IsNullOrWhiteSpace(replyTo.Text) ? replyTo.Text.Replace('\n', ' ') : replyTo.MediaBadge;
+            }
+
+            if (activeChatId == chat.Id && !loadedMessages.Any(m => m.Id == sent.Id))
+            {
+                loadedMessages.Add(sent);
+                selectedMessageIndex = loadedMessages.Count - 1;
+                AppendSingleMessage(sent, scrollToBottom: true);
+            }
+
+            chat.LastMessage = text.Replace('\n', ' ');
+            chat.Time = sent.Time;
+            chatTileTemplate.UpdateChatRow(chat);
+            MoveChatToTopOfSection(chat);
+            UpdateStatusBadge();
+            UpdateFooterLegend();
+        }
+        else
+        {
+            statusText.Text = string.IsNullOrWhiteSpace(service.LastError)
+                ? "Не удалось отправить сообщение"
+                : service.LastError;
+        }
+    }
+
+    void UpdatePanelFocus()
+    {
+        ThemePalette p = AppTheme.Current;
+        chatsFocusBar.Background = focusOnMessages ? Brushes.Transparent : p.Accent;
+        messagesFocusBar.Background = focusOnMessages ? p.Accent : Brushes.Transparent;
+    }
+
+    void MoveSelectedMessage(int delta)
+    {
+        if (loadedMessages.Count == 0)
+            return;
+
+        if (selectedMessageIndex < 0)
+            selectedMessageIndex = loadedMessages.Count - 1;
+        else
+            selectedMessageIndex = Math.Clamp(selectedMessageIndex + delta, 0, loadedMessages.Count - 1);
+
+        HighlightSelectedMessage();
+        UpdateFooterLegend();
+
+        if (selectedMessageIndex < messageBubbleBorders.Count)
+            messagesScroll.EnsureChildVisible(messageBubbleBorders[selectedMessageIndex], padding: 28);
+
+        if (selectedMessageIndex <= 3)
+            TryLoadOlderMessages();
+    }
+
+    void NavigateDirection(GamePadButton dir)
+    {
+        if (keyboard.IsOpen)
+        {
+            keyboard.HandleButton(dir);
+            return;
+        }
+
+        if (proxyOverlay.IsVisible)
+        {
+            if (dir == GamePadButton.DPadUp)
+            {
+                selectedProxyIndex = Math.Max(0, selectedProxyIndex - 1);
+                HighlightMenuList(proxyEntries, selectedProxyIndex);
+            }
+            else if (dir == GamePadButton.DPadDown)
+            {
+                selectedProxyIndex = Math.Min(proxyEntries.Count - 1, selectedProxyIndex + 1);
+                HighlightMenuList(proxyEntries, selectedProxyIndex);
+            }
+            return;
+        }
+
+        if (actionOverlay.IsVisible)
+        {
+            if (actionEntries.Count == 0)
+                return;
+            if (dir == GamePadButton.DPadUp)
+            {
+                selectedActionIndex = Math.Max(0, selectedActionIndex - 1);
+                HighlightMenuList(actionEntries, selectedActionIndex);
+                actionModalScroll.EnsureChildVisible(actionEntries[selectedActionIndex].RowBorder, 10);
+            }
+            else if (dir == GamePadButton.DPadDown)
+            {
+                selectedActionIndex = Math.Min(actionEntries.Count - 1, selectedActionIndex + 1);
+                HighlightMenuList(actionEntries, selectedActionIndex);
+                actionModalScroll.EnsureChildVisible(actionEntries[selectedActionIndex].RowBorder, 10);
+            }
+            return;
+        }
+
+        if (profileOverlay.IsVisible)
+        {
+            if (profileEntries.Count == 0)
+                return;
+            if (dir == GamePadButton.DPadUp)
+            {
+                selectedProfileIndex = Math.Max(0, selectedProfileIndex - 1);
+                HighlightMenuList(profileEntries, selectedProfileIndex);
+            }
+            else if (dir == GamePadButton.DPadDown)
+            {
+                selectedProfileIndex = Math.Min(profileEntries.Count - 1, selectedProfileIndex + 1);
+                HighlightMenuList(profileEntries, selectedProfileIndex);
+            }
+            return;
+        }
+
+        if (currentScreen == ScreenMode.Auth)
+        {
+            if (authEntries.Count == 0)
+                return;
+            if (dir == GamePadButton.DPadUp)
+            {
+                selectedAuthIndex = Math.Max(0, selectedAuthIndex - 1);
+                HighlightMenuList(authEntries, selectedAuthIndex);
+            }
+            else if (dir == GamePadButton.DPadDown)
+            {
+                selectedAuthIndex = Math.Min(authEntries.Count - 1, selectedAuthIndex + 1);
+                HighlightMenuList(authEntries, selectedAuthIndex);
+            }
+            return;
+        }
+
+        if (currentScreen == ScreenMode.Settings)
+        {
+            if (dir == GamePadButton.DPadUp)
+            {
+                selectedSettingsIndex = Math.Max(0, selectedSettingsIndex - 1);
+                HighlightMenuList(settingsEntries, selectedSettingsIndex);
+                EnsureSelectedSettingVisible();
+            }
+            else if (dir == GamePadButton.DPadDown)
+            {
+                selectedSettingsIndex = Math.Min(settingsEntries.Count - 1, selectedSettingsIndex + 1);
+                HighlightMenuList(settingsEntries, selectedSettingsIndex);
+                EnsureSelectedSettingVisible();
+            }
+            return;
+        }
+
+        if (!focusOnMessages)
+            return;
+
+        switch (dir)
+        {
+            case GamePadButton.DPadUp:
+                MoveSelectedMessage(-1);
+                break;
+
+            case GamePadButton.DPadDown:
+                MoveSelectedMessage(+1);
+                break;
+
+            case GamePadButton.DPadLeft:
+                SetFocusOnMessages(false);
+                break;
+        }
+    }
+
+    void OnThumbStickMoved(object? sender, GamePadThumbStickMovedEventArgs e)
+    {
+        if (photoViewer.IsOpen || mediaPlayerOverlay.IsOpen)
+            return;
+
+        if (e.Side == GamePadSide.Right)
+        {
+            if (keyboard.IsOpen || proxyOverlay.IsVisible || profileOverlay.IsVisible || currentScreen == ScreenMode.Auth)
+                return;
+
+            if (Math.Abs(e.YPosition) > 0.05)
+            {
+                double delta = -e.YPosition * 28.0;
+                if (actionOverlay.IsVisible)
+                {
+                    actionModalScroll.ScrollBy(delta);
+                }
+                else if (currentScreen == ScreenMode.Settings)
+                {
+                    settingsScroll.ScrollBy(delta);
+                }
+                else
+                {
+                    messagesScroll.ScrollBy(delta);
+                    if (delta < 0 && messagesScroll.Offset <= 120)
+                        TryLoadOlderMessages();
+                }
+                e.Handled = true;
+            }
+            return;
+        }
+
+        if (e.Side == GamePadSide.Left)
+        {
+            if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !focusOnMessages)
+                return;
+
+            int dirY = Math.Abs(e.YPosition) >= Math.Abs(e.XPosition) && Math.Abs(e.YPosition) > 0.15
+                ? (e.YPosition > 0 ? 1 : -1)
+                : 0;
+            int dirX = dirY == 0 && Math.Abs(e.XPosition) > 0.25
+                ? (e.XPosition > 0 ? 1 : -1)
+                : 0;
+
+            if (dirY == 0 && dirX == 0)
+            {
+                lastLeftStickDirY = 0;
+                lastLeftStickDirX = 0;
+                nextLeftStickRepeatMs = 0;
+                return;
+            }
+
+            long nowMs = (long)XboxApp.Now;
+            if (nowMs <= 0)
+                nowMs = Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency;
+
+            bool changed = dirY != lastLeftStickDirY || dirX != lastLeftStickDirX;
+            if (!changed && nowMs < nextLeftStickRepeatMs)
+                return;
+
+            double mag = Math.Clamp(dirY != 0 ? Math.Abs(e.YPosition) : Math.Abs(e.XPosition), 0, 1);
+            lastLeftStickDirY = dirY;
+            lastLeftStickDirX = dirX;
+            nextLeftStickRepeatMs = nowMs + (changed ? 280 : Math.Max(110, (long)GamePadInput.AnalogRepeatMs(mag)));
+
+            if (dirY > 0) NavigateDirection(GamePadButton.DPadUp);
+            else if (dirY < 0) NavigateDirection(GamePadButton.DPadDown);
+            else if (dirX > 0) NavigateDirection(GamePadButton.DPadRight);
+            else if (dirX < 0) NavigateDirection(GamePadButton.DPadLeft);
+
+            e.Handled = true;
+        }
+    }
+
+    void OnGamePadButtonDown(object? sender, GamePadButtonEventArgs e)
+    {
+        if (mediaPlayerOverlay.IsOpen)
+        {
+            switch (e.Button)
+            {
+                case GamePadButton.A:
+                    mediaPlayerOverlay.TogglePlayPause();
+                    e.Handled = true;
+                    break;
+                case GamePadButton.LeftShoulder:
+                case GamePadButton.DPadLeft:
+                    mediaPlayerOverlay.SeekBy(-5);
+                    e.Handled = true;
+                    break;
+                case GamePadButton.RightShoulder:
+                case GamePadButton.DPadRight:
+                    mediaPlayerOverlay.SeekBy(+5);
+                    e.Handled = true;
+                    break;
+                case GamePadButton.B:
+                    mediaPlayerOverlay.Close();
+                    RestoreFocus();
+                    e.Handled = true;
+                    break;
+            }
+            return;
+        }
+
+        if (photoViewer.IsOpen)
+        {
+            switch (e.Button)
+            {
+                case GamePadButton.B:
+                    ClosePhotoViewer();
+                    e.Handled = true;
+                    break;
+                case GamePadButton.LeftShoulder:
+                case GamePadButton.DPadLeft:
+                    StepViewerPhoto(-1);
+                    e.Handled = true;
+                    break;
+                case GamePadButton.RightShoulder:
+                case GamePadButton.DPadRight:
+                    StepViewerPhoto(+1);
+                    e.Handled = true;
+                    break;
+            }
+            return;
+        }
+
+        if (keyboard.IsOpen)
+        {
+            if (keyboard.HandleButton(e.Button))
+                e.Handled = true;
+            return;
+        }
+
+        if (proxyOverlay.IsVisible)
+        {
+            HandleMenuInput(e, proxyEntries, ref selectedProxyIndex, () => RenderMenuList(proxyItemsPanel, proxyEntries, selectedProxyIndex), CloseProxyModal);
+            return;
+        }
+
+        if (actionOverlay.IsVisible)
+        {
+            HandleMenuInput(e, actionEntries, ref selectedActionIndex, () => RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex), CloseActionModal);
+            return;
+        }
+
+        if (profileOverlay.IsVisible)
+        {
+            HandleMenuInput(e, profileEntries, ref selectedProfileIndex, () => RenderMenuList(peerActionsPanel, profileEntries, selectedProfileIndex), CloseProfileModal);
+            return;
+        }
+
+        if (currentScreen == ScreenMode.Auth)
+        {
+            if (e.Button == GamePadButton.Y)
+            {
+                OpenProxyModal();
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Button == GamePadButton.B)
+            {
+                if (authStep == AuthStep.QrCode || authStep == AuthStep.Phone || authStep == AuthStep.Password2FA)
+                    ShowAuth(AuthStep.Method);
+                else if (authStep == AuthStep.Code)
+                    ShowAuth(AuthStep.Phone);
+                else if (authStep == AuthStep.Method)
+                    ShowAuth(AuthStep.ApiKeys);
+                e.Handled = true;
+                return;
+            }
+
+            HandleMenuInput(e, authEntries, ref selectedAuthIndex, () =>
+            {
+                if (authStep == AuthStep.QrCode)
+                    HighlightMenuList(authEntries, selectedAuthIndex);
+                else
+                    RenderMenuList(authBodyPanel, authEntries, selectedAuthIndex);
+            }, null);
+            return;
+        }
+
+        if (currentScreen == ScreenMode.Settings)
+        {
+            HandleMenuInput(e, settingsEntries, ref selectedSettingsIndex, RenderSettingsScreen, () => SwitchScreen(ScreenMode.Chats));
+            return;
+        }
+
+        switch (e.Button)
+        {
+            case GamePadButton.DPadUp:
+            case GamePadButton.DPadDown:
+            case GamePadButton.DPadLeft:
+                if (focusOnMessages)
+                {
+                    NavigateDirection(e.Button);
+                    e.Handled = true;
+                }
+                break;
+
+            case GamePadButton.DPadRight:
+                SetFocusOnMessages(true);
+                e.Handled = true;
+                break;
+
+            case GamePadButton.RightShoulder:
+                SwitchFolder(+1);
+                e.Handled = true;
+                break;
+
+            case GamePadButton.LeftShoulder:
+                SwitchFolder(-1);
+                e.Handled = true;
+                break;
+
+            case GamePadButton.RightStick:
+                if (focusOnMessages && activeChatId != 0)
+                    _ = OpenPeerProfileAsync(activeChatId);
+                else
+                    OpenPhotoViewer();
+                e.Handled = true;
+                break;
+
+            case GamePadButton.LeftStick:
+            case GamePadButton.Back:
+                OpenSearchPrompt();
+                e.Handled = true;
+                break;
+
+            case GamePadButton.A:
+                if (focusOnMessages)
+                {
+                    ActivateSelectedMessage();
+                    e.Handled = true;
+                }
+                break;
+
+            case GamePadButton.Start:
+                OpenComposer(replyTo: null);
+                e.Handled = true;
+                break;
+
+            case GamePadButton.B:
+                if (focusOnMessages)
+                {
+                    SetFocusOnMessages(false);
+                    e.Handled = true;
+                }
+                else if (!string.IsNullOrEmpty(searchQuery))
+                {
+                    searchQuery = "";
+                    _ = ApplyActiveFolderAsync(openFirstChat: true);
+                    e.Handled = true;
+                }
+                break;
+
+            case GamePadButton.X:
+                ShowSettings();
+                e.Handled = true;
+                break;
+
+            case GamePadButton.Y:
+                if (focusOnMessages)
+                    OpenMessageActionMenu();
+                else
+                    _ = LoadChatsAsync();
+                e.Handled = true;
+                break;
+        }
+    }
+
+    void HandleMenuInput(GamePadButtonEventArgs e, List<MenuRowEntry> entries, ref int selectedIndex, Action refreshUi, Action? onBack)
+    {
+        switch (e.Button)
+        {
+            case GamePadButton.DPadUp:
+            case GamePadButton.DPadDown:
+                NavigateDirection(e.Button);
+                e.Handled = true;
+                break;
+
+            case GamePadButton.A:
+                if (selectedIndex < 0 || selectedIndex >= entries.Count)
+                    break;
+                MenuRowEntry entry = entries[selectedIndex];
+                if ((entry.IsAction || entry.IsReadOnlyInfo) && entry.Callback is not null)
+                {
+                    _ = entry.Callback();
+                }
+                else
+                {
+                    _ = PromptTextAsync(
+                        entry.Label,
+                        string.IsNullOrWhiteSpace(entry.Placeholder) ? entry.Label : entry.Placeholder,
+                        entry.ValueGetter(),
+                        newValue =>
+                        {
+                            entry.ValueSetter(newValue);
+                            refreshUi();
+                        });
+                }
+                e.Handled = true;
+                break;
+
+            case GamePadButton.B:
+                if (onBack is not null)
+                {
+                    onBack();
+                    e.Handled = true;
+                }
+                break;
+        }
+    }
+
+    static IBrush ParseBrush(string hex, string fallback)
+    {
+        if (Color.TryParse(hex, out Color color))
+            return new SolidColorBrush(color);
+        return new SolidColorBrush(Color.Parse(fallback));
+    }
+}
