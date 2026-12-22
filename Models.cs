@@ -182,6 +182,28 @@ sealed class MessageItem
     public string ForwardedFrom { get; set; } = "";
     public bool IsEdited { get; set; }
     public int Views { get; set; }
+    public PollData? Poll { get; set; }
+}
+
+sealed class PollOptionItem
+{
+    public string Option { get; set; } = "";
+    public string Text { get; set; } = "";
+    public int Voters { get; set; }
+    public bool Chosen { get; set; }
+    public bool Correct { get; set; }
+}
+
+sealed class PollData
+{
+    public long PollId { get; set; }
+    public string Question { get; set; } = "";
+    public bool IsClosed { get; set; }
+    public bool IsQuiz { get; set; }
+    public bool MultipleChoice { get; set; }
+    public int TotalVoters { get; set; }
+    public List<PollOptionItem> Options { get; set; } = new();
+    public bool HasVoted => Options.Exists(o => o.Chosen);
 }
 
 sealed class PeerProfileInfo

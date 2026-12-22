@@ -255,6 +255,7 @@ sealed partial class MainView : UserControl
         service.OutboxReadUpdated += OnServiceOutboxReadUpdated;
         service.SyncStateChanged += OnServiceSyncStateChanged;
         service.ConnectionLost += OnServiceConnectionLost;
+        service.PollUpdated += OnServicePollUpdated;
 
         AttachedToVisualTree += OnAttached;
         DetachedFromVisualTree += OnDetached;
@@ -399,6 +400,7 @@ sealed partial class MainView : UserControl
                         ? "Пауза"
                         : "Слушать",
                 MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => "Смотреть",
+                MediaKind.Poll => sel.Poll is { IsClosed: false } ? "Голосовать" : "",
                 _ => activeChatCanSend ? "Ответить" : "",
             };
         }
@@ -1145,6 +1147,216 @@ sealed partial class MainView : UserControl
         Dispatcher.UIThread.Post(UpdateStatusBadge);
     }
 
+    Control BuildPollControl(PollData poll)
+    {
+        ThemePalette p = AppTheme.Current;
+        bool showResults = poll.HasVoted || poll.IsClosed;
+        string typeLabel = poll.IsQuiz ? "Викторина" : poll.IsClosed ? "Опрос завершён" : "Опрос";
+        string votersLabel = poll.TotalVoters > 0
+            ? $"{typeLabel} · {TelegramService.FormatCompactCount(poll.TotalVoters)} голос."
+            : typeLabel;
+
+        var panel = new StackPanel { Spacing = 6, MinWidth = 310, MaxWidth = 480 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = string.IsNullOrWhiteSpace(poll.Question) ? "Опрос" : poll.Question,
+            FontSize = AppTheme.Fs(16),
+            FontWeight = FontWeight.SemiBold,
+            Foreground = Brushes.White,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = votersLabel,
+            FontSize = AppTheme.Fs(12),
+            Foreground = p.TextMuted,
+        });
+
+        for (int i = 0; i < poll.Options.Count; i++)
+        {
+            PollOptionItem opt = poll.Options[i];
+            int pct = showResults && poll.TotalVoters > 0
+                ? (int)Math.Round(opt.Voters * 100.0 / poll.TotalVoters, MidpointRounding.AwayFromZero)
+                : 0;
+
+            var headerDock = new DockPanel { LastChildFill = true };
+            if (showResults)
+            {
+                var pctText = new TextBlock
+                {
+                    Text = opt.Chosen ? $"{pct}% *" : $"{pct}%",
+                    FontSize = AppTheme.Fs(13),
+                    FontWeight = FontWeight.Bold,
+                    Foreground = opt.Chosen ? p.Accent : Brushes.Gainsboro,
+                    Margin = new Thickness(8, 0, 0, 0),
+                };
+                DockPanel.SetDock(pctText, Dock.Right);
+                headerDock.Children.Add(pctText);
+            }
+
+            headerDock.Children.Add(new TextBlock
+            {
+                Text = opt.Text,
+                FontSize = AppTheme.Fs(14),
+                Foreground = opt.Chosen ? Brushes.White : Brushes.Gainsboro,
+                TextWrapping = TextWrapping.Wrap,
+            });
+
+            var optStack = new StackPanel { Spacing = 3 };
+            optStack.Children.Add(headerDock);
+
+            if (showResults)
+            {
+                var track = new Border
+                {
+                    Height = 5,
+                    CornerRadius = new CornerRadius(2.5),
+                    Background = p.FieldBg,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    ClipToBounds = true,
+                    Child = new Border
+                    {
+                        Height = 5,
+                        CornerRadius = new CornerRadius(2.5),
+                        Width = Math.Round(2.8 * Math.Clamp(pct, 0, 100)),
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        Background = opt.Correct ? OnlineDotBrush : (opt.Chosen ? p.Accent : p.TextMuted),
+                    },
+                };
+                optStack.Children.Add(track);
+            }
+
+            panel.Children.Add(new Border
+            {
+                Background = p.ReplyBg,
+                BorderBrush = opt.Chosen ? p.Accent : Brushes.Transparent,
+                BorderThickness = new Thickness(opt.Chosen ? 1.5 : 0),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 6),
+                Child = optStack,
+            });
+        }
+
+        if (!poll.IsClosed)
+        {
+            panel.Children.Add(new TextBlock
+            {
+                Text = poll.HasVoted ? "A — изменить / отменить голос" : "A — проголосовать",
+                FontSize = AppTheme.Fs(12),
+                Foreground = p.Accent,
+                Margin = new Thickness(0, 2, 0, 0),
+            });
+        }
+
+        return panel;
+    }
+
+    void OpenPollVoteModal(MessageItem msg)
+    {
+        if (msg.Poll is null || msg.Poll.IsClosed)
+            return;
+
+        PollData poll = msg.Poll;
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = string.IsNullOrWhiteSpace(poll.Question) ? "Опрос" : poll.Question;
+        actionModalSubtitle.Text = poll.TotalVoters > 0
+            ? $"Всего голосов: {TelegramService.FormatCompactCount(poll.TotalVoters)}"
+            : "Выберите вариант ответа";
+
+        foreach (PollOptionItem opt in poll.Options)
+        {
+            string optKey = opt.Option;
+            string label = opt.Chosen ? $"{opt.Text}  (выбран)" : opt.Text;
+            actionEntries.Add(new MenuRowEntry(label, opt.Chosen, async () =>
+            {
+                CloseActionModal();
+                PollData? updated = await service.VotePollAsync(activeChatId, (int)msg.Id, new[] { optKey });
+                if (updated is not null)
+                {
+                    MergePollUpdate(poll, updated);
+                    RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                    ShowToast("X360Gram", "Голос учтён");
+                }
+                else if (!string.IsNullOrWhiteSpace(service.LastError))
+                {
+                    ShowToast("Ошибка", service.LastError);
+                }
+            }));
+        }
+
+        if (poll.HasVoted && !poll.IsQuiz)
+        {
+            actionEntries.Add(new MenuRowEntry("Отменить голос", false, async () =>
+            {
+                CloseActionModal();
+                PollData? updated = await service.VotePollAsync(activeChatId, (int)msg.Id, Array.Empty<string>());
+                if (updated is not null)
+                {
+                    MergePollUpdate(poll, updated);
+                    RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                    ShowToast("X360Gram", "Голос отменён");
+                }
+                else if (!string.IsNullOrWhiteSpace(service.LastError))
+                {
+                    ShowToast("Ошибка", service.LastError);
+                }
+            }, isDanger: true));
+        }
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionModalScroll.ScrollToTop();
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    static void MergePollUpdate(PollData target, PollData update)
+    {
+        if (update.TotalVoters > 0 || update.Options.Count > 0)
+            target.TotalVoters = update.TotalVoters;
+        if (update.IsClosed)
+            target.IsClosed = true;
+        if (!string.IsNullOrWhiteSpace(update.Question))
+            target.Question = update.Question;
+
+        foreach (PollOptionItem uo in update.Options)
+        {
+            PollOptionItem? existing = target.Options.Find(o => o.Option == uo.Option);
+            if (existing is not null)
+            {
+                existing.Voters = uo.Voters;
+                existing.Chosen = uo.Chosen;
+                existing.Correct = uo.Correct;
+                if (!string.IsNullOrWhiteSpace(uo.Text))
+                    existing.Text = uo.Text;
+            }
+            else if (!string.IsNullOrWhiteSpace(uo.Text))
+            {
+                target.Options.Add(uo);
+            }
+        }
+    }
+
+    void OnServicePollUpdated(long pollId, PollData update)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            bool changed = false;
+            for (int i = 0; i < loadedMessages.Count; i++)
+            {
+                PollData? pd = loadedMessages[i].Poll;
+                if (pd is not null && pd.PollId == pollId)
+                {
+                    MergePollUpdate(pd, update);
+                    changed = true;
+                }
+            }
+            if (changed)
+                RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+        });
+    }
+
     void OnServiceConnectionLost(string reason)
     {
         Dispatcher.UIThread.Post(() =>
@@ -1855,6 +2067,16 @@ sealed partial class MainView : UserControl
         actionModalTitle.Text = "Действия с сообщением";
         string preview = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : msg.MediaBadge;
         actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Sender) ? preview : $"{msg.Sender}: {preview}";
+
+        if (msg.Poll is { IsClosed: false })
+        {
+            actionEntries.Add(new MenuRowEntry("Проголосовать", true, () =>
+            {
+                CloseActionModal();
+                OpenPollVoteModal(msg);
+                return Task.CompletedTask;
+            }));
+        }
 
         if (activeChatCanSend)
         {
@@ -2926,6 +3148,9 @@ sealed partial class MainView : UserControl
             case MediaKind.Audio:
                 return BuildVoiceBubbleControl(msg);
 
+            case MediaKind.Poll when msg.Poll is not null:
+                return BuildPollControl(msg.Poll);
+
             case MediaKind.VideoNote when msg.DocumentId != 0:
                 return BuildVideoPreviewControl(msg, isRound: true);
 
@@ -3154,6 +3379,10 @@ sealed partial class MainView : UserControl
             case MediaKind.Video when msg.DocumentId != 0:
             case MediaKind.Gif when msg.DocumentId != 0:
                 _ = OpenVideoOverlayAsync(msg);
+                break;
+
+            case MediaKind.Poll when msg.Poll is { IsClosed: false }:
+                OpenPollVoteModal(msg);
                 break;
 
             default:

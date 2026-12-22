@@ -63,6 +63,7 @@ sealed class TelegramService : IDisposable
     public event Action<long, int>? OutboxReadUpdated;
     public event Action<SyncPhase>? SyncStateChanged;
     public event Action<string>? ConnectionLost;
+    public event Action<long, PollData>? PollUpdated;
 
     public bool IsClientDisconnected => client is null || client.Disconnected;
 
@@ -498,6 +499,17 @@ sealed class TelegramService : IDisposable
                             {
                                 readOutboxMaxByChat.AddOrUpdate(peerId, rco.max_id, (_, prev) => Math.Max(prev, rco.max_id));
                                 OutboxReadUpdated?.Invoke(peerId, rco.max_id);
+                            }
+                            break;
+                        }
+
+                    case UpdateMessagePoll ump:
+                        {
+                            PollData? updated = MapPoll(ump.poll, ump.results);
+                            if (updated is not null)
+                            {
+                                updated.PollId = ump.poll_id;
+                                PollUpdated?.Invoke(ump.poll_id, updated);
                             }
                             break;
                         }
@@ -1772,6 +1784,7 @@ sealed class TelegramService : IDisposable
                 item.MediaKind = MediaKind.Poll;
                 string q = TextSanitizer.Clean(poll.poll?.question?.text);
                 item.MediaBadge = string.IsNullOrWhiteSpace(q) ? "Опрос" : $"Опрос: {q}";
+                item.Poll = MapPoll(poll.poll, poll.results);
                 break;
 
             case MessageMediaGeo:
@@ -1826,6 +1839,100 @@ sealed class TelegramService : IDisposable
                 item.MediaKind = MediaKind.Other;
                 item.MediaBadge = "Медиа";
                 break;
+        }
+    }
+
+    static PollData? MapPoll(Poll? poll, PollResults? results)
+    {
+        if (poll is null && results is null)
+            return null;
+
+        var data = new PollData
+        {
+            PollId = poll?.id ?? 0,
+            Question = TextSanitizer.Clean(poll?.question?.text),
+            IsClosed = poll?.flags.HasFlag(Poll.Flags.closed) ?? false,
+            IsQuiz = poll?.flags.HasFlag(Poll.Flags.quiz) ?? false,
+            MultipleChoice = poll?.flags.HasFlag(Poll.Flags.multiple_choice) ?? false,
+            TotalVoters = results?.total_voters ?? 0,
+        };
+
+        var votersByOpt = new Dictionary<string, PollAnswerVoters>(StringComparer.Ordinal);
+        if (results?.results is not null)
+        {
+            foreach (PollAnswerVoters v in results.results)
+            {
+                if (!string.IsNullOrEmpty(v.option))
+                    votersByOpt[v.option] = v;
+            }
+        }
+
+        if (poll?.answers is not null)
+        {
+            foreach (PollAnswerBase ab in poll.answers)
+            {
+                if (ab is not PollAnswer pa)
+                    continue;
+                votersByOpt.TryGetValue(pa.option ?? "", out PollAnswerVoters? v);
+                data.Options.Add(new PollOptionItem
+                {
+                    Option = pa.option ?? "",
+                    Text = TextSanitizer.Clean(pa.text?.text),
+                    Voters = v?.voters ?? 0,
+                    Chosen = v?.flags.HasFlag(PollAnswerVoters.Flags.chosen) ?? false,
+                    Correct = v?.flags.HasFlag(PollAnswerVoters.Flags.correct) ?? false,
+                });
+            }
+        }
+        else if (results?.results is not null)
+        {
+            foreach (PollAnswerVoters v in results.results)
+            {
+                data.Options.Add(new PollOptionItem
+                {
+                    Option = v.option ?? "",
+                    Voters = v.voters,
+                    Chosen = v.flags.HasFlag(PollAnswerVoters.Flags.chosen),
+                    Correct = v.flags.HasFlag(PollAnswerVoters.Flags.correct),
+                });
+            }
+        }
+
+        return data;
+    }
+
+    public async Task<PollData?> VotePollAsync(long chatId, int messageId, string[] options)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+        {
+            LastError = "Нет активного подключения к Telegram.";
+            return null;
+        }
+
+        try
+        {
+            UpdatesBase updates = await client.Messages_SendVote(peer, messageId, options).ConfigureAwait(false);
+            if (updates.UpdateList is not null)
+            {
+                foreach (Update u in updates.UpdateList)
+                {
+                    if (u is UpdateMessagePoll ump)
+                    {
+                        PollData? pd = MapPoll(ump.poll, ump.results);
+                        if (pd is not null)
+                            pd.PollId = ump.poll_id;
+                        LastError = "";
+                        return pd;
+                    }
+                }
+            }
+            LastError = "";
+            return null;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return null;
         }
     }
 
