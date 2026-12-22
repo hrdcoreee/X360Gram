@@ -103,6 +103,7 @@ sealed partial class MainView : UserControl
     readonly TelegramService service = new();
     readonly List<ChatItem> allChats = new();
     readonly List<ChatItem> chats = new();
+    readonly List<ChatItem> globalSearchResults = new();
     readonly List<ChatFolder> folders = new();
     readonly List<Border> folderTabs = new();
     readonly Dictionary<int, int> folderUnreadCounts = new();
@@ -145,6 +146,7 @@ sealed partial class MainView : UserControl
     CancellationTokenSource? photoLoadCts;
     CancellationTokenSource? qrCts;
     CancellationTokenSource? reconnectCts;
+    CancellationTokenSource? globalSearchCts;
     bool isReconnecting;
     TopLevel? attachedTopLevel;
 
@@ -299,6 +301,7 @@ sealed partial class MainView : UserControl
         photoLoadCts?.Cancel();
         qrCts?.Cancel();
         reconnectCts?.Cancel();
+        globalSearchCts?.Cancel();
         connectionWatchTimer.Stop();
         toastTimer.Stop();
         typingTimer.Stop();
@@ -952,6 +955,7 @@ sealed partial class MainView : UserControl
     {
         StopVoicePlayback();
         reconnectCts?.Cancel();
+        globalSearchCts?.Cancel();
         connectionWatchTimer.Stop();
         mediaPlayerOverlay.Close();
         ClosePhotoViewer();
@@ -1471,16 +1475,160 @@ sealed partial class MainView : UserControl
         if (service.State != LoginState.Connected)
             return;
 
+        if (focusOnMessages && activeChatId != 0)
+        {
+            _ = PromptTextAsync(
+                "Поиск в чате",
+                "Введите слово или фразу для поиска по сообщениям",
+                "",
+                query =>
+                {
+                    if (!string.IsNullOrWhiteSpace(query))
+                        _ = RunInChatSearchAsync(activeChatId, query.Trim());
+                });
+            return;
+        }
+
         _ = PromptTextAsync(
-            "Поиск чатов",
-            "Введите часть названия (оставьте пустым для сброса)",
+            "Поиск чатов и @username",
+            "Введите название или @username (пусто — сброс)",
             searchQuery,
             query =>
             {
                 searchQuery = query.Trim();
+                globalSearchResults.Clear();
+                globalSearchCts?.Cancel();
                 SetFocusOnMessages(false);
                 _ = ApplyActiveFolderAsync(openFirstChat: true);
+                if (searchQuery.Length >= 3)
+                {
+                    globalSearchCts = new CancellationTokenSource();
+                    _ = RunGlobalSearchAsync(searchQuery, globalSearchCts.Token);
+                }
             });
+    }
+
+    async Task RunGlobalSearchAsync(string query, CancellationToken ct)
+    {
+        try
+        {
+            List<ChatItem> found = await service.SearchGlobalChatsAsync(query, limit: 15, ct);
+            if (ct.IsCancellationRequested || searchQuery != query)
+                return;
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ct.IsCancellationRequested || searchQuery != query)
+                    return;
+
+                globalSearchResults.Clear();
+                var existingIds = new HashSet<long>(allChats.Select(c => c.Id));
+                foreach (ChatItem item in found)
+                {
+                    if (!existingIds.Contains(item.Id))
+                        globalSearchResults.Add(item);
+                }
+
+                if (globalSearchResults.Count == 0)
+                    return;
+
+                chats.AddRange(globalSearchResults);
+                chatListGrid.Items = chats.Cast<object>().ToList();
+                if (avatarLoadCts is not null)
+                    QueueAvatarsForRange(Math.Max(0, chats.Count - globalSearchResults.Count), globalSearchResults.Count, avatarLoadCts.Token);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    async Task RunInChatSearchAsync(long chatId, string query)
+    {
+        ShowToast("Поиск", $"Ищем «{query}»...");
+        List<MessageItem> found = await service.SearchMessagesInChatAsync(chatId, query, limit: 25);
+        if (activeChatId != chatId)
+            return;
+
+        if (found.Count == 0)
+        {
+            ShowToast("Поиск в чате", "Ничего не найдено");
+            return;
+        }
+
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = $"Поиск: {query}";
+        actionModalSubtitle.Text = $"Найдено сообщений: {found.Count}";
+
+        foreach (MessageItem m in found)
+        {
+            string snippet = !string.IsNullOrWhiteSpace(m.Text) ? m.Text.Replace('\n', ' ') : m.MediaBadge;
+            if (snippet.Length > 72)
+                snippet = snippet[..72] + "...";
+            long targetId = m.Id;
+            string label = string.IsNullOrWhiteSpace(m.Sender) ? snippet : $"{m.Sender}: {snippet}";
+            actionEntries.Add(new MenuRowEntry(label, () => m.Time, () =>
+            {
+                CloseActionModal();
+                _ = JumpToMessageAsync(targetId);
+                return Task.CompletedTask;
+            }));
+        }
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionModalScroll.ScrollToTop();
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    async Task JumpToMessageAsync(long targetMsgId)
+    {
+        if (activeChatId == 0 || targetMsgId <= 0)
+            return;
+
+        int existingIdx = FindLoadedMessageIndexById(targetMsgId);
+        if (existingIdx >= 0)
+        {
+            selectedMessageIndex = existingIdx;
+            SetFocusOnMessages(true);
+            HighlightSelectedMessage();
+            if (existingIdx < messageBubbleBorders.Count)
+                messagesScroll.EnsureChildVisible(messageBubbleBorders[existingIdx], padding: 48);
+            return;
+        }
+
+        long chatId = activeChatId;
+        ShowToast("Переход", "Загрузка сообщения...");
+        List<MessageItem> around = await service.GetMessagesAroundAsync(chatId, (int)targetMsgId, halfWindow: 12);
+        if (activeChatId != chatId || around.Count == 0)
+        {
+            ShowToast("Переход", "Сообщение не найдено");
+            return;
+        }
+
+        loadedMessages.Clear();
+        loadedMessages.AddRange(around);
+        oldestLoadedMessageId = (int)loadedMessages[0].Id;
+        hasMoreHistory = true;
+
+        int newIdx = FindLoadedMessageIndexById(targetMsgId);
+        selectedMessageIndex = newIdx >= 0 ? newIdx : loadedMessages.Count - 1;
+        RebuildMessageViews(preserveScroll: false, scrollToBottom: false);
+        SetFocusOnMessages(true);
+        if (selectedMessageIndex >= 0 && selectedMessageIndex < messageBubbleBorders.Count)
+            messagesScroll.EnsureChildVisible(messageBubbleBorders[selectedMessageIndex], padding: 48);
+    }
+
+    int FindLoadedMessageIndexById(long messageId)
+    {
+        for (int i = 0; i < loadedMessages.Count; i++)
+        {
+            if (loadedMessages[i].Id == messageId)
+                return i;
+        }
+        return -1;
     }
 
     void UpdateStatusBadge()
@@ -4172,6 +4320,8 @@ sealed partial class MainView : UserControl
                 else if (!string.IsNullOrEmpty(searchQuery))
                 {
                     searchQuery = "";
+                    globalSearchResults.Clear();
+                    globalSearchCts?.Cancel();
                     _ = ApplyActiveFolderAsync(openFirstChat: true);
                     e.Handled = true;
                 }

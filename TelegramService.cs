@@ -1413,6 +1413,173 @@ sealed class TelegramService : IDisposable
         return concrete.LastOrDefault(s => s.w <= 1280) ?? concrete[^1];
     }
 
+    public async Task<List<ChatItem>> SearchGlobalChatsAsync(string query, int limit = 15, CancellationToken ct = default)
+    {
+        var results = new List<ChatItem>();
+        if (State != LoginState.Connected || client is null || string.IsNullOrWhiteSpace(query))
+            return results;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Contacts_Found found = await client.Contacts_Search(query.Trim(), limit: limit).ConfigureAwait(false);
+            IngestUsersAndChats(found.users, found.chats);
+
+            var seen = new HashSet<long>();
+            void AddPeers(Peer[]? peers)
+            {
+                if (peers is null)
+                    return;
+                foreach (Peer p in peers)
+                {
+                    if (!seen.Add(p.ID))
+                        continue;
+                    IPeerInfo? info = found.UserOrChat(p);
+                    if (info is null)
+                        continue;
+
+                    peersById[p.ID] = info.ToInputPeer();
+                    peerInfosById[p.ID] = info;
+
+                    string title = info switch
+                    {
+                        User u => TextSanitizer.CleanName(FormatUserName(u), u.username, $"Чат {p.ID}"),
+                        ChatBase c => TextSanitizer.CleanName(c.Title, fallback: $"Чат {p.ID}"),
+                        _ => $"Чат {p.ID}",
+                    };
+
+                    bool isUser = false, isContact = false, isBot = false, isGroup = false, isChannel = false;
+                    bool hasPhoto = false;
+                    long photoId = 0;
+                    int members = 0;
+                    string subtitle = "Глобальный поиск";
+
+                    switch (info)
+                    {
+                        case User u:
+                            isUser = true;
+                            isContact = u.flags.HasFlag(User.Flags.contact);
+                            isBot = u.flags.HasFlag(User.Flags.bot);
+                            if (u.photo is UserProfilePhoto up) { hasPhoto = true; photoId = up.photo_id; }
+                            subtitle = !string.IsNullOrWhiteSpace(u.username) ? $"@{u.username} · Глобальный поиск" : "Глобальный поиск";
+                            break;
+                        case Channel ch:
+                            isChannel = ch.IsChannel;
+                            isGroup = !ch.IsChannel;
+                            members = ch.participants_count;
+                            if (ch.photo is ChatPhoto cp) { hasPhoto = true; photoId = cp.photo_id; }
+                            string chSub = members > 0 ? FormatMembersSubtitle(members, 0, isChannel) : (isChannel ? "Канал" : "Супергруппа");
+                            subtitle = !string.IsNullOrWhiteSpace(ch.username) ? $"@{ch.username} · {chSub}" : chSub;
+                            break;
+                        case Chat c:
+                            isGroup = true;
+                            members = c.participants_count;
+                            if (c.photo is ChatPhoto cp2) { hasPhoto = true; photoId = cp2.photo_id; }
+                            subtitle = members > 0 ? FormatMembersSubtitle(members, 0, false) : "Группа";
+                            break;
+                    }
+
+                    results.Add(new ChatItem
+                    {
+                        Id = p.ID,
+                        Title = title,
+                        Subtitle = subtitle,
+                        LastMessage = subtitle,
+                        Initials = TextSanitizer.BuildInitials(title),
+                        AccentHex = AvatarColorFor(p.ID),
+                        IsUser = isUser,
+                        IsContact = isContact,
+                        IsBot = isBot,
+                        IsGroup = isGroup,
+                        IsChannel = isChannel,
+                        HasPhoto = hasPhoto,
+                        PhotoId = photoId,
+                        ParticipantsCount = members,
+                        CanSendMessages = ComputeCanSendMessages(info),
+                    });
+                }
+            }
+
+            AddPeers(found.my_results);
+            AddPeers(found.results);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+
+        return results;
+    }
+
+    public async Task<List<MessageItem>> SearchMessagesInChatAsync(long chatId, string query, int limit = 25, CancellationToken ct = default)
+    {
+        var items = new List<MessageItem>();
+        if (State != LoginState.Connected || client is null || string.IsNullOrWhiteSpace(query) || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return items;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_MessagesBase res = await client.Messages_Search(peer, query.Trim(), null, limit: limit)
+                .ConfigureAwait(false);
+            IngestMessagesResult(res);
+            if (res.Messages is not null)
+            {
+                foreach (MessageBase mb in res.Messages)
+                {
+                    if (mb is Message m)
+                        items.Add(MapMessage(m, null, chatId));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+        }
+
+        return items;
+    }
+
+    public async Task<List<MessageItem>> GetMessagesAroundAsync(long chatId, int targetMsgId, int halfWindow = 12, CancellationToken ct = default)
+    {
+        var items = new List<MessageItem>();
+        if (State != LoginState.Connected || client is null || targetMsgId <= 0 || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return items;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_MessagesBase history = await client.Messages_GetHistory(
+                peer,
+                offset_id: targetMsgId,
+                add_offset: -halfWindow,
+                limit: halfWindow * 2 + 1).ConfigureAwait(false);
+            IngestMessagesResult(history);
+
+            var pageLookup = new Dictionary<int, Message>();
+            foreach (MessageBase mb in history.Messages)
+            {
+                if (mb is Message msg)
+                    pageLookup[msg.ID] = msg;
+            }
+
+            foreach (MessageBase mb in history.Messages.Reverse())
+            {
+                if (mb is Message m)
+                    items.Add(MapMessage(m, pageLookup, chatId));
+            }
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+        }
+
+        return items;
+    }
+
     public async Task<List<MessageItem>> GetMessagesAsync(long chatId, int offsetId = 0, int limit = 35, CancellationToken ct = default)
     {
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
