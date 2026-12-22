@@ -81,6 +81,7 @@ sealed class ChatItem
     public bool IsGroup { get; set; }
     public bool IsChannel { get; set; }
     public bool IsMuted { get; set; }
+    public bool IsPinned { get; set; }
     public bool IsArchived { get; set; }
     public bool HasUnread { get; set; }
     public bool HasPhoto { get; set; }

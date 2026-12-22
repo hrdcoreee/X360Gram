@@ -997,6 +997,7 @@ sealed class TelegramService : IDisposable
                     IsGroup = isGroup,
                     IsChannel = isChannel,
                     IsMuted = isMuted,
+                    IsPinned = dialog.flags.HasFlag(Dialog.Flags.pinned),
                     IsArchived = dialog.folder_id == 1,
                     HasUnread = dialog.unread_count > 0 || dialog.flags.HasFlag(Dialog.Flags.unread_mark),
                     HasPhoto = hasPhoto,
@@ -2033,6 +2034,68 @@ sealed class TelegramService : IDisposable
             HasPhoto = u.photo is UserProfilePhoto,
             PhotoId = u.photo is UserProfilePhoto up ? up.photo_id : 0,
         };
+    }
+
+    public async Task<bool> ToggleChatPinnedAsync(long chatId, bool pinned)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return false;
+
+        try
+        {
+            await client.Messages_ToggleDialogPin(new InputDialogPeer { peer = peer }, pinned).ConfigureAwait(false);
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public async Task<bool> SetChatArchivedAsync(long chatId, bool archived)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return false;
+
+        try
+        {
+            await client.Folders_EditPeerFolders(new[]
+            {
+                new InputFolderPeer { peer = peer, folder_id = archived ? 1 : 0 },
+            }).ConfigureAwait(false);
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public async Task<bool> MarkChatAllReadAsync(long chatId, int maxMessageId)
+    {
+        if (State != LoginState.Connected || client is null || maxMessageId <= 0)
+            return false;
+
+        try
+        {
+            if (chatsById.TryGetValue(chatId, out ChatBase? cb) && cb is Channel ch)
+                await client.Channels_ReadHistory(ch, maxMessageId).ConfigureAwait(false);
+            else if (peersById.TryGetValue(chatId, out InputPeer? peer))
+                await client.Messages_ReadHistory(peer, maxMessageId).ConfigureAwait(false);
+            else
+                return false;
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
     }
 
     public async Task<bool> SetChatMutedAsync(long peerId, bool mute)

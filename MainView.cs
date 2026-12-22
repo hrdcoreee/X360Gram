@@ -373,12 +373,12 @@ sealed partial class MainView : UserControl
             if (string.IsNullOrEmpty(searchQuery))
             {
                 footerLegend.Text = activeChatId != 0 && activeChatCanSend
-                    ? "A Открыть   LB RB Папки   BACK Поиск   START Написать   X Настройки   Y Обновить"
-                    : "A Открыть   LB RB Папки   BACK Поиск   X Настройки   Y Обновить";
+                    ? "A Открыть   LB RB Папки   BACK Поиск   START Написать   X Настройки   Y Действия"
+                    : "A Открыть   LB RB Папки   BACK Поиск   X Настройки   Y Действия";
             }
             else
             {
-                footerLegend.Text = "A Открыть   B Сброс поиска   LB RB Папки   X Настройки   Y Обновить";
+                footerLegend.Text = "A Открыть   B Сброс поиска   LB RB Папки   X Настройки   Y Действия";
             }
             return;
         }
@@ -1558,6 +1558,132 @@ sealed partial class MainView : UserControl
     }
 
     // ==================== MESSAGE ACTIONS, FORWARD & PROFILE ====================
+
+    void OpenChatActionMenu()
+    {
+        int idx = chatListGrid.SelectedIndex;
+        if (idx < 0 || idx >= chats.Count)
+        {
+            _ = LoadChatsAsync(preserveSelection: true);
+            return;
+        }
+
+        ChatItem chat = chats[idx];
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+
+        actionModalTitle.Text = chat.Title;
+        actionModalSubtitle.Text = string.IsNullOrWhiteSpace(chat.Subtitle) ? "Действия с чатом" : chat.Subtitle;
+
+        if (chat.HasUnread && chat.LastMessageId > 0)
+        {
+            actionEntries.Add(new MenuRowEntry("Прочитать всё", true, async () =>
+            {
+                CloseActionModal();
+                bool ok = await service.MarkChatAllReadAsync(chat.Id, (int)chat.LastMessageId);
+                if (ok)
+                {
+                    chat.Unread = 0;
+                    chat.HasUnread = false;
+                    chatTileTemplate.UpdateChatRow(chat);
+                    RebuildFolderUnreadCounts();
+                    RenderFoldersBar();
+                    ShowToast("X360Gram", "Отмечено прочитанным");
+                }
+                else
+                {
+                    ShowToast("Ошибка", service.LastError);
+                }
+            }));
+        }
+
+        actionEntries.Add(new MenuRowEntry(chat.IsMuted ? "Включить звук" : "Без звука", false, async () =>
+        {
+            CloseActionModal();
+            bool nextMuted = !chat.IsMuted;
+            bool ok = await service.SetChatMutedAsync(chat.Id, nextMuted);
+            if (ok)
+            {
+                chat.IsMuted = nextMuted;
+                chatTileTemplate.UpdateChatRow(chat);
+                ShowToast("X360Gram", nextMuted ? "Уведомления отключены" : "Уведомления включены");
+            }
+            else
+            {
+                ShowToast("Ошибка", service.LastError);
+            }
+        }));
+
+        actionEntries.Add(new MenuRowEntry(chat.IsPinned ? "Открепить чат" : "Закрепить чат", false, async () =>
+        {
+            CloseActionModal();
+            bool nextPinned = !chat.IsPinned;
+            bool ok = await service.ToggleChatPinnedAsync(chat.Id, nextPinned);
+            if (ok)
+            {
+                chat.IsPinned = nextPinned;
+                if (folders.Count > 0 && selectedFolderIndex >= 0 && selectedFolderIndex < folders.Count)
+                {
+                    ChatFolder f = folders[selectedFolderIndex];
+                    if (nextPinned)
+                    {
+                        if (!f.PinnedPeerIds.Contains(chat.Id))
+                            f.PinnedPeerIds.Insert(0, chat.Id);
+                    }
+                    else
+                    {
+                        f.PinnedPeerIds.Remove(chat.Id);
+                    }
+                }
+                await ApplyActiveFolderAsync(openFirstChat: false);
+                ShowToast("X360Gram", nextPinned ? "Чат закреплён" : "Чат откреплён");
+            }
+            else
+            {
+                ShowToast("Ошибка", service.LastError);
+            }
+        }));
+
+        actionEntries.Add(new MenuRowEntry(chat.IsArchived ? "Вернуть из архива" : "В архив", false, async () =>
+        {
+            CloseActionModal();
+            bool nextArchived = !chat.IsArchived;
+            bool ok = await service.SetChatArchivedAsync(chat.Id, nextArchived);
+            if (ok)
+            {
+                chat.IsArchived = nextArchived;
+                if (nextArchived && !folders.Any(f => f.IsArchive))
+                    folders.Add(new ChatFolder { Id = -1, Title = "Архив", IsArchive = true });
+                RebuildFolderUnreadCounts();
+                await ApplyActiveFolderAsync(openFirstChat: true);
+                ShowToast("X360Gram", nextArchived ? "Перемещено в архив" : "Возвращено из архива");
+            }
+            else
+            {
+                ShowToast("Ошибка", service.LastError);
+            }
+        }));
+
+        actionEntries.Add(new MenuRowEntry("Инфо о чате", false, () =>
+        {
+            CloseActionModal();
+            _ = OpenPeerProfileAsync(chat.Id);
+            return Task.CompletedTask;
+        }));
+
+        actionEntries.Add(new MenuRowEntry("Обновить список", false, () =>
+        {
+            CloseActionModal();
+            _ = LoadChatsAsync(preserveSelection: true);
+            return Task.CompletedTask;
+        }));
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionModalScroll.ScrollToTop();
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
 
     void OpenMessageActionMenu()
     {
@@ -4060,7 +4186,7 @@ sealed partial class MainView : UserControl
                 if (focusOnMessages)
                     OpenMessageActionMenu();
                 else
-                    _ = LoadChatsAsync();
+                    OpenChatActionMenu();
                 e.Handled = true;
                 break;
         }
