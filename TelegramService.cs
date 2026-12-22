@@ -264,26 +264,78 @@ sealed class TelegramService : IDisposable
         _ => null,
     };
 
+    void IngestMessagesResult(Messages_MessagesBase res)
+    {
+        switch (res)
+        {
+            case Messages_Messages mm:
+                IngestUsersAndChats(mm.users, mm.chats);
+                break;
+            case Messages_ChannelMessages cm:
+                IngestUsersAndChats(cm.users, cm.chats);
+                break;
+        }
+    }
+
+    void TrimEntityCache<T>(ConcurrentDictionary<long, T> cache, int removeCount)
+    {
+        int removed = 0;
+        foreach (long id in cache.Keys)
+        {
+            if (removed >= removeCount)
+                break;
+            if (id == AccountUserId || peersById.ContainsKey(id))
+                continue;
+            if (cache.TryRemove(id, out _))
+            {
+                peerInfosById.TryRemove(id, out _);
+                removed++;
+            }
+        }
+    }
+
     void IngestUsersAndChats(IDictionary<long, User>? users, IDictionary<long, ChatBase>? chats)
     {
         if (users is not null)
         {
+            if (usersById.Count + users.Count > MaxCachedEntities)
+                TrimEntityCache(usersById, Math.Max(200, users.Count));
+
             foreach (var kv in users)
             {
-                if (usersById.Count >= MaxCachedEntities && !peersById.ContainsKey(kv.Key))
+                if (kv.Value.flags.HasFlag(User.Flags.min)
+                    && usersById.TryGetValue(kv.Key, out User? existing)
+                    && !existing.flags.HasFlag(User.Flags.min))
+                {
                     continue;
+                }
+
                 usersById[kv.Key] = kv.Value;
                 peerInfosById[kv.Key] = kv.Value;
+                if (kv.Value.photo is UserProfilePhoto)
+                    noAvatarPeers.TryRemove(kv.Key, out _);
             }
         }
         if (chats is not null)
         {
+            if (chatsById.Count + chats.Count > MaxCachedEntities)
+                TrimEntityCache(chatsById, Math.Max(200, chats.Count));
+
             foreach (var kv in chats)
             {
-                if (chatsById.Count >= MaxCachedEntities && !peersById.ContainsKey(kv.Key))
+                if (kv.Value is Channel newCh
+                    && newCh.flags.HasFlag(Channel.Flags.min)
+                    && chatsById.TryGetValue(kv.Key, out ChatBase? existingCb)
+                    && existingCb is Channel existingCh
+                    && !existingCh.flags.HasFlag(Channel.Flags.min))
+                {
                     continue;
+                }
+
                 chatsById[kv.Key] = kv.Value;
                 peerInfosById[kv.Key] = kv.Value;
+                if (kv.Value.Photo is ChatPhoto)
+                    noAvatarPeers.TryRemove(kv.Key, out _);
             }
         }
     }
@@ -1240,9 +1292,8 @@ sealed class TelegramService : IDisposable
             ct.ThrowIfCancellationRequested();
             Messages_MessagesBase history = await client.Messages_GetHistory(peer, offset_id: offsetId, limit: limit).ConfigureAwait(false);
 
-            // CRITICAL: Ingest message senders so group/supergroup avatars & names resolve cleanly!
-            if (history is Messages_Messages mm)
-                IngestUsersAndChats(mm.users, mm.chats);
+            // CRITICAL: Ingest message senders from both Messages_Messages and Messages_ChannelMessages (supergroups/channels)!
+            IngestMessagesResult(history);
 
             var pageLookup = new Dictionary<int, Message>();
             foreach (MessageBase mb in history.Messages)
@@ -1646,6 +1697,7 @@ sealed class TelegramService : IDisposable
             ct.ThrowIfCancellationRequested();
             Messages_MessagesBase res = await client.Messages_Search(peer, null, new InputMessagesFilterPinned(), limit: 1)
                 .ConfigureAwait(false);
+            IngestMessagesResult(res);
 
             if (res.Messages is not null)
             {
@@ -1680,6 +1732,7 @@ sealed class TelegramService : IDisposable
             if (cb is Channel ch)
             {
                 Messages_ChatFull full = await client.Channels_GetFullChannel(ch).ConfigureAwait(false);
+                IngestUsersAndChats(full.users, full.chats);
                 if (full.full_chat is ChannelFull cf && cf.participants_count > 0)
                 {
                     var counts = (cf.participants_count, cf.online_count);
@@ -1697,6 +1750,7 @@ sealed class TelegramService : IDisposable
                 }
 
                 Messages_ChatFull full = await client.Messages_GetFullChat(c.id).ConfigureAwait(false);
+                IngestUsersAndChats(full.users, full.chats);
                 if (full.full_chat is ChatFull cf && cf.participants is ChatParticipants cp && cp.participants is { Length: > 0 })
                 {
                     var counts = (cp.participants.Length, 0);
@@ -1770,6 +1824,7 @@ sealed class TelegramService : IDisposable
                     try
                     {
                         Messages_ChatFull full = await client.Channels_GetFullChannel(ch).ConfigureAwait(false);
+                        IngestUsersAndChats(full.users, full.chats);
                         if (full.full_chat is ChannelFull cf)
                         {
                             bio = TextSanitizer.Clean(cf.about);
@@ -1794,6 +1849,7 @@ sealed class TelegramService : IDisposable
                     try
                     {
                         Messages_ChatFull full = await client.Messages_GetFullChat(c.id).ConfigureAwait(false);
+                        IngestUsersAndChats(full.users, full.chats);
                         if (full.full_chat is ChatFull cf)
                             bio = TextSanitizer.Clean(cf.about);
                     }
