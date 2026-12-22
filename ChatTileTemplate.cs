@@ -12,16 +12,20 @@ namespace X360Gram;
 sealed class ChatTileControl : Border
 {
     static readonly IBrush MutedBadgeBrush = new SolidColorBrush(Color.FromRgb(0x3A, 0x4A, 0x5A));
+    public static readonly StreamGeometry SingleCheckGeometry = StreamGeometry.Parse("M 1 4.8 L 4.0 7.8 L 10.5 1.2");
+    public static readonly StreamGeometry DoubleCheckGeometry = StreamGeometry.Parse("M 0.8 4.8 L 3.8 7.8 L 10.2 1.2 M 5.2 4.8 L 8.2 7.8 L 14.6 1.2");
 
     public long BoundChatId { get; set; }
     public bool IsSelected { get; set; }
     public bool IsFocusedState { get; set; }
     public bool IsMuted { get; set; }
+    public bool LastMessageIsRead { get; set; }
     public Border AccentBar { get; }
     public Border AvatarBorder { get; }
     public TextBlock InitialsBlock { get; }
     public TextBlock TitleBlock { get; }
     public TextBlock TimeBlock { get; }
+    public Avalonia.Controls.Shapes.Path ReadCheckIcon { get; }
     public TextBlock LastMessageBlock { get; }
     public Border UnreadBadge { get; }
     public TextBlock UnreadText { get; }
@@ -65,7 +69,21 @@ sealed class ChatTileControl : Border
             FontSize = AppTheme.Fs(12),
             Foreground = AppTheme.Current.TextMuted,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(8, 0, 0, 0),
+            Margin = new Thickness(6, 0, 0, 0),
+        };
+
+        ReadCheckIcon = new Avalonia.Controls.Shapes.Path
+        {
+            Width = 15,
+            Height = 10,
+            Data = SingleCheckGeometry,
+            Stroke = AppTheme.Current.TextMuted,
+            StrokeThickness = 1.5,
+            StrokeLineCap = PenLineCap.Round,
+            StrokeJoin = PenLineJoin.Round,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 1, 0, 0),
+            IsVisible = false,
         };
 
         TitleBlock = new TextBlock
@@ -80,7 +98,9 @@ sealed class ChatTileControl : Border
 
         var topLine = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(TimeBlock, Dock.Right);
+        DockPanel.SetDock(ReadCheckIcon, Dock.Right);
         topLine.Children.Add(TimeBlock);
+        topLine.Children.Add(ReadCheckIcon);
         topLine.Children.Add(titleMarquee);
 
         UnreadText = new TextBlock
@@ -139,6 +159,7 @@ sealed class ChatTileControl : Border
     {
         AccentBar.Background = AppTheme.Current.Accent;
         UpdateUnreadBadgeBrush();
+        UpdateReadCheckBrush();
         TitleBlock.FontSize = AppTheme.Fs(17);
         LastMessageBlock.FontSize = AppTheme.Fs(14);
         TimeBlock.FontSize = AppTheme.Fs(12);
@@ -151,6 +172,25 @@ sealed class ChatTileControl : Border
         UnreadBadge.Background = IsMuted
             ? MutedBadgeBrush
             : AppTheme.Current.BadgeBlue;
+    }
+
+    public void ApplyReadIndicator(ChatItem chat)
+    {
+        bool show = chat.LastMessageIsOutgoing && !chat.IsChannel && chat.LastMessageId > 0;
+        ReadCheckIcon.IsVisible = show;
+        if (!show)
+            return;
+
+        LastMessageIsRead = chat.ReadOutboxMaxId > 0 && chat.LastMessageId <= chat.ReadOutboxMaxId;
+        ReadCheckIcon.Data = LastMessageIsRead ? DoubleCheckGeometry : SingleCheckGeometry;
+        UpdateReadCheckBrush();
+    }
+
+    public void UpdateReadCheckBrush()
+    {
+        ReadCheckIcon.Stroke = LastMessageIsRead
+            ? AppTheme.Current.Accent
+            : (IsSelected && IsFocusedState ? Brushes.Gainsboro : AppTheme.Current.TextMuted);
     }
 }
 
@@ -208,6 +248,7 @@ sealed class ChatTileTemplate : IReusableTileTemplate
             t.LastMessageBlock.Foreground = p.TextMuted;
         }
 
+        t.UpdateReadCheckBrush();
         Marquee.Select(t, selected && focused);
     }
 
@@ -245,6 +286,7 @@ sealed class ChatTileTemplate : IReusableTileTemplate
                 tile.UpdateUnreadBadgeBrush();
                 tile.TimeBlock.Text = chat.Time;
                 tile.LastMessageBlock.Text = chat.LastMessage;
+                tile.ApplyReadIndicator(chat);
                 tile.UnreadBadge.IsVisible = chat.Unread > 0;
                 if (chat.Unread > 0)
                     tile.UnreadText.Text = FormatUnread(chat.Unread);
@@ -270,6 +312,7 @@ sealed class ChatTileTemplate : IReusableTileTemplate
         tile.TitleBlock.Text = chat.Title;
         tile.TimeBlock.Text = chat.Time;
         tile.LastMessageBlock.Text = chat.LastMessage;
+        tile.ApplyReadIndicator(chat);
 
         if (chat.Unread > 0)
         {

@@ -85,6 +85,9 @@ sealed class ChatItem
     public bool HasUnread { get; set; }
     public bool HasPhoto { get; set; }
     public long PhotoId { get; set; }
+    public int ReadOutboxMaxId { get; set; }
+    public long LastMessageId { get; set; }
+    public bool LastMessageIsOutgoing { get; set; }
 }
 
 sealed class ChatFolder
@@ -150,6 +153,7 @@ sealed class MessageItem
     public string Time { get; set; } = "";
     public DateTime LocalDate { get; set; }
     public bool IsOutgoing { get; set; }
+    public bool IsRead { get; set; }
 
     public int ReplyToMsgId { get; set; }
     public string ReplySender { get; set; } = "";

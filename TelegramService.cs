@@ -48,6 +48,7 @@ sealed class TelegramService : IDisposable
     public event Action<long, MessageItem>? IncomingMessage;
     public event Action<long, string>? TypingStatusChanged;
     public event Action<long, string>? UserStatusChanged;
+    public event Action<long, int>? OutboxReadUpdated;
 
     Client? client;
     bool resumeOnlyMode;
@@ -58,6 +59,7 @@ sealed class TelegramService : IDisposable
     readonly ConcurrentDictionary<long, Photo> messagePhotosById = new();
     readonly ConcurrentDictionary<long, Document> messageDocumentsById = new();
     readonly ConcurrentDictionary<long, byte> noAvatarPeers = new();
+    readonly ConcurrentDictionary<long, int> readOutboxMaxByChat = new();
     readonly SemaphoreSlim avatarSemaphore = new(1, 1);
     readonly SemaphoreSlim photoSemaphore = new(1, 1);
     readonly SemaphoreSlim docSemaphore = new(1, 1);
@@ -132,6 +134,7 @@ sealed class TelegramService : IDisposable
         messagePhotosById.Clear();
         messageDocumentsById.Clear();
         noAvatarPeers.Clear();
+        readOutboxMaxByChat.Clear();
     }
 
     Client CreateClient()
@@ -327,6 +330,28 @@ sealed class TelegramService : IDisposable
                             string text = FormatUserStatus(us.status);
                             if (!string.IsNullOrEmpty(text))
                                 UserStatusChanged?.Invoke(us.user_id, text);
+                            break;
+                        }
+
+                    case UpdateReadHistoryOutbox ro:
+                        {
+                            long peerId = ro.peer?.ID ?? 0;
+                            if (peerId != 0)
+                            {
+                                readOutboxMaxByChat.AddOrUpdate(peerId, ro.max_id, (_, prev) => Math.Max(prev, ro.max_id));
+                                OutboxReadUpdated?.Invoke(peerId, ro.max_id);
+                            }
+                            break;
+                        }
+
+                    case UpdateReadChannelOutbox rco:
+                        {
+                            long peerId = rco.channel_id;
+                            if (peerId != 0)
+                            {
+                                readOutboxMaxByChat.AddOrUpdate(peerId, rco.max_id, (_, prev) => Math.Max(prev, rco.max_id));
+                                OutboxReadUpdated?.Invoke(peerId, rco.max_id);
+                            }
                             break;
                         }
                 }
@@ -683,6 +708,7 @@ sealed class TelegramService : IDisposable
             Messages_Dialogs dialogs = await client.Messages_GetAllDialogs().ConfigureAwait(false);
             peersById.Clear();
             peerInfosById.Clear();
+            readOutboxMaxByChat.Clear();
 
             IngestUsersAndChats(dialogs.users, dialogs.chats);
 
@@ -756,6 +782,8 @@ sealed class TelegramService : IDisposable
                     dialog.notify_settings.mute_until > nowUtc;
 
                 MessageBase? topMsg = dialogs.messages.FirstOrDefault(m => m.ID == dialog.top_message && m.Peer?.ID == peerId);
+                readOutboxMaxByChat[peerId] = dialog.read_outbox_max_id;
+                bool lastIsOutgoing = topMsg is Message tmOut && tmOut.flags.HasFlag(Message.Flags.out_) && !isChannel;
                 string lastText = topMsg switch
                 {
                     Message m => TextSanitizer.Clean(BuildPreviewText(m)),
@@ -784,6 +812,9 @@ sealed class TelegramService : IDisposable
                     HasUnread = dialog.unread_count > 0 || dialog.flags.HasFlag(Dialog.Flags.unread_mark),
                     HasPhoto = hasPhoto,
                     PhotoId = photoId,
+                    ReadOutboxMaxId = dialog.read_outbox_max_id,
+                    LastMessageId = topMsg?.ID ?? 0,
+                    LastMessageIsOutgoing = lastIsOutgoing,
                 });
             }
 
@@ -1215,7 +1246,7 @@ sealed class TelegramService : IDisposable
                 if (msgBase is not Message m)
                     continue;
 
-                items.Add(MapMessage(m, pageLookup));
+                items.Add(MapMessage(m, pageLookup, chatId));
             }
 
             return items;
@@ -1227,9 +1258,12 @@ sealed class TelegramService : IDisposable
         }
     }
 
-    MessageItem MapMessage(Message m, Dictionary<int, Message>? pageLookup)
+    MessageItem MapMessage(Message m, Dictionary<int, Message>? pageLookup, long fallbackChatId = 0)
     {
         bool isOutgoing = m.flags.HasFlag(Message.Flags.out_);
+        long peerId = m.Peer?.ID ?? fallbackChatId;
+        bool isRead = isOutgoing && (peerId == AccountUserId
+            || (readOutboxMaxByChat.TryGetValue(peerId, out int maxRead) && maxRead > 0 && m.ID <= maxRead));
         Peer? fromPeer = m.from_id ?? m.peer_id;
         long senderId = isOutgoing ? (client?.User?.id ?? 0) : (fromPeer?.ID ?? 0);
         string sender = isOutgoing ? "Вы" : ResolveSenderName(fromPeer);
@@ -1246,6 +1280,7 @@ sealed class TelegramService : IDisposable
             LocalDate = localDate,
             Time = localDate.ToString("HH:mm"),
             IsOutgoing = isOutgoing,
+            IsRead = isRead,
         };
 
         if (!isOutgoing && senderId != 0)
@@ -1509,6 +1544,7 @@ sealed class TelegramService : IDisposable
                 LocalDate = localDate,
                 Time = localDate.ToString("HH:mm"),
                 IsOutgoing = true,
+                IsRead = chatId == AccountUserId,
                 ReplyToMsgId = replyToMsgId,
             };
         }

@@ -28,6 +28,9 @@ sealed partial class MainView : UserControl
     const int MaxLoadedMessages = 75;
 
     static readonly StreamGeometry PlayTriangleGeometry = StreamGeometry.Parse("M 0 0 L 12 7 L 0 14 Z");
+    static readonly StreamGeometry SingleCheckGeometry = StreamGeometry.Parse("M 1 4.8 L 4.0 7.8 L 10.5 1.2");
+    static readonly StreamGeometry DoubleCheckGeometry = StreamGeometry.Parse("M 0.8 4.8 L 3.8 7.8 L 10.2 1.2 M 5.2 4.8 L 8.2 7.8 L 14.6 1.2");
+    static readonly IBrush OutgoingUnreadCheckBrush = new SolidColorBrush(Color.FromRgb(0xB8, 0xCC, 0xDE));
     static readonly IBrush OnlineDotBrush = new SolidColorBrush(Color.FromRgb(0x2E, 0xCC, 0x71));
     static readonly IBrush MutedFolderBadgeBrush = new SolidColorBrush(Color.FromRgb(0x3A, 0x4A, 0x5A));
     static readonly IBrush OverlayScrimBrush = new SolidColorBrush(Color.FromArgb(0xA8, 0x0B, 0x12, 0x1B));
@@ -125,6 +128,7 @@ sealed partial class MainView : UserControl
     readonly HashSet<long> docThumbsInFlight = new();
 
     readonly Dictionary<long, VoiceBubbleUi> voiceBubbleUis = new();
+    readonly Dictionary<long, Avalonia.Controls.Shapes.Path> outgoingReadIndicators = new();
     readonly DispatcherTimer voiceProgressTimer;
     readonly DispatcherTimer toastTimer;
     readonly DispatcherTimer typingTimer;
@@ -156,6 +160,7 @@ sealed partial class MainView : UserControl
 
     long activeChatId;
     bool activeChatIsGroup;
+    bool activeChatIsChannel;
     string baseChatSubtitle = "";
     string searchQuery = "";
     int selectedFolderIndex;
@@ -223,6 +228,7 @@ sealed partial class MainView : UserControl
         service.IncomingMessage += OnServiceIncomingMessage;
         service.TypingStatusChanged += OnServiceTypingChanged;
         service.UserStatusChanged += OnServiceUserStatusChanged;
+        service.OutboxReadUpdated += OnServiceOutboxReadUpdated;
 
         AttachedToVisualTree += OnAttached;
         DetachedFromVisualTree += OnDetached;
@@ -890,7 +896,9 @@ sealed partial class MainView : UserControl
         folders.Clear();
         folderUnreadCounts.Clear();
         loadedMessages.Clear();
+        outgoingReadIndicators.Clear();
         activeChatId = 0;
+        activeChatIsChannel = false;
         selectedMessageIndex = -1;
         searchQuery = "";
         chatListGrid.Items = Array.Empty<object>();
@@ -1179,6 +1187,8 @@ sealed partial class MainView : UserControl
             {
                 activeChatId = 0;
                 activeChatIsGroup = false;
+                activeChatIsChannel = false;
+                outgoingReadIndicators.Clear();
                 selectedMessageIndex = -1;
                 loadedMessages.Clear();
                 ResetPhotoState();
@@ -1690,6 +1700,8 @@ sealed partial class MainView : UserControl
         ChatItem chat = chats[idx];
         activeChatId = chat.Id;
         activeChatIsGroup = chat.IsGroup;
+        activeChatIsChannel = chat.IsChannel;
+        outgoingReadIndicators.Clear();
         baseChatSubtitle = chat.Subtitle;
         selectedMessageIndex = -1;
         oldestLoadedMessageId = 0;
@@ -1843,6 +1855,7 @@ sealed partial class MainView : UserControl
         docThumbTargets.Clear();
         senderAvatarTargets.Clear();
         voiceBubbleUis.Clear();
+        outgoingReadIndicators.Clear();
         messageBubbleBorders.Clear();
         messageBubbleIsSticker.Clear();
         messagesPanel.Children.Clear();
@@ -2009,13 +2022,41 @@ sealed partial class MainView : UserControl
             });
         }
 
-        content.Children.Add(new TextBlock
+        var timeText = new TextBlock
         {
             Text = msg.Time,
             FontSize = AppTheme.Fs(11),
             Foreground = p.TextMuted,
-            HorizontalAlignment = HorizontalAlignment.Right,
-        });
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        if (msg.IsOutgoing && !activeChatIsChannel)
+        {
+            var checkPath = new Avalonia.Controls.Shapes.Path
+            {
+                Width = 16,
+                Height = 10,
+                Data = msg.IsRead ? DoubleCheckGeometry : SingleCheckGeometry,
+                Stroke = msg.IsRead ? p.Accent : OutgoingUnreadCheckBrush,
+                StrokeThickness = 1.5,
+                StrokeLineCap = PenLineCap.Round,
+                StrokeJoin = PenLineJoin.Round,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            outgoingReadIndicators[msg.Id] = checkPath;
+            content.Children.Add(new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Children = { timeText, checkPath },
+            });
+        }
+        else
+        {
+            timeText.HorizontalAlignment = HorizontalAlignment.Right;
+            content.Children.Add(timeText);
+        }
 
         CornerRadius radius = msg.IsOutgoing
             ? new CornerRadius(12, grouped ? 4 : 12, 4, 12)
@@ -2873,6 +2914,10 @@ sealed partial class MainView : UserControl
                 string preview = !string.IsNullOrWhiteSpace(item.Text) ? item.Text : item.MediaBadge;
                 chat.LastMessage = preview.Replace('\n', ' ');
                 chat.Time = item.Time;
+                chat.LastMessageId = item.Id;
+                chat.LastMessageIsOutgoing = item.IsOutgoing && !chat.IsChannel;
+                if (item.IsRead && item.Id > chat.ReadOutboxMaxId)
+                    chat.ReadOutboxMaxId = (int)item.Id;
 
                 bool unreadFlipped = false;
                 if (chatId != activeChatId && !item.IsOutgoing)
@@ -2965,6 +3010,45 @@ sealed partial class MainView : UserControl
                 {
                     chatHeaderSubtitle.Text = statusTextValue;
                     chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
+                }
+            }
+        });
+    }
+
+    void OnServiceOutboxReadUpdated(long chatId, int maxId)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            ChatItem? chat = null;
+            for (int i = 0; i < allChats.Count; i++)
+            {
+                if (allChats[i].Id == chatId)
+                {
+                    chat = allChats[i];
+                    break;
+                }
+            }
+
+            if (chat is not null && maxId > chat.ReadOutboxMaxId)
+            {
+                chat.ReadOutboxMaxId = maxId;
+                chatTileTemplate.UpdateChatRow(chat);
+            }
+
+            if (chatId == activeChatId)
+            {
+                for (int i = 0; i < loadedMessages.Count; i++)
+                {
+                    MessageItem m = loadedMessages[i];
+                    if (m.IsOutgoing && !m.IsRead && m.Id <= maxId)
+                    {
+                        m.IsRead = true;
+                        if (outgoingReadIndicators.TryGetValue(m.Id, out Avalonia.Controls.Shapes.Path? path))
+                        {
+                            path.Data = DoubleCheckGeometry;
+                            path.Stroke = AppTheme.Current.Accent;
+                        }
+                    }
                 }
             }
         });
@@ -3215,6 +3299,10 @@ sealed partial class MainView : UserControl
 
             chat.LastMessage = text.Replace('\n', ' ');
             chat.Time = sent.Time;
+            chat.LastMessageId = sent.Id;
+            chat.LastMessageIsOutgoing = !chat.IsChannel;
+            if (sent.IsRead && sent.Id > chat.ReadOutboxMaxId)
+                chat.ReadOutboxMaxId = (int)sent.Id;
             chatTileTemplate.UpdateChatRow(chat);
             MoveChatToTopOfSection(chat);
             UpdateStatusBadge();
