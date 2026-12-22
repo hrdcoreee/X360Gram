@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -60,6 +61,7 @@ sealed class TelegramService : IDisposable
     readonly ConcurrentDictionary<long, Document> messageDocumentsById = new();
     readonly ConcurrentDictionary<long, byte> noAvatarPeers = new();
     readonly ConcurrentDictionary<long, int> readOutboxMaxByChat = new();
+    readonly ConcurrentDictionary<long, (int Members, int Online)> chatMemberCounts = new();
     readonly SemaphoreSlim avatarSemaphore = new(1, 1);
     readonly SemaphoreSlim photoSemaphore = new(1, 1);
     readonly SemaphoreSlim docSemaphore = new(1, 1);
@@ -135,6 +137,7 @@ sealed class TelegramService : IDisposable
         messageDocumentsById.Clear();
         noAvatarPeers.Clear();
         readOutboxMaxByChat.Clear();
+        chatMemberCounts.Clear();
     }
 
     Client CreateClient()
@@ -745,6 +748,7 @@ sealed class TelegramService : IDisposable
                 bool isUser = false, isContact = false, isBot = false, isGroup = false, isChannel = false;
                 bool hasPhoto = false;
                 long photoId = 0;
+                int participantsCount = 0;
 
                 switch (info)
                 {
@@ -761,6 +765,7 @@ sealed class TelegramService : IDisposable
                     case Channel ch:
                         isChannel = ch.IsChannel;
                         isGroup = !ch.IsChannel;
+                        participantsCount = ch.participants_count;
                         if (ch.photo is ChatPhoto cp)
                         {
                             hasPhoto = true;
@@ -769,6 +774,7 @@ sealed class TelegramService : IDisposable
                         break;
                     case Chat c:
                         isGroup = true;
+                        participantsCount = c.participants_count;
                         if (c.photo is ChatPhoto cp2)
                         {
                             hasPhoto = true;
@@ -776,6 +782,9 @@ sealed class TelegramService : IDisposable
                         }
                         break;
                 }
+
+                if (participantsCount > 0)
+                    subtitle = FormatMembersSubtitle(participantsCount, 0, isChannel);
 
                 bool isMuted = dialog.notify_settings is not null &&
                     dialog.notify_settings.mute_until != default &&
@@ -815,6 +824,7 @@ sealed class TelegramService : IDisposable
                     ReadOutboxMaxId = dialog.read_outbox_max_id,
                     LastMessageId = topMsg?.ID ?? 0,
                     LastMessageIsOutgoing = lastIsOutgoing,
+                    ParticipantsCount = participantsCount,
                 });
             }
 
@@ -1581,6 +1591,56 @@ sealed class TelegramService : IDisposable
         return "";
     }
 
+    public async Task<(int Members, int Online)> GetChatMemberCountAsync(long chatId, CancellationToken ct = default)
+    {
+        if (chatMemberCounts.TryGetValue(chatId, out var cached))
+            return cached;
+
+        if (State != LoginState.Connected || client is null)
+            return (0, 0);
+
+        if (!chatsById.TryGetValue(chatId, out ChatBase? cb))
+            return (0, 0);
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (cb is Channel ch)
+            {
+                Messages_ChatFull full = await client.Channels_GetFullChannel(ch).ConfigureAwait(false);
+                if (full.full_chat is ChannelFull cf && cf.participants_count > 0)
+                {
+                    var counts = (cf.participants_count, cf.online_count);
+                    chatMemberCounts[chatId] = counts;
+                    return counts;
+                }
+            }
+            else if (cb is Chat c)
+            {
+                if (c.participants_count > 0)
+                {
+                    var counts = (c.participants_count, 0);
+                    chatMemberCounts[chatId] = counts;
+                    return counts;
+                }
+
+                Messages_ChatFull full = await client.Messages_GetFullChat(c.id).ConfigureAwait(false);
+                if (full.full_chat is ChatFull cf && cf.participants is ChatParticipants cp && cp.participants is { Length: > 0 })
+                {
+                    var counts = (cp.participants.Length, 0);
+                    chatMemberCounts[chatId] = counts;
+                    return counts;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return (0, 0);
+    }
+
     public async Task<PeerProfileInfo?> GetPeerProfileAsync(long peerId, bool currentMuted, CancellationToken ct = default)
     {
         if (State != LoginState.Connected || client is null || peerId == 0)
@@ -1644,9 +1704,8 @@ sealed class TelegramService : IDisposable
                             bio = TextSanitizer.Clean(cf.about);
                             if (cf.participants_count > 0)
                             {
-                                subtitle = cf.online_count > 0
-                                    ? $"{cf.participants_count} участн. · {cf.online_count} в сети"
-                                    : $"{cf.participants_count} участн.";
+                                chatMemberCounts[cb.ID] = (cf.participants_count, cf.online_count);
+                                subtitle = FormatMembersSubtitle(cf.participants_count, cf.online_count, ch.IsChannel);
                             }
                         }
                     }
@@ -1657,7 +1716,10 @@ sealed class TelegramService : IDisposable
                 else if (cb is Chat c)
                 {
                     if (c.participants_count > 0)
-                        subtitle = $"{c.participants_count} участн.";
+                    {
+                        chatMemberCounts[cb.ID] = (c.participants_count, 0);
+                        subtitle = FormatMembersSubtitle(c.participants_count, 0, isChannel: false);
+                    }
                     try
                     {
                         Messages_ChatFull full = await client.Messages_GetFullChat(c.id).ConfigureAwait(false);
@@ -1843,6 +1905,65 @@ sealed class TelegramService : IDisposable
         UserStatusLastMonth => "был(а) в этом месяце",
         _ => "",
     };
+
+    public static string FormatCompactCount(int count)
+    {
+        if (count <= 0)
+            return "0";
+        if (count < 1_000)
+            return count.ToString(CultureInfo.InvariantCulture);
+        if (count < 10_000)
+            return $"{count / 1000} {count % 1000:000}";
+        if (count < 1_000_000)
+        {
+            if (count < 100_000)
+            {
+                double k = Math.Round(count / 1000.0, 1, MidpointRounding.AwayFromZero);
+                if (k >= 100.0)
+                    return $"{(int)Math.Round(k)}K";
+                return k.ToString("0.#", CultureInfo.InvariantCulture) + "K";
+            }
+            int kInt = (int)Math.Round(count / 1000.0, MidpointRounding.AwayFromZero);
+            return kInt >= 1000 ? "1M" : $"{kInt}K";
+        }
+        if (count < 100_000_000)
+        {
+            double m = Math.Round(count / 1_000_000.0, 1, MidpointRounding.AwayFromZero);
+            return m.ToString("0.#", CultureInfo.InvariantCulture) + "M";
+        }
+        return $"{(int)Math.Round(count / 1_000_000.0, MidpointRounding.AwayFromZero)}M";
+    }
+
+    static string PluralizeRu(int count, string one, string few, string many)
+    {
+        int mod100 = Math.Abs(count) % 100;
+        int mod10 = mod100 % 10;
+        if (mod100 >= 11 && mod100 <= 14)
+            return many;
+        if (mod10 == 1)
+            return one;
+        if (mod10 >= 2 && mod10 <= 4)
+            return few;
+        return many;
+    }
+
+    public static string FormatMembersSubtitle(int members, int online, bool isChannel)
+    {
+        if (members <= 0)
+            return isChannel ? "Канал" : "Группа";
+
+        string num = FormatCompactCount(members);
+        string noun = members >= 10_000
+            ? (isChannel ? "подписчиков" : "участников")
+            : (isChannel
+                ? PluralizeRu(members, "подписчик", "подписчика", "подписчиков")
+                : PluralizeRu(members, "участник", "участника", "участников"));
+
+        if (!isChannel && online > 0)
+            return $"{num} {noun} · {FormatCompactCount(online)} в сети";
+
+        return $"{num} {noun}";
+    }
 
     static string FormatDuration(double seconds)
     {

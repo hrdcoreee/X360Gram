@@ -1759,6 +1759,32 @@ sealed partial class MainView : UserControl
         RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
         UpdateFooterLegend();
         _ = LoadPinnedBannerAsync(chat.Id);
+        if (chat.IsGroup || chat.IsChannel)
+            _ = LoadChatMemberCountAsync(chat);
+    }
+
+    async Task LoadChatMemberCountAsync(ChatItem chat)
+    {
+        (int members, int online) = await service.GetChatMemberCountAsync(chat.Id);
+        if (members <= 0)
+            return;
+
+        string formatted = TelegramService.FormatMembersSubtitle(members, online, chat.IsChannel);
+        Dispatcher.UIThread.Post(() =>
+        {
+            chat.ParticipantsCount = members;
+            chat.OnlineCount = online;
+            chat.Subtitle = formatted;
+            if (activeChatId == chat.Id)
+            {
+                baseChatSubtitle = formatted;
+                if (!typingTimer.IsEnabled)
+                {
+                    chatHeaderSubtitle.Text = formatted;
+                    chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
+                }
+            }
+        });
     }
 
     async Task MarkChatReadAsync(ChatItem chat, int maxMessageId)

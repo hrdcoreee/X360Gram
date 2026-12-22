@@ -88,6 +88,8 @@ sealed class ChatItem
     public int ReadOutboxMaxId { get; set; }
     public long LastMessageId { get; set; }
     public bool LastMessageIsOutgoing { get; set; }
+    public int ParticipantsCount { get; set; }
+    public int OnlineCount { get; set; }
 }
 
 sealed class ChatFolder
