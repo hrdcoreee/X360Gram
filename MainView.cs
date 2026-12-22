@@ -161,6 +161,7 @@ sealed partial class MainView : UserControl
     long activeChatId;
     bool activeChatIsGroup;
     bool activeChatIsChannel;
+    bool activeChatCanSend = true;
     string baseChatSubtitle = "";
     string searchQuery = "";
     int selectedFolderIndex;
@@ -342,13 +343,20 @@ sealed partial class MainView : UserControl
 
         if (!focusOnMessages)
         {
-            footerLegend.Text = string.IsNullOrEmpty(searchQuery)
-                ? "A Открыть   LB RB Папки   BACK Поиск   START Написать   X Настройки   Y Обновить"
-                : "A Открыть   B Сброс поиска   LB RB Папки   X Настройки   Y Обновить";
+            if (string.IsNullOrEmpty(searchQuery))
+            {
+                footerLegend.Text = activeChatId != 0 && activeChatCanSend
+                    ? "A Открыть   LB RB Папки   BACK Поиск   START Написать   X Настройки   Y Обновить"
+                    : "A Открыть   LB RB Папки   BACK Поиск   X Настройки   Y Обновить";
+            }
+            else
+            {
+                footerLegend.Text = "A Открыть   B Сброс поиска   LB RB Папки   X Настройки   Y Обновить";
+            }
             return;
         }
 
-        string aAction = "Ответить";
+        string aAction = activeChatCanSend ? "Ответить" : "";
         if (selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count)
         {
             MessageItem sel = loadedMessages[selectedMessageIndex];
@@ -360,11 +368,19 @@ sealed partial class MainView : UserControl
                         ? "Пауза"
                         : "Слушать",
                 MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => "Смотреть",
-                _ => "Ответить",
+                _ => activeChatCanSend ? "Ответить" : "",
             };
         }
 
-        footerLegend.Text = $"A {aAction}   Y Действия   START Написать   B К чатам   X Настройки";
+        var parts = new List<string>(5);
+        if (!string.IsNullOrEmpty(aAction))
+            parts.Add($"A {aAction}");
+        parts.Add("Y Действия");
+        if (activeChatCanSend)
+            parts.Add("START Написать");
+        parts.Add("B К чатам");
+        parts.Add("X Настройки");
+        footerLegend.Text = string.Join("   ", parts);
     }
 
     void UpdateAuthProxyChip()
@@ -899,6 +915,8 @@ sealed partial class MainView : UserControl
         outgoingReadIndicators.Clear();
         activeChatId = 0;
         activeChatIsChannel = false;
+        activeChatCanSend = false;
+        composeBar.IsVisible = false;
         selectedMessageIndex = -1;
         searchQuery = "";
         chatListGrid.Items = Array.Empty<object>();
@@ -1188,6 +1206,8 @@ sealed partial class MainView : UserControl
                 activeChatId = 0;
                 activeChatIsGroup = false;
                 activeChatIsChannel = false;
+                activeChatCanSend = false;
+                composeBar.IsVisible = false;
                 outgoingReadIndicators.Clear();
                 selectedMessageIndex = -1;
                 loadedMessages.Clear();
@@ -1357,12 +1377,15 @@ sealed partial class MainView : UserControl
         string preview = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : msg.MediaBadge;
         actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Sender) ? preview : $"{msg.Sender}: {preview}";
 
-        actionEntries.Add(new MenuRowEntry("Ответить", true, () =>
+        if (activeChatCanSend)
         {
-            CloseActionModal();
-            OpenComposer(replyTo: msg);
-            return Task.CompletedTask;
-        }));
+            actionEntries.Add(new MenuRowEntry("Ответить", true, () =>
+            {
+                CloseActionModal();
+                OpenComposer(replyTo: msg);
+                return Task.CompletedTask;
+            }));
+        }
 
         actionEntries.Add(new MenuRowEntry("В Избранное", false, async () =>
         {
@@ -1394,7 +1417,7 @@ sealed partial class MainView : UserControl
             return Task.CompletedTask;
         }));
 
-        if (msg.IsOutgoing && !string.IsNullOrWhiteSpace(msg.Text))
+        if (activeChatCanSend && msg.IsOutgoing && !string.IsNullOrWhiteSpace(msg.Text))
         {
             actionEntries.Add(new MenuRowEntry("Редактировать", false, () =>
             {
@@ -1467,6 +1490,8 @@ sealed partial class MainView : UserControl
         for (int i = 0; i < limit; i++)
         {
             ChatItem target = allChats[i];
+            if (!target.CanSendMessages)
+                continue;
             actionEntries.Add(new MenuRowEntry(target.Title, () => target.Subtitle, async () =>
             {
                 CloseActionModal();
@@ -1566,7 +1591,7 @@ sealed partial class MainView : UserControl
                 return Task.CompletedTask;
             }));
         }
-        else if (peerId == activeChatId)
+        else if (peerId == activeChatId && activeChatCanSend)
         {
             profileEntries.Add(new MenuRowEntry("Написать сообщение", true, () =>
             {
@@ -1701,6 +1726,8 @@ sealed partial class MainView : UserControl
         activeChatId = chat.Id;
         activeChatIsGroup = chat.IsGroup;
         activeChatIsChannel = chat.IsChannel;
+        activeChatCanSend = chat.CanSendMessages;
+        composeBar.IsVisible = activeChatCanSend;
         outgoingReadIndicators.Clear();
         baseChatSubtitle = chat.Subtitle;
         selectedMessageIndex = -1;
@@ -2455,7 +2482,8 @@ sealed partial class MainView : UserControl
     {
         if (selectedMessageIndex < 0 || selectedMessageIndex >= loadedMessages.Count)
         {
-            OpenComposer(replyTo: null);
+            if (activeChatCanSend)
+                OpenComposer(replyTo: null);
             return;
         }
 
@@ -2478,7 +2506,8 @@ sealed partial class MainView : UserControl
                 break;
 
             default:
-                OpenComposer(replyTo: msg);
+                if (activeChatCanSend)
+                    OpenComposer(replyTo: msg);
                 break;
         }
     }
@@ -3278,11 +3307,11 @@ sealed partial class MainView : UserControl
 
     void OpenComposer(MessageItem? replyTo)
     {
-        if (service.State != LoginState.Connected || activeChatId == 0)
+        if (!activeChatCanSend || service.State != LoginState.Connected || activeChatId == 0)
             return;
 
         ChatItem? chat = chats.FirstOrDefault(c => c.Id == activeChatId);
-        if (chat is null)
+        if (chat is null || !chat.CanSendMessages)
             return;
 
         string title = replyTo is not null
@@ -3718,7 +3747,8 @@ sealed partial class MainView : UserControl
                 break;
 
             case GamePadButton.Start:
-                OpenComposer(replyTo: null);
+                if (activeChatCanSend)
+                    OpenComposer(replyTo: null);
                 e.Handled = true;
                 break;
 

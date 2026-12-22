@@ -825,6 +825,7 @@ sealed class TelegramService : IDisposable
                     LastMessageId = topMsg?.ID ?? 0,
                     LastMessageIsOutgoing = lastIsOutgoing,
                     ParticipantsCount = participantsCount,
+                    CanSendMessages = ComputeCanSendMessages(info),
                 });
             }
 
@@ -1526,11 +1527,81 @@ sealed class TelegramService : IDisposable
         return "Файл";
     }
 
+    static bool IsSendBanned(ChatBannedRights? rights)
+    {
+        if (rights is null)
+            return false;
+        bool active = rights.until_date <= DateTime.UnixEpoch || rights.until_date > DateTime.UtcNow;
+        if (!active)
+            return false;
+        return rights.flags.HasFlag(ChatBannedRights.Flags.send_messages)
+            || rights.flags.HasFlag(ChatBannedRights.Flags.send_plain);
+    }
+
+    static bool ComputeCanSendMessages(IPeerInfo? info)
+    {
+        switch (info)
+        {
+            case User:
+                return true;
+
+            case Channel ch:
+                if (ch.IsChannel)
+                {
+                    if (ch.flags.HasFlag(Channel.Flags.left))
+                        return false;
+                    return ch.flags.HasFlag(Channel.Flags.creator)
+                        || (ch.admin_rights is not null && ch.admin_rights.flags.HasFlag(ChatAdminRights.Flags.post_messages));
+                }
+
+                if (ch.flags.HasFlag(Channel.Flags.creator))
+                    return true;
+                if (ch.admin_rights is not null && ch.admin_rights.flags != 0)
+                    return true;
+                if (ch.flags.HasFlag(Channel.Flags.left) && ch.flags.HasFlag(Channel.Flags.join_to_send))
+                    return false;
+                if (IsSendBanned(ch.banned_rights))
+                    return false;
+                if (IsSendBanned(ch.default_banned_rights))
+                    return false;
+                return true;
+
+            case Chat c:
+                if (c.flags.HasFlag(Chat.Flags.deactivated) || c.flags.HasFlag(Chat.Flags.left))
+                    return false;
+                if (c.flags.HasFlag(Chat.Flags.creator))
+                    return true;
+                if (c.admin_rights is not null && c.admin_rights.flags != 0)
+                    return true;
+                if (IsSendBanned(c.default_banned_rights))
+                    return false;
+                return true;
+
+            default:
+                return true;
+        }
+    }
+
+    public bool CanSendMessages(long chatId)
+    {
+        if (peerInfosById.TryGetValue(chatId, out IPeerInfo? info))
+            return ComputeCanSendMessages(info);
+        if (chatsById.TryGetValue(chatId, out ChatBase? cb))
+            return ComputeCanSendMessages(cb);
+        return true;
+    }
+
     public async Task<MessageItem?> SendMessageAsync(long chatId, string text, int replyToMsgId = 0, CancellationToken ct = default)
     {
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
         {
             LastError = "Нет активного подключения к Telegram.";
+            return null;
+        }
+
+        if (!CanSendMessages(chatId))
+        {
+            LastError = "Нет прав отправлять сообщения в этом чате.";
             return null;
         }
 

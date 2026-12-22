@@ -90,6 +90,7 @@ sealed class ChatItem
     public bool LastMessageIsOutgoing { get; set; }
     public int ParticipantsCount { get; set; }
     public int OnlineCount { get; set; }
+    public bool CanSendMessages { get; set; } = true;
 }
 
 sealed class ChatFolder
