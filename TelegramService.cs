@@ -62,6 +62,9 @@ sealed class TelegramService : IDisposable
     public event Action<long, string>? UserStatusChanged;
     public event Action<long, int>? OutboxReadUpdated;
     public event Action<SyncPhase>? SyncStateChanged;
+    public event Action<string>? ConnectionLost;
+
+    public bool IsClientDisconnected => client is null || client.Disconnected;
 
     Client? client;
     bool resumeOnlyMode;
@@ -196,6 +199,7 @@ sealed class TelegramService : IDisposable
         if (client is not null)
         {
             client.OnUpdates -= HandleUpdatesAsync;
+            client.OnOther -= HandleOtherAsync;
             client.Dispose();
             client = null;
         }
@@ -221,7 +225,25 @@ sealed class TelegramService : IDisposable
                 Socks5Connector.ConnectAsync(proxyUri, user, pass, address, port);
         }
         c.OnUpdates += HandleUpdatesAsync;
+        c.OnOther += HandleOtherAsync;
         return c;
+    }
+
+    Task HandleOtherAsync(IObject obj)
+    {
+        if (obj is ReactorError re)
+        {
+            SetSyncState(SyncPhase.Connecting);
+            ConnectionLost?.Invoke(re.Exception?.Message ?? "Connection lost");
+        }
+        return Task.CompletedTask;
+    }
+
+    public async Task<bool> ReconnectAsync(CancellationToken ct = default)
+    {
+        ResetClient();
+        LoginState state = await ConnectExistingSessionAsync(ct).ConfigureAwait(false);
+        return state == LoginState.Connected;
     }
 
     void UpdateProxyState()

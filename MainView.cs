@@ -132,6 +132,7 @@ sealed partial class MainView : UserControl
     readonly DispatcherTimer voiceProgressTimer;
     readonly DispatcherTimer toastTimer;
     readonly DispatcherTimer typingTimer;
+    readonly DispatcherTimer connectionWatchTimer;
 
     readonly ChatTileTemplate chatTileTemplate;
 
@@ -142,6 +143,8 @@ sealed partial class MainView : UserControl
     CancellationTokenSource? avatarLoadCts;
     CancellationTokenSource? photoLoadCts;
     CancellationTokenSource? qrCts;
+    CancellationTokenSource? reconnectCts;
+    bool isReconnecting;
     TopLevel? attachedTopLevel;
 
     ScreenMode currentScreen = ScreenMode.Auth;
@@ -206,6 +209,21 @@ sealed partial class MainView : UserControl
             chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
         };
 
+        connectionWatchTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+        connectionWatchTimer.Tick += (_, _) =>
+        {
+            if (currentScreen == ScreenMode.Chats
+                && !isBusy
+                && !isReconnecting
+                && service.HasCredentials()
+                && service.HasSessionFile()
+                && (service.IsClientDisconnected || service.SyncState == SyncPhase.Offline || service.SyncState == SyncPhase.Connecting))
+            {
+                StartReconnectLoop();
+            }
+        };
+        connectionWatchTimer.Start();
+
         chatTileTemplate = new ChatTileTemplate(GetCachedAvatarBitmap, ParseBrush);
         InitializeLayout();
 
@@ -231,6 +249,7 @@ sealed partial class MainView : UserControl
         service.UserStatusChanged += OnServiceUserStatusChanged;
         service.OutboxReadUpdated += OnServiceOutboxReadUpdated;
         service.SyncStateChanged += OnServiceSyncStateChanged;
+        service.ConnectionLost += OnServiceConnectionLost;
 
         AttachedToVisualTree += OnAttached;
         DetachedFromVisualTree += OnDetached;
@@ -277,6 +296,8 @@ sealed partial class MainView : UserControl
         avatarLoadCts?.Cancel();
         photoLoadCts?.Cancel();
         qrCts?.Cancel();
+        reconnectCts?.Cancel();
+        connectionWatchTimer.Stop();
         toastTimer.Stop();
         typingTimer.Stop();
         StopVoicePlayback();
@@ -296,6 +317,8 @@ sealed partial class MainView : UserControl
         authScreen.IsVisible = mode == ScreenMode.Auth;
         chatsScreen.IsVisible = mode == ScreenMode.Chats;
         settingsScreen.IsVisible = mode == ScreenMode.Settings;
+        if (mode == ScreenMode.Chats && !connectionWatchTimer.IsEnabled)
+            connectionWatchTimer.Start();
         UpdateStatusBadge();
         UpdateFooterLegend();
         RestoreFocus();
@@ -901,6 +924,8 @@ sealed partial class MainView : UserControl
     async Task PerformLogoutAsync()
     {
         StopVoicePlayback();
+        reconnectCts?.Cancel();
+        connectionWatchTimer.Stop();
         mediaPlayerOverlay.Close();
         ClosePhotoViewer();
         ResetPhotoState();
@@ -1088,6 +1113,70 @@ sealed partial class MainView : UserControl
         Dispatcher.UIThread.Post(UpdateStatusBadge);
     }
 
+    void OnServiceConnectionLost(string reason)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (currentScreen == ScreenMode.Chats && service.HasCredentials() && service.HasSessionFile())
+                StartReconnectLoop();
+        });
+    }
+
+    void StartReconnectLoop()
+    {
+        if (isReconnecting || currentScreen != ScreenMode.Chats || !service.HasCredentials() || !service.HasSessionFile())
+            return;
+
+        reconnectCts?.Cancel();
+        reconnectCts?.Dispose();
+        reconnectCts = new CancellationTokenSource();
+        CancellationToken ct = reconnectCts.Token;
+        _ = RunReconnectLoopAsync(ct);
+    }
+
+    async Task RunReconnectLoopAsync(CancellationToken ct)
+    {
+        isReconnecting = true;
+        int[] delaysSec = { 3, 5, 8, 12, 15 };
+        int attempt = 0;
+
+        try
+        {
+            while (!ct.IsCancellationRequested && currentScreen == ScreenMode.Chats)
+            {
+                UpdateStatusBadge();
+                bool ok = await service.ReconnectAsync(ct);
+                if (ct.IsCancellationRequested)
+                    return;
+
+                if (ok)
+                {
+                    await LoadChatsAsync(preserveSelection: true);
+                    if (activeChatId != 0)
+                        await OpenSelectedChatAsync();
+                    return;
+                }
+
+                if (service.IsAuthFailure)
+                {
+                    ShowAuth(service.HasCredentials() ? AuthStep.Method : AuthStep.ApiKeys, service.LastError);
+                    return;
+                }
+
+                int delay = delaysSec[Math.Min(attempt, delaysSec.Length - 1)];
+                attempt++;
+                await Task.Delay(TimeSpan.FromSeconds(delay), ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            isReconnecting = false;
+        }
+    }
+
     void LoadCachedDialogsIntoUi()
     {
         DialogsCacheSnapshot? snap = service.LoadCachedDialogs();
@@ -1160,6 +1249,7 @@ sealed partial class MainView : UserControl
         {
             // Transient network / proxy failure: keep cached chats visible and show connecting state.
             UpdateStatusBadge();
+            StartReconnectLoop();
         }
         else
         {
