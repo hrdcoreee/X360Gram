@@ -100,7 +100,7 @@ partial class MainView
         VerticalAlignment = VerticalAlignment.Center,
         Margin = new Thickness(0, 0, 12, 0),
     };
-    readonly TextBlock chatHeaderTitle = new() { FontSize = 20, FontWeight = FontWeight.SemiBold, Foreground = Brushes.White, Text = "Нет открытого чата" };
+    readonly TextBlock chatHeaderTitle = new() { FontSize = 20, FontWeight = FontWeight.SemiBold, Foreground = Brushes.White };
     readonly TextBlock chatHeaderSubtitle = new() { FontSize = 14, Text = "" };
     readonly Border messagesFocusBar = new() { Height = 2 };
     readonly Border chatHeaderBorder = new() { Padding = new Thickness(16, 9) };
@@ -211,16 +211,60 @@ partial class MainView
         FontWeight = FontWeight.SemiBold,
         Foreground = Brushes.White,
         VerticalAlignment = VerticalAlignment.Center,
-        Text = "Прокси",
     };
     readonly Border authProxyChip = new()
     {
         CornerRadius = new CornerRadius(16),
         Padding = new Thickness(12, 6),
         BorderThickness = new Thickness(1),
-        HorizontalAlignment = HorizontalAlignment.Right,
-        VerticalAlignment = VerticalAlignment.Top,
-        Margin = new Thickness(0, 16, 22, 0),
+    };
+    readonly TextBlock authLangText = new()
+    {
+        FontSize = 14,
+        FontWeight = FontWeight.SemiBold,
+        Foreground = Brushes.White,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly Border authLangChip = new()
+    {
+        CornerRadius = new CornerRadius(16),
+        Padding = new Thickness(12, 6),
+        BorderThickness = new Thickness(1),
+    };
+    readonly TextBlock composeHintText = new()
+    {
+        FontSize = 15,
+        Foreground = Brushes.Gainsboro,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly TextBlock proxyTitleText = new()
+    {
+        FontSize = 22,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+    };
+    readonly ButtonLegend proxyModalLegend = new()
+    {
+        GlyphSize = 20,
+        FontSize = 15,
+        Foreground = Brushes.Gainsboro,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        Margin = new Thickness(0, 6, 0, 0),
+    };
+    readonly ButtonLegend actionModalLegend = new()
+    {
+        GlyphSize = 20,
+        FontSize = 14,
+        Foreground = Brushes.Gainsboro,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        Margin = new Thickness(0, 10, 0, 0),
+    };
+    readonly ButtonLegend profileModalLegend = new()
+    {
+        GlyphSize = 20,
+        FontSize = 14,
+        Foreground = Brushes.Gainsboro,
+        HorizontalAlignment = HorizontalAlignment.Center,
     };
     readonly Border authEmblemCircle = new()
     {
@@ -543,13 +587,7 @@ partial class MainView
             Children =
             {
                 startGlyph,
-                new TextBlock
-                {
-                    Text = "Написать сообщение...",
-                    FontSize = 15,
-                    Foreground = Brushes.Gainsboro,
-                    VerticalAlignment = VerticalAlignment.Center,
-                },
+                composeHintText,
             },
         };
         composeBar.Child = composeInputPill;
@@ -656,8 +694,28 @@ partial class MainView
             Children = { authHeaderRow, authErrorBanner, authBodyPanel, authTipText },
         };
 
+        Control langBtnGlyph = ButtonGlyph.Make(GamePadButton.X, 18);
+        langBtnGlyph.VerticalAlignment = VerticalAlignment.Center;
+        authLangChip.Child = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { langBtnGlyph, authLangText },
+        };
+
+        var authTopChips = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 16, 22, 0),
+            Children = { authLangChip, authProxyChip },
+        };
+
         authScreen.Children.Add(authCard);
-        authScreen.Children.Add(authProxyChip);
+        authScreen.Children.Add(authTopChips);
 
         // Build Android-style Settings screen
         profileAvatarBorder.Child = profileAvatarInitials;
@@ -689,24 +747,10 @@ partial class MainView
             Spacing = 12,
             Children =
             {
-                new TextBlock
-                {
-                    Text = "Настройки прокси (SOCKS5)",
-                    FontSize = 22,
-                    FontWeight = FontWeight.Bold,
-                    Foreground = Brushes.White,
-                },
+                proxyTitleText,
                 proxyStatusText,
                 proxyItemsPanel,
-                new ButtonLegend
-                {
-                    GlyphSize = 20,
-                    FontSize = 15,
-                    Foreground = Brushes.Gainsboro,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Margin = new Thickness(0, 6, 0, 0),
-                    Text = "A Выбрать   B Закрыть",
-                },
+                proxyModalLegend,
             },
         };
         proxyOverlay.Child = proxyCard;
@@ -748,22 +792,13 @@ partial class MainView
             Margin = new Thickness(0, 0, 0, 10),
             Children = { actionModalTitle, actionModalSubtitle },
         };
-        var actionFooter = new ButtonLegend
-        {
-            GlyphSize = 20,
-            FontSize = 14,
-            Foreground = Brushes.Gainsboro,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 10, 0, 0),
-            Text = "A Выбрать   B Закрыть",
-        };
         var actionLayout = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
         Grid.SetRow(actionHeader, 0);
         Grid.SetRow(actionModalScroll, 1);
-        Grid.SetRow(actionFooter, 2);
+        Grid.SetRow(actionModalLegend, 2);
         actionLayout.Children.Add(actionHeader);
         actionLayout.Children.Add(actionModalScroll);
-        actionLayout.Children.Add(actionFooter);
+        actionLayout.Children.Add(actionModalLegend);
         actionCard.Child = actionLayout;
         actionOverlay.Child = actionCard;
 
@@ -789,14 +824,7 @@ partial class MainView
                 peerHero,
                 peerBioBorder,
                 peerActionsPanel,
-                new ButtonLegend
-                {
-                    GlyphSize = 20,
-                    FontSize = 14,
-                    Foreground = Brushes.Gainsboro,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Text = "A Выбрать   B Закрыть",
-                },
+                profileModalLegend,
             },
         };
         profileOverlay.Child = profileModalCard;
@@ -813,6 +841,27 @@ partial class MainView
 
         Content = overlayRoot;
         ApplyThemeToLayout();
+        ApplyLanguageToLayout();
+    }
+
+    void ApplyLanguageToLayout()
+    {
+        chatListGrid.EmptyText = Loc.T("В этой папке нет чатов", "No chats in this folder");
+        if (activeChatId == 0)
+            chatHeaderTitle.Text = Loc.T("Нет открытого чата", "No chat open");
+        pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
+        loadingOlderBanner.Text = Loc.T("Загрузка старых сообщений...", "Loading older messages...");
+        composeHintText.Text = Loc.T("Написать сообщение...", "Write a message...");
+        proxyTitleText.Text = Loc.T("Настройки прокси (SOCKS5)", "Proxy Settings (SOCKS5)");
+        proxyStatusText.Text = Loc.T(
+            "Укажите адрес SOCKS5 прокси для подключения к серверам Telegram.",
+            "Enter a SOCKS5 proxy address to connect to Telegram servers.");
+        string modalLegend = Loc.T("A Выбрать   B Закрыть", "A Select   B Close");
+        proxyModalLegend.Text = modalLegend;
+        actionModalLegend.Text = modalLegend;
+        profileModalLegend.Text = modalLegend;
+        authLangText.Text = Loc.ShortLanguageLabel();
+        profileStatusText.Text = Loc.T("в сети", "online");
     }
 
     static Control CreatePaperPlaneIcon(double size) => new Path
@@ -848,6 +897,8 @@ partial class MainView
         authCard.Background = p.BgPanel;
         authProxyChip.Background = p.BgHeader;
         authProxyChip.BorderBrush = p.BorderSubtle;
+        authLangChip.Background = p.BgHeader;
+        authLangChip.BorderBrush = p.BorderSubtle;
         authStepSubtitle.Foreground = p.TextMuted;
         authTipText.Foreground = p.TextMuted;
         qrStatusText.Foreground = p.TextMuted;

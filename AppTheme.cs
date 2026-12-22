@@ -146,7 +146,9 @@ static class AppTheme
         string.Equals(current?.Trim(), "large", StringComparison.OrdinalIgnoreCase) ? "normal" : "large";
 
     public static string FontScaleLabel(string? key) =>
-        string.Equals(key?.Trim(), "large", StringComparison.OrdinalIgnoreCase) ? "Крупный (ТВ)" : "Обычный";
+        string.Equals(key?.Trim(), "large", StringComparison.OrdinalIgnoreCase)
+            ? Loc.T("Крупный (ТВ)", "Large (TV)")
+            : Loc.T("Обычный", "Normal");
 
     public static IBrush GetSenderBrush(long senderId)
     {

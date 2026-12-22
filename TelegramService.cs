@@ -66,16 +66,16 @@ sealed class TelegramService : IDisposable
     public event Action<long, PollData>? PollUpdated;
     public event Action<long, int, List<ReactionItem>>? MessageReactionsUpdated;
 
-    public static readonly (string Emoticon, string DisplayName)[] QuickReactions =
+    public static (string Emoticon, string DisplayName)[] GetQuickReactions() => new[]
     {
-        ("\U0001F44D", "Нравится (+1)"),
-        ("\u2764", "Сердце (<3)"),
-        ("\U0001F525", "Огонь"),
-        ("\U0001F602", "Ха-ха"),
-        ("\U0001F44F", "Аплодисменты"),
-        ("\U0001F62E", "Шок"),
-        ("\U0001F622", "Грусть"),
-        ("\U0001F44E", "Не нравится (-1)"),
+        ("\U0001F44D", Loc.T("Нравится (+1)", "Like (+1)")),
+        ("\u2764", Loc.T("Сердце (<3)", "Heart (<3)")),
+        ("\U0001F525", Loc.T("Огонь", "Fire")),
+        ("\U0001F602", Loc.T("Ха-ха", "Haha")),
+        ("\U0001F44F", Loc.T("Аплодисменты", "Clap")),
+        ("\U0001F62E", Loc.T("Шок", "Wow")),
+        ("\U0001F622", Loc.T("Грусть", "Sad")),
+        ("\U0001F44E", Loc.T("Не нравится (-1)", "Dislike (-1)")),
     };
 
     public static string FormatReactionLabel(string emoticon)
@@ -89,21 +89,21 @@ sealed class TelegramService : IDisposable
             "\U0001F44E" => "-1",
             "\u2764" => "<3",
             "\U0001F494" => "</3",
-            "\U0001F525" => "Огонь",
-            "\U0001F602" or "\U0001F923" or "\U0001F604" => "Ха-ха",
-            "\U0001F622" or "\U0001F62D" or "\U0001F61E" => "Грусть",
-            "\U0001F62E" or "\U0001F631" or "\U0001F92F" => "Шок",
-            "\U0001F44F" => "Хлоп",
-            "\U0001F389" => "Ура",
-            "\U0001F64F" => "Спс",
-            "\U0001F44C" => "Ок",
-            "\U0001F929" or "\U0001F60D" => "Вау",
+            "\U0001F525" => Loc.T("Огонь", "Fire"),
+            "\U0001F602" or "\U0001F923" or "\U0001F604" => Loc.T("Ха-ха", "Haha"),
+            "\U0001F622" or "\U0001F62D" or "\U0001F61E" => Loc.T("Грусть", "Sad"),
+            "\U0001F62E" or "\U0001F631" or "\U0001F92F" => Loc.T("Шок", "Wow"),
+            "\U0001F44F" => Loc.T("Хлоп", "Clap"),
+            "\U0001F389" => Loc.T("Ура", "Party"),
+            "\U0001F64F" => Loc.T("Спс", "Thanks"),
+            "\U0001F44C" => Loc.T("Ок", "OK"),
+            "\U0001F929" or "\U0001F60D" => Loc.T("Вау", "Love"),
             "\U0001F4AF" => "100",
-            "\U0001F921" => "Клоун",
-            "\u26A1" => "Молния",
-            "\U0001F440" => "Глаза",
-            "\U0001F914" => "Хм",
-            "\U0001F51D" or "\U0001F451" => "Топ",
+            "\U0001F921" => Loc.T("Клоун", "Clown"),
+            "\u26A1" => Loc.T("Молния", "Zap"),
+            "\U0001F440" => Loc.T("Глаза", "Eyes"),
+            "\U0001F914" => Loc.T("Хм", "Hmm"),
+            "\U0001F51D" or "\U0001F451" => Loc.T("Топ", "Top"),
             _ => "*",
         };
     }
@@ -253,7 +253,7 @@ sealed class TelegramService : IDisposable
         }
         catch (Exception ex)
         {
-            LastError = $"Не удалось сохранить telegram.json: {ex.Message}";
+            LastError = Loc.T($"Не удалось сохранить telegram.json: {ex.Message}", $"Failed to save telegram.json: {ex.Message}");
         }
 
         if (resetClient)
@@ -372,7 +372,7 @@ sealed class TelegramService : IDisposable
     void CaptureAccountProfile(User me)
     {
         AccountUserId = me.id;
-        AccountName = TextSanitizer.CleanName(FormatUserName(me), me.username, "Аккаунт");
+        AccountName = TextSanitizer.CleanName(FormatUserName(me), me.username, Loc.T("Аккаунт", "Account"));
         AccountUsername = me.username ?? "";
         AccountPhone = me.phone ?? "";
         if (me.photo is UserProfilePhoto up)
@@ -523,13 +523,15 @@ sealed class TelegramService : IDisposable
                         break;
 
                     case UpdateUserTyping ut:
-                        TypingStatusChanged?.Invoke(ut.user_id, "печатает...");
+                        TypingStatusChanged?.Invoke(ut.user_id, Loc.T("печатает...", "typing..."));
                         break;
 
                     case UpdateChatUserTyping cut:
                         {
                             string who = ResolveSenderName(cut.from_id);
-                            string label = string.IsNullOrWhiteSpace(who) ? "печатает..." : $"{who} печатает...";
+                            string label = string.IsNullOrWhiteSpace(who)
+                                ? Loc.T("печатает...", "typing...")
+                                : Loc.T($"{who} печатает...", $"{who} is typing...");
                             TypingStatusChanged?.Invoke(cut.chat_id, label);
                             break;
                         }
@@ -537,7 +539,9 @@ sealed class TelegramService : IDisposable
                     case UpdateChannelUserTyping chut:
                         {
                             string who = ResolveSenderName(chut.from_id);
-                            string label = string.IsNullOrWhiteSpace(who) ? "печатает..." : $"{who} печатает...";
+                            string label = string.IsNullOrWhiteSpace(who)
+                                ? Loc.T("печатает...", "typing...")
+                                : Loc.T($"{who} печатает...", $"{who} is typing...");
                             TypingStatusChanged?.Invoke(chut.channel_id, label);
                             break;
                         }
@@ -623,7 +627,7 @@ sealed class TelegramService : IDisposable
             IsAuthFailure = true;
             State = LoginState.NotConfigured;
             SetSyncState(SyncPhase.Idle);
-            LastError = "Укажите API ID и API Hash (my.telegram.org).";
+            LastError = Loc.T("Укажите API ID и API Hash (my.telegram.org).", "Enter API ID and API Hash (my.telegram.org).");
             return State;
         }
 
@@ -670,7 +674,7 @@ sealed class TelegramService : IDisposable
                 IsAuthFailure = true;
                 State = LoginState.NotConfigured;
                 SetSyncState(SyncPhase.Idle);
-                LastError = "Сессия истекла или недействительна. Войдите заново.";
+                LastError = Loc.T("Сессия истекла или недействительна. Войдите заново.", "Session expired or invalid. Please sign in again.");
                 return State;
             }
 
@@ -686,7 +690,7 @@ sealed class TelegramService : IDisposable
             IsAuthFailure = true;
             State = LoginState.NotConfigured;
             SetSyncState(SyncPhase.Idle);
-            LastError = "Файл сессии был повреждён и сброшен. Войдите заново.";
+            LastError = Loc.T("Файл сессии был повреждён и сброшен. Войдите заново.", "Session file was corrupted and reset. Please sign in again.");
             return State;
         }
         catch (Exception ex) when (
@@ -699,7 +703,7 @@ sealed class TelegramService : IDisposable
             IsAuthFailure = true;
             State = LoginState.NotConfigured;
             SetSyncState(SyncPhase.Idle);
-            LastError = "Сессия отозвана. Войдите заново.";
+            LastError = Loc.T("Сессия отозвана. Войдите заново.", "Session was revoked. Please sign in again.");
             return State;
         }
         catch (Exception ex)
@@ -724,7 +728,7 @@ sealed class TelegramService : IDisposable
         if (!HasCredentials())
         {
             State = LoginState.NotConfigured;
-            LastError = "Сначала укажите API ID и API Hash.";
+            LastError = Loc.T("Сначала укажите API ID и API Hash.", "Enter API ID and API Hash first.");
             return State;
         }
 
@@ -747,7 +751,7 @@ sealed class TelegramService : IDisposable
             ResetClient();
             DeleteSessionFile();
             State = LoginState.Error;
-            LastError = "Файл сессии был сброшен. Попробуйте ещё раз.";
+            LastError = Loc.T("Файл сессии был сброшен. Попробуйте ещё раз.", "Session file was reset. Please try again.");
             return State;
         }
         catch (Exception ex)
@@ -763,7 +767,7 @@ sealed class TelegramService : IDisposable
         if (client is null)
         {
             State = LoginState.NotConfigured;
-            LastError = "Сначала запросите код подтверждения.";
+            LastError = Loc.T("Сначала запросите код подтверждения.", "Request a verification code first.");
             return State;
         }
 
@@ -789,7 +793,7 @@ sealed class TelegramService : IDisposable
         if (client is null)
         {
             State = LoginState.NotConfigured;
-            LastError = "Сессия входа сброшена. Начните вход заново.";
+            LastError = Loc.T("Сессия входа сброшена. Начните вход заново.", "Sign-in session was reset. Please start again.");
             return State;
         }
 
@@ -835,7 +839,9 @@ sealed class TelegramService : IDisposable
         }
 
         State = LoginState.Error;
-        LastError = string.IsNullOrWhiteSpace(needed) ? "Не удалось завершить вход." : $"Требуется поле входа: {needed}";
+        LastError = string.IsNullOrWhiteSpace(needed)
+            ? Loc.T("Не удалось завершить вход.", "Could not complete sign-in.")
+            : Loc.T($"Требуется поле входа: {needed}", $"Sign-in field required: {needed}");
         return State;
     }
 
@@ -844,7 +850,7 @@ sealed class TelegramService : IDisposable
         if (!HasCredentials())
         {
             State = LoginState.NotConfigured;
-            LastError = "Сначала укажите API ID и API Hash (my.telegram.org).";
+            LastError = Loc.T("Сначала укажите API ID и API Hash (my.telegram.org).", "Enter API ID and API Hash first (my.telegram.org).");
             return State;
         }
 
@@ -872,7 +878,7 @@ sealed class TelegramService : IDisposable
         catch (RpcException rex) when (rex.Message.Contains("SESSION_PASSWORD_NEEDED", StringComparison.OrdinalIgnoreCase))
         {
             State = LoginState.NeedPassword;
-            LastError = "QR подтверждён! Введите облачный пароль 2FA.";
+            LastError = Loc.T("QR подтверждён! Введите облачный пароль 2FA.", "QR confirmed! Enter your 2FA cloud password.");
             return State;
         }
         catch (Exception ex) when (IsCorruptedSessionException(ex))
@@ -880,7 +886,7 @@ sealed class TelegramService : IDisposable
             ResetClient();
             DeleteSessionFile();
             State = LoginState.Error;
-            LastError = "Повреждённый файл сессии сброшен. Попробуйте войти по QR ещё раз.";
+            LastError = Loc.T("Повреждённый файл сессии сброшен. Попробуйте войти по QR ещё раз.", "Corrupted session file was reset. Try QR sign-in again.");
             return State;
         }
         catch (Exception ex)
@@ -1006,17 +1012,17 @@ sealed class TelegramService : IDisposable
 
                 string title = info switch
                 {
-                    User u => TextSanitizer.CleanName(FormatUserName(u), u.username, $"Чат {peerId}"),
-                    ChatBase c => TextSanitizer.CleanName(c.Title, fallback: $"Чат {peerId}"),
-                    _ => $"Чат {peerId}",
+                    User u => TextSanitizer.CleanName(FormatUserName(u), u.username, Loc.T($"Чат {peerId}", $"Chat {peerId}")),
+                    ChatBase c => TextSanitizer.CleanName(c.Title, fallback: Loc.T($"Чат {peerId}", $"Chat {peerId}")),
+                    _ => Loc.T($"Чат {peerId}", $"Chat {peerId}"),
                 };
 
                 string subtitle = info switch
                 {
                     User u => BuildUserSubtitle(u),
-                    Channel ch => ch.IsChannel ? "Канал" : "Супергруппа",
-                    Chat => "Группа",
-                    _ => "Чат",
+                    Channel ch => ch.IsChannel ? Loc.T("Канал", "Channel") : Loc.T("Супергруппа", "Supergroup"),
+                    Chat => Loc.T("Группа", "Group"),
+                    _ => Loc.T("Чат", "Chat"),
                 };
 
                 bool isUser = false, isContact = false, isBot = false, isGroup = false, isChannel = false;
@@ -1070,7 +1076,7 @@ sealed class TelegramService : IDisposable
                 string lastText = topMsg switch
                 {
                     Message m => TextSanitizer.Clean(BuildPreviewText(m)),
-                    MessageService => "Сервисное сообщение",
+                    MessageService => Loc.T("Сервисное сообщение", "Service message"),
                     _ => "",
                 };
                 string timeText = topMsg is Message tm ? FormatTime(tm.date.ToLocalTime()) : "";
@@ -1122,7 +1128,7 @@ sealed class TelegramService : IDisposable
         var folders = new List<ChatFolder>();
         if (State != LoginState.Connected || client is null)
         {
-            folders.Add(new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+            folders.Add(new ChatFolder { Id = 0, Title = Loc.T("Все", "All"), IsAllChats = true });
             return folders;
         }
 
@@ -1137,12 +1143,12 @@ sealed class TelegramService : IDisposable
                 switch (fb)
                 {
                     case null:
-                        folders.Add(new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+                        folders.Add(new ChatFolder { Id = 0, Title = Loc.T("Все", "All"), IsAllChats = true });
                         break;
 
                     case DialogFilter f:
                         {
-                            string title = TextSanitizer.CleanName(f.title?.text, fallback: "Папка");
+                            string title = TextSanitizer.CleanName(f.title?.text, fallback: Loc.T("Папка", "Folder"));
                             var folder = new ChatFolder
                             {
                                 Id = f.id,
@@ -1165,7 +1171,7 @@ sealed class TelegramService : IDisposable
 
                     case DialogFilterChatlist cl:
                         {
-                            string title = TextSanitizer.CleanName(cl.title?.text, fallback: "Папка");
+                            string title = TextSanitizer.CleanName(cl.title?.text, fallback: Loc.T("Папка", "Folder"));
                             var folder = new ChatFolder
                             {
                                 Id = cl.id,
@@ -1185,7 +1191,7 @@ sealed class TelegramService : IDisposable
         }
 
         if (!folders.Any(f => f.IsAllChats))
-            folders.Insert(0, new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+            folders.Insert(0, new ChatFolder { Id = 0, Title = Loc.T("Все", "All"), IsAllChats = true });
 
         return folders;
     }
@@ -1434,13 +1440,13 @@ sealed class TelegramService : IDisposable
     {
         if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
         {
-            LastError = "Медиафайл недоступен.";
+            LastError = Loc.T("Медиафайл недоступен.", "Media file unavailable.");
             return null;
         }
 
         if (doc.size > MaxDownloadBytes)
         {
-            LastError = "Файл слишком большой (> 15 МБ).";
+            LastError = Loc.T("Файл слишком большой (> 15 МБ).", "File is too large (> 15 MB).");
             return null;
         }
 
@@ -1483,7 +1489,7 @@ sealed class TelegramService : IDisposable
         catch (Exception ex)
         {
             try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-            LastError = $"Ошибка загрузки медиа: {ex.Message}";
+            LastError = Loc.T($"Ошибка загрузки медиа: {ex.Message}", $"Media download error: {ex.Message}");
             return null;
         }
         finally
@@ -1537,16 +1543,16 @@ sealed class TelegramService : IDisposable
 
                     string title = info switch
                     {
-                        User u => TextSanitizer.CleanName(FormatUserName(u), u.username, $"Чат {p.ID}"),
-                        ChatBase c => TextSanitizer.CleanName(c.Title, fallback: $"Чат {p.ID}"),
-                        _ => $"Чат {p.ID}",
+                        User u => TextSanitizer.CleanName(FormatUserName(u), u.username, Loc.T($"Чат {p.ID}", $"Chat {p.ID}")),
+                        ChatBase c => TextSanitizer.CleanName(c.Title, fallback: Loc.T($"Чат {p.ID}", $"Chat {p.ID}")),
+                        _ => Loc.T($"Чат {p.ID}", $"Chat {p.ID}"),
                     };
 
                     bool isUser = false, isContact = false, isBot = false, isGroup = false, isChannel = false;
                     bool hasPhoto = false;
                     long photoId = 0;
                     int members = 0;
-                    string subtitle = "Глобальный поиск";
+                    string subtitle = Loc.T("Глобальный поиск", "Global search");
 
                     switch (info)
                     {
@@ -1555,21 +1561,21 @@ sealed class TelegramService : IDisposable
                             isContact = u.flags.HasFlag(User.Flags.contact);
                             isBot = u.flags.HasFlag(User.Flags.bot);
                             if (u.photo is UserProfilePhoto up) { hasPhoto = true; photoId = up.photo_id; }
-                            subtitle = !string.IsNullOrWhiteSpace(u.username) ? $"@{u.username} · Глобальный поиск" : "Глобальный поиск";
+                            subtitle = !string.IsNullOrWhiteSpace(u.username) ? $"@{u.username} · {Loc.T("Глобальный поиск", "Global search")}" : Loc.T("Глобальный поиск", "Global search");
                             break;
                         case Channel ch:
                             isChannel = ch.IsChannel;
                             isGroup = !ch.IsChannel;
                             members = ch.participants_count;
                             if (ch.photo is ChatPhoto cp) { hasPhoto = true; photoId = cp.photo_id; }
-                            string chSub = members > 0 ? FormatMembersSubtitle(members, 0, isChannel) : (isChannel ? "Канал" : "Супергруппа");
+                            string chSub = members > 0 ? FormatMembersSubtitle(members, 0, isChannel) : (isChannel ? Loc.T("Канал", "Channel") : Loc.T("Супергруппа", "Supergroup"));
                             subtitle = !string.IsNullOrWhiteSpace(ch.username) ? $"@{ch.username} · {chSub}" : chSub;
                             break;
                         case Chat c:
                             isGroup = true;
                             members = c.participants_count;
                             if (c.photo is ChatPhoto cp2) { hasPhoto = true; photoId = cp2.photo_id; }
-                            subtitle = members > 0 ? FormatMembersSubtitle(members, 0, false) : "Группа";
+                            subtitle = members > 0 ? FormatMembersSubtitle(members, 0, false) : Loc.T("Группа", "Group");
                             break;
                     }
 
@@ -1712,7 +1718,7 @@ sealed class TelegramService : IDisposable
                 }
                 cur.AlbumItems = group;
                 cur.Text = caption;
-                cur.MediaBadge = $"Альбом ({group.Count} фото)";
+                cur.MediaBadge = Loc.T($"Альбом ({group.Count} фото)", $"Album ({group.Count} photos)");
             }
 
             result.Add(cur);
@@ -1767,7 +1773,7 @@ sealed class TelegramService : IDisposable
             || (readOutboxMaxByChat.TryGetValue(peerId, out int maxRead) && maxRead > 0 && m.ID <= maxRead));
         Peer? fromPeer = m.from_id ?? m.peer_id;
         long senderId = isOutgoing ? (client?.User?.id ?? 0) : (fromPeer?.ID ?? 0);
-        string sender = isOutgoing ? "Вы" : ResolveSenderName(fromPeer);
+        string sender = isOutgoing ? Loc.T("Вы", "You") : ResolveSenderName(fromPeer);
         DateTime localDate = m.date.ToLocalTime();
 
         var item = new MessageItem
@@ -1792,7 +1798,7 @@ sealed class TelegramService : IDisposable
             string fwdName = !string.IsNullOrWhiteSpace(fwd.from_name)
                 ? TextSanitizer.CleanName(fwd.from_name)
                 : ResolveSenderName(fwd.from_id);
-            item.ForwardedFrom = string.IsNullOrWhiteSpace(fwdName) ? "Скрытый автор" : fwdName;
+            item.ForwardedFrom = string.IsNullOrWhiteSpace(fwdName) ? Loc.T("Скрытый автор", "Hidden user") : fwdName;
         }
 
         if (!isOutgoing && senderId != 0)
@@ -1818,14 +1824,14 @@ sealed class TelegramService : IDisposable
             if (pageLookup is not null && pageLookup.TryGetValue(rh.reply_to_msg_id, out Message? target))
             {
                 item.ReplySender = target.flags.HasFlag(Message.Flags.out_)
-                    ? "Вы"
+                    ? Loc.T("Вы", "You")
                     : ResolveSenderName(target.from_id ?? target.peer_id);
                 if (string.IsNullOrWhiteSpace(item.ReplySnippet))
                     item.ReplySnippet = TextSanitizer.Clean(BuildPreviewText(target)).Replace('\n', ' ');
             }
             else if (string.IsNullOrWhiteSpace(item.ReplySnippet))
             {
-                item.ReplySnippet = $"Ответ на сообщение #{rh.reply_to_msg_id}";
+                item.ReplySnippet = Loc.T($"Ответ на сообщение #{rh.reply_to_msg_id}", $"Reply to #{rh.reply_to_msg_id}");
             }
         }
 
@@ -1852,7 +1858,7 @@ sealed class TelegramService : IDisposable
                 {
                     string label = TextSanitizer.Clean(btn.text);
                     if (string.IsNullOrWhiteSpace(label))
-                        label = "Кнопка";
+                        label = Loc.T("Кнопка", "Button");
 
                     InlineButtonItem bi = btn.type switch
                     {
@@ -1919,7 +1925,7 @@ sealed class TelegramService : IDisposable
                     item.PhotoWidth = best.w;
                     item.PhotoHeight = best.h;
                 }
-                item.MediaBadge = "Фото";
+                item.MediaBadge = Loc.T("Фото", "Photo");
                 break;
 
             case MessageMediaDocument { document: Document doc }:
@@ -1934,48 +1940,48 @@ sealed class TelegramService : IDisposable
             case MessageMediaPoll poll:
                 item.MediaKind = MediaKind.Poll;
                 string q = TextSanitizer.Clean(poll.poll?.question?.text);
-                item.MediaBadge = string.IsNullOrWhiteSpace(q) ? "Опрос" : $"Опрос: {q}";
+                item.MediaBadge = string.IsNullOrWhiteSpace(q) ? Loc.T("Опрос", "Poll") : Loc.T($"Опрос: {q}", $"Poll: {q}");
                 item.Poll = MapPoll(poll.poll, poll.results);
                 break;
 
             case MessageMediaGeo:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = "Геопозиция";
+                item.MediaBadge = Loc.T("Геопозиция", "Location");
                 break;
 
             case MessageMediaVenue venue:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = $"Место: {TextSanitizer.Clean(venue.title)}".TrimEnd(':', ' ');
+                item.MediaBadge = Loc.T($"Место: {TextSanitizer.Clean(venue.title)}", $"Venue: {TextSanitizer.Clean(venue.title)}").TrimEnd(':', ' ');
                 break;
 
             case MessageMediaContact contact:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = $"Контакт: {TextSanitizer.Clean($"{contact.first_name} {contact.last_name}")}".Trim();
+                item.MediaBadge = Loc.T($"Контакт: {TextSanitizer.Clean($"{contact.first_name} {contact.last_name}")}", $"Contact: {TextSanitizer.Clean($"{contact.first_name} {contact.last_name}")}").Trim();
                 break;
 
             case MessageMediaDice dice:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = dice.value > 0 ? $"Игра: {dice.value}" : "Мини-игра";
+                item.MediaBadge = dice.value > 0 ? Loc.T($"Игра: {dice.value}", $"Game: {dice.value}") : Loc.T("Мини-игра", "Mini-game");
                 break;
 
             case MessageMediaStory:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = "История";
+                item.MediaBadge = Loc.T("История", "Story");
                 break;
 
             case MessageMediaPaidMedia:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = "Платное медиа";
+                item.MediaBadge = Loc.T("Платное медиа", "Paid media");
                 break;
 
             case MessageMediaGame game:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = $"Игра: {TextSanitizer.Clean(game.game?.title)}".TrimEnd(':', ' ');
+                item.MediaBadge = Loc.T($"Игра: {TextSanitizer.Clean(game.game?.title)}", $"Game: {TextSanitizer.Clean(game.game?.title)}").TrimEnd(':', ' ');
                 break;
 
             case MessageMediaInvoice inv:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = $"Счёт: {TextSanitizer.Clean(inv.title)}".TrimEnd(':', ' ');
+                item.MediaBadge = Loc.T($"Счёт: {TextSanitizer.Clean(inv.title)}", $"Invoice: {TextSanitizer.Clean(inv.title)}").TrimEnd(':', ' ');
                 break;
 
             case MessageMediaWebPage:
@@ -1983,12 +1989,12 @@ sealed class TelegramService : IDisposable
 
             case MessageMediaUnsupported:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = "Медиа (не поддерживается)";
+                item.MediaBadge = Loc.T("Медиа (не поддерживается)", "Unsupported media");
                 break;
 
             default:
                 item.MediaKind = MediaKind.Other;
-                item.MediaBadge = "Медиа";
+                item.MediaBadge = Loc.T("Медиа", "Media");
                 break;
         }
     }
@@ -2121,7 +2127,7 @@ sealed class TelegramService : IDisposable
     public async Task<(bool Ok, string Message, bool IsAlert)> ClickInlineCallbackAsync(long chatId, int messageId, byte[] data)
     {
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
-            return (false, "Нет активного подключения к Telegram.", false);
+            return (false, Loc.T("Нет активного подключения к Telegram.", "No active Telegram connection."), false);
 
         try
         {
@@ -2142,7 +2148,7 @@ sealed class TelegramService : IDisposable
     {
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
         {
-            LastError = "Нет активного подключения к Telegram.";
+            LastError = Loc.T("Нет активного подключения к Telegram.", "No active Telegram connection.");
             return false;
         }
 
@@ -2166,7 +2172,7 @@ sealed class TelegramService : IDisposable
     {
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
         {
-            LastError = "Нет активного подключения к Telegram.";
+            LastError = Loc.T("Нет активного подключения к Telegram.", "No active Telegram connection.");
             return null;
         }
 
@@ -2205,7 +2211,7 @@ sealed class TelegramService : IDisposable
         if (sticker is not null)
         {
             item.MediaKind = MediaKind.Sticker;
-            item.MediaBadge = "Стикер";
+            item.MediaBadge = Loc.T("Стикер", "Sticker");
             return;
         }
 
@@ -2223,7 +2229,7 @@ sealed class TelegramService : IDisposable
             string dur = FormatDuration(video.duration);
             bool round = video.flags.HasFlag(DocumentAttributeVideo.Flags.round_message);
             item.MediaKind = round ? MediaKind.VideoNote : MediaKind.Video;
-            item.MediaBadge = round ? $"Кружочек {dur}" : $"Видео {dur}";
+            item.MediaBadge = round ? Loc.T($"Кружочек {dur}", $"Video note {dur}") : Loc.T($"Видео {dur}", $"Video {dur}");
             return;
         }
 
@@ -2236,13 +2242,13 @@ sealed class TelegramService : IDisposable
             if (audio.flags.HasFlag(DocumentAttributeAudio.Flags.voice))
             {
                 item.MediaKind = MediaKind.Voice;
-                item.MediaBadge = $"Голосовое {dur}";
+                item.MediaBadge = Loc.T($"Голосовое {dur}", $"Voice {dur}");
             }
             else
             {
                 item.MediaKind = MediaKind.Audio;
                 string label = TextSanitizer.Clean(audio.title);
-                item.MediaBadge = string.IsNullOrWhiteSpace(label) ? $"Аудио {dur}" : $"{label} ({dur})";
+                item.MediaBadge = string.IsNullOrWhiteSpace(label) ? Loc.T($"Аудио {dur}", $"Audio {dur}") : $"{label} ({dur})";
             }
             return;
         }
@@ -2252,19 +2258,19 @@ sealed class TelegramService : IDisposable
         {
             item.DocumentFileName = TextSanitizer.Clean(file.file_name);
             item.MediaKind = MediaKind.File;
-            item.MediaBadge = $"Файл: {item.DocumentFileName}";
+            item.MediaBadge = Loc.T($"Файл: {item.DocumentFileName}", $"File: {item.DocumentFileName}");
             return;
         }
 
         if (doc.mime_type is "image/webp" or "image/png" or "image/jpeg")
         {
             item.MediaKind = MediaKind.Sticker;
-            item.MediaBadge = "Изображение";
+            item.MediaBadge = Loc.T("Изображение", "Image");
             return;
         }
 
         item.MediaKind = MediaKind.File;
-        item.MediaBadge = "Файл";
+        item.MediaBadge = Loc.T("Файл", "File");
     }
 
     static string BuildPreviewText(Message m)
@@ -2274,16 +2280,16 @@ sealed class TelegramService : IDisposable
 
         return m.media switch
         {
-            MessageMediaPhoto => "Фото",
+            MessageMediaPhoto => Loc.T("Фото", "Photo"),
             MessageMediaDocument { document: Document doc } => DescribeDocumentShort(doc),
-            MessageMediaPoll poll => $"Опрос: {poll.poll?.question?.text ?? ""}".Trim(),
-            MessageMediaGeo => "Геопозиция",
-            MessageMediaVenue venue => $"Место: {venue.title}",
-            MessageMediaContact => "Контакт",
-            MessageMediaDice => "Мини-игра",
-            MessageMediaStory => "История",
-            MessageMediaPaidMedia => "Платное медиа",
-            not null and not MessageMediaWebPage => "Медиа",
+            MessageMediaPoll poll => Loc.T($"Опрос: {poll.poll?.question?.text ?? ""}", $"Poll: {poll.poll?.question?.text ?? ""}").Trim(),
+            MessageMediaGeo => Loc.T("Геопозиция", "Location"),
+            MessageMediaVenue venue => Loc.T($"Место: {venue.title}", $"Venue: {venue.title}"),
+            MessageMediaContact => Loc.T("Контакт", "Contact"),
+            MessageMediaDice => Loc.T("Мини-игра", "Mini-game"),
+            MessageMediaStory => Loc.T("История", "Story"),
+            MessageMediaPaidMedia => Loc.T("Платное медиа", "Paid media"),
+            not null and not MessageMediaWebPage => Loc.T("Медиа", "Media"),
             _ => "",
         };
     }
@@ -2291,15 +2297,15 @@ sealed class TelegramService : IDisposable
     static string DescribeDocumentShort(Document doc)
     {
         DocumentAttribute[] attrs = doc.attributes ?? Array.Empty<DocumentAttribute>();
-        if (attrs.OfType<DocumentAttributeSticker>().Any()) return "Стикер";
+        if (attrs.OfType<DocumentAttributeSticker>().Any()) return Loc.T("Стикер", "Sticker");
         if (attrs.OfType<DocumentAttributeAnimated>().Any()) return "GIF";
         var v = attrs.OfType<DocumentAttributeVideo>().FirstOrDefault();
-        if (v is not null) return v.flags.HasFlag(DocumentAttributeVideo.Flags.round_message) ? "Кружочек" : "Видео";
+        if (v is not null) return v.flags.HasFlag(DocumentAttributeVideo.Flags.round_message) ? Loc.T("Кружочек", "Video note") : Loc.T("Видео", "Video");
         var a = attrs.OfType<DocumentAttributeAudio>().FirstOrDefault();
-        if (a is not null) return a.flags.HasFlag(DocumentAttributeAudio.Flags.voice) ? "Голосовое" : "Аудио";
+        if (a is not null) return a.flags.HasFlag(DocumentAttributeAudio.Flags.voice) ? Loc.T("Голосовое", "Voice") : Loc.T("Аудио", "Audio");
         var f = attrs.OfType<DocumentAttributeFilename>().FirstOrDefault();
-        if (f is not null && !string.IsNullOrWhiteSpace(f.file_name)) return $"Файл: {f.file_name}";
-        return "Файл";
+        if (f is not null && !string.IsNullOrWhiteSpace(f.file_name)) return Loc.T($"Файл: {f.file_name}", $"File: {f.file_name}");
+        return Loc.T("Файл", "File");
     }
 
     static bool IsSendBanned(ChatBannedRights? rights)
@@ -2370,13 +2376,13 @@ sealed class TelegramService : IDisposable
     {
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
         {
-            LastError = "Нет активного подключения к Telegram.";
+            LastError = Loc.T("Нет активного подключения к Telegram.", "No active Telegram connection.");
             return null;
         }
 
         if (!CanSendMessages(chatId))
         {
-            LastError = "Нет прав отправлять сообщения в этом чате.";
+            LastError = Loc.T("Нет прав отправлять сообщения в этом чате.", "You don't have permission to send messages here.");
             return null;
         }
 
@@ -2393,8 +2399,8 @@ sealed class TelegramService : IDisposable
             {
                 Id = sent.ID,
                 SenderId = client.User?.id ?? 0,
-                Sender = "Вы",
-                SenderInitials = "В",
+                Sender = Loc.T("Вы", "You"),
+                SenderInitials = Loc.T("В", "Y"),
                 SenderAccentHex = AvatarColorFor(client.User?.id ?? 0),
                 Text = TextSanitizer.Clean(sent.message),
                 LocalDate = localDate,
@@ -2514,7 +2520,7 @@ sealed class TelegramService : IDisposable
                 {
                 }
 
-                string title = TextSanitizer.CleanName(FormatUserName(u), u.username, $"Пользователь {u.id}");
+                string title = TextSanitizer.CleanName(FormatUserName(u), u.username, Loc.T($"Пользователь {u.id}", $"User {u.id}"));
                 return new PeerProfileInfo
                 {
                     PeerId = u.id,
@@ -2537,9 +2543,9 @@ sealed class TelegramService : IDisposable
                 peersById[cb.ID] = cb.ToInputPeer();
                 peerInfosById[cb.ID] = cb;
 
-                string title = TextSanitizer.CleanName(cb.Title, fallback: $"Чат {cb.ID}");
+                string title = TextSanitizer.CleanName(cb.Title, fallback: Loc.T($"Чат {cb.ID}", $"Chat {cb.ID}"));
                 string bio = "";
-                string subtitle = cb is Channel ch0 && ch0.IsChannel ? "Канал" : "Группа";
+                string subtitle = cb is Channel ch0 && ch0.IsChannel ? Loc.T("Канал", "Channel") : Loc.T("Группа", "Group");
                 string username = "";
 
                 if (cb is Channel ch)
@@ -2613,7 +2619,7 @@ sealed class TelegramService : IDisposable
 
         peersById[u.id] = u.ToInputPeer();
         peerInfosById[u.id] = u;
-        string title = TextSanitizer.CleanName(FormatUserName(u), u.username, $"Пользователь {u.id}");
+        string title = TextSanitizer.CleanName(FormatUserName(u), u.username, Loc.T($"Пользователь {u.id}", $"User {u.id}"));
         return new ChatItem
         {
             Id = u.id,
@@ -2790,7 +2796,7 @@ sealed class TelegramService : IDisposable
             return TextSanitizer.CleanName(FormatUserName(u), u.username);
 
         if (chatsById.TryGetValue(peer.ID, out ChatBase? cb))
-            return TextSanitizer.CleanName(cb.Title, fallback: "Чат");
+            return TextSanitizer.CleanName(cb.Title, fallback: Loc.T("Чат", "Chat"));
 
         return "";
     }
@@ -2806,16 +2812,16 @@ sealed class TelegramService : IDisposable
         string status = FormatUserStatus(u.status);
         if (!string.IsNullOrEmpty(status))
             return status;
-        return u.username is { Length: > 0 } ? $"@{u.username}" : "Личный чат";
+        return u.username is { Length: > 0 } ? $"@{u.username}" : Loc.T("Личный чат", "Private chat");
     }
 
     static string FormatUserStatus(UserStatus? status) => status switch
     {
-        UserStatusOnline => "в сети",
-        UserStatusOffline off => $"был(а) {FormatTime(off.was_online.ToLocalTime())}",
-        UserStatusRecently => "был(а) недавно",
-        UserStatusLastWeek => "был(а) на этой неделе",
-        UserStatusLastMonth => "был(а) в этом месяце",
+        UserStatusOnline => Loc.T("в сети", "online"),
+        UserStatusOffline off => Loc.T($"был(а) {FormatTime(off.was_online.ToLocalTime())}", $"last seen {FormatTime(off.was_online.ToLocalTime())}"),
+        UserStatusRecently => Loc.T("был(а) недавно", "last seen recently"),
+        UserStatusLastWeek => Loc.T("был(а) на этой неделе", "last seen within a week"),
+        UserStatusLastMonth => Loc.T("был(а) в этом месяце", "last seen within a month"),
         _ => "",
     };
 
@@ -2863,9 +2869,19 @@ sealed class TelegramService : IDisposable
     public static string FormatMembersSubtitle(int members, int online, bool isChannel)
     {
         if (members <= 0)
-            return isChannel ? "Канал" : "Группа";
+            return isChannel ? Loc.T("Канал", "Channel") : Loc.T("Группа", "Group");
 
         string num = FormatCompactCount(members);
+        if (Loc.IsEn)
+        {
+            string enNoun = isChannel
+                ? (members == 1 ? "subscriber" : "subscribers")
+                : (members == 1 ? "member" : "members");
+            if (!isChannel && online > 0)
+                return $"{num} {enNoun} · {FormatCompactCount(online)} online";
+            return $"{num} {enNoun}";
+        }
+
         string noun = members >= 10_000
             ? (isChannel ? "подписчиков" : "участников")
             : (isChannel

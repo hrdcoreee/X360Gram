@@ -17,7 +17,7 @@ sealed class OnScreenKeyboard : Border
         new[] { "q", "w", "e", "r", "t", "y", "u", "i", "o", "p" },
         new[] { "a", "s", "d", "f", "g", "h", "j", "k", "l", "-" },
         new[] { "z", "x", "c", "v", "b", "n", "m", ".", "_", ":" },
-        new[] { "+", "/", "@", "SHIFT", "ПРОБЕЛ", "⌫", "ГОТОВО" },
+        new[] { "+", "/", "@", "SHIFT", "SPACE", "⌫", "DONE" },
     };
 
     static readonly string[][] UpperRows =
@@ -26,7 +26,7 @@ sealed class OnScreenKeyboard : Border
         new[] { "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P" },
         new[] { "A", "S", "D", "F", "G", "H", "J", "K", "L", "-" },
         new[] { "Z", "X", "C", "V", "B", "N", "M", ".", "_", ":" },
-        new[] { "+", "/", "@", "shift", "ПРОБЕЛ", "⌫", "ГОТОВО" },
+        new[] { "+", "/", "@", "shift", "SPACE", "⌫", "DONE" },
     };
 
     static readonly IBrush KeyBg = new SolidColorBrush(Color.FromRgb(0x20, 0x2B, 0x38));
@@ -35,6 +35,13 @@ sealed class OnScreenKeyboard : Border
     readonly TextBlock titleBlock = new() { FontSize = 20, FontWeight = FontWeight.SemiBold, Foreground = Brushes.White };
     readonly TextBlock valueBlock = new() { FontSize = 24, Foreground = Brushes.White };
     readonly StackPanel rowsPanel = new() { Spacing = 8 };
+    readonly ButtonLegend hint = new()
+    {
+        GlyphSize = 20,
+        FontSize = 15,
+        Foreground = new SolidColorBrush(Color.FromRgb(0x8A, 0x9B, 0xAD)),
+        HorizontalAlignment = HorizontalAlignment.Center,
+    };
     readonly List<List<Border>> keyBorders = new();
 
     int rowIndex;
@@ -62,14 +69,9 @@ sealed class OnScreenKeyboard : Border
             Child = valueBlock,
         };
 
-        var hint = new ButtonLegend
-        {
-            GlyphSize = 20,
-            FontSize = 15,
-            Foreground = new SolidColorBrush(Color.FromRgb(0x8A, 0x9B, 0xAD)),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Text = "A Ввод   X Удалить   Y Регистр   START Готово   B Отмена",
-        };
+        hint.Text = Loc.T(
+            "A Ввод   X Удалить   Y Регистр   START Готово   B Отмена",
+            "A Type   X Delete   Y Case   START Done   B Cancel");
 
         var panel = new Border
         {
@@ -102,6 +104,9 @@ sealed class OnScreenKeyboard : Border
         uppercase = false;
         IsOpen = true;
         IsVisible = true;
+        hint.Text = Loc.T(
+            "A Ввод   X Удалить   Y Регистр   START Готово   B Отмена",
+            "A Type   X Delete   Y Case   START Done   B Cancel");
         RenderKeys();
         UpdateValueDisplay();
     }
@@ -182,7 +187,7 @@ sealed class OnScreenKeyboard : Border
                 uppercase = !uppercase;
                 RenderKeys();
                 break;
-            case "ПРОБЕЛ":
+            case "SPACE":
                 currentText += " ";
                 UpdateValueDisplay();
                 break;
@@ -191,7 +196,7 @@ sealed class OnScreenKeyboard : Border
                     currentText = currentText[..^1];
                 UpdateValueDisplay();
                 break;
-            case "ГОТОВО":
+            case "DONE":
                 Confirm();
                 break;
             default:
@@ -231,10 +236,16 @@ sealed class OnScreenKeyboard : Border
             for (int c = 0; c < rows[r].Length; c++)
             {
                 string key = rows[r][c];
+                string display = key switch
+                {
+                    "SPACE" => Loc.T("ПРОБЕЛ", "SPACE"),
+                    "DONE" => Loc.T("ГОТОВО", "DONE"),
+                    _ => key,
+                };
                 double width = key switch
                 {
-                    "ГОТОВО" => 130,
-                    "ПРОБЕЛ" => 150,
+                    "DONE" => 130,
+                    "SPACE" => 150,
                     "SHIFT" or "shift" => 96,
                     _ => 64,
                 };
@@ -247,8 +258,8 @@ sealed class OnScreenKeyboard : Border
                     Background = r == rowIndex && c == colIndex ? KeySelectedBg : KeyBg,
                     Child = new TextBlock
                     {
-                        Text = key,
-                        FontSize = key.Length > 2 ? 16 : 22,
+                        Text = display,
+                        FontSize = display.Length > 2 ? 16 : 22,
                         FontWeight = FontWeight.SemiBold,
                         Foreground = Brushes.White,
                         HorizontalAlignment = HorizontalAlignment.Center,

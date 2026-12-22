@@ -40,7 +40,7 @@ sealed class PhotoViewerOverlay : Border
         Foreground = Brushes.Gainsboro,
         HorizontalAlignment = HorizontalAlignment.Center,
         VerticalAlignment = VerticalAlignment.Center,
-        Text = "Загрузка фото...",
+        Text = Loc.T("Загрузка фото...", "Loading photo..."),
     };
 
     readonly Image photoImage = new()
@@ -56,7 +56,7 @@ sealed class PhotoViewerOverlay : Border
         FontSize = 16,
         Foreground = Brushes.Gainsboro,
         HorizontalAlignment = HorizontalAlignment.Center,
-        Text = "LB RB Другое фото   B Закрыть",
+        Text = Loc.T("LB RB Другое фото   B Закрыть", "LB RB Next / Prev   B Close"),
     };
 
     public bool IsOpen { get; private set; }
@@ -100,6 +100,7 @@ sealed class PhotoViewerOverlay : Border
 
     public void Show(string title, string caption, string counter, Bitmap? initialBitmap)
     {
+        legend.Text = Loc.T("LB RB Другое фото   B Закрыть", "LB RB Next / Prev   B Close");
         titleBlock.Text = title;
         captionBlock.Text = caption;
         captionBlock.IsVisible = !string.IsNullOrWhiteSpace(caption);
@@ -113,7 +114,7 @@ sealed class PhotoViewerOverlay : Border
         else
         {
             photoImage.Source = null;
-            statusBlock.Text = "Загрузка фото...";
+            statusBlock.Text = Loc.T("Загрузка фото...", "Loading photo...");
             statusBlock.IsVisible = true;
         }
 

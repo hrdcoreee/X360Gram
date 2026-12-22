@@ -40,12 +40,6 @@ sealed partial class MainView : UserControl
     static readonly IBrush DangerBgBrush = new SolidColorBrush(Color.FromArgb(0x40, 0xC6, 0x28, 0x28));
     static readonly IBrush DangerTextBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0x8A, 0x80));
 
-    static readonly string[] RuMonths =
-    {
-        "января", "февраля", "марта", "апреля", "мая", "июня",
-        "июля", "августа", "сентября", "октября", "ноября", "декабря",
-    };
-
     sealed class MenuRowEntry
     {
         public string Label { get; }
@@ -196,6 +190,7 @@ sealed partial class MainView : UserControl
         TileGrid.AheadLines = 3;
         TileGrid.KeepDistance = 16;
         AppTheme.Apply(service.Config.Theme, service.Config.FontScale);
+        Loc.Apply(service.Config.Language);
 
         voiceProgressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
         voiceProgressTimer.Tick += (_, _) => UpdateVoiceProgress();
@@ -357,21 +352,21 @@ sealed partial class MainView : UserControl
     {
         if (proxyOverlay.IsVisible || actionOverlay.IsVisible || profileOverlay.IsVisible)
         {
-            footerLegend.Text = "A Выбрать   B Закрыть";
+            footerLegend.Text = Loc.T("A Выбрать   B Закрыть", "A Select   B Close");
             return;
         }
 
         if (currentScreen == ScreenMode.Auth)
         {
             footerLegend.Text = authStep == AuthStep.QrCode
-                ? "Y Прокси   B Назад   BACK START Выход"
-                : "A Выбрать   Y Прокси   B Назад   BACK START Выход";
+                ? Loc.T("X Язык   Y Прокси   B Назад   BACK START Выход", "X Language   Y Proxy   B Back   BACK START Exit")
+                : Loc.T("A Выбрать   X Язык   Y Прокси   B Назад   BACK START Выход", "A Select   X Language   Y Proxy   B Back   BACK START Exit");
             return;
         }
 
         if (currentScreen == ScreenMode.Settings)
         {
-            footerLegend.Text = "A Выбрать   B К чатам   BACK START Выход";
+            footerLegend.Text = Loc.T("A Выбрать   B К чатам   BACK START Выход", "A Select   B Chats   BACK START Exit");
             return;
         }
 
@@ -380,45 +375,51 @@ sealed partial class MainView : UserControl
             if (string.IsNullOrEmpty(searchQuery))
             {
                 footerLegend.Text = activeChatId != 0 && activeChatCanSend
-                    ? "A Открыть   LB RB Папки   BACK Поиск   START Написать   X Настройки   Y Действия"
-                    : "A Открыть   LB RB Папки   BACK Поиск   X Настройки   Y Действия";
+                    ? Loc.T(
+                        "A Открыть   LB RB Папки   BACK Поиск   START Написать   X Настройки   Y Действия",
+                        "A Open   LB RB Folders   BACK Search   START Write   X Settings   Y Actions")
+                    : Loc.T(
+                        "A Открыть   LB RB Папки   BACK Поиск   X Настройки   Y Действия",
+                        "A Open   LB RB Folders   BACK Search   X Settings   Y Actions");
             }
             else
             {
-                footerLegend.Text = "A Открыть   B Сброс поиска   LB RB Папки   X Настройки   Y Действия";
+                footerLegend.Text = Loc.T(
+                    "A Открыть   B Сброс поиска   LB RB Папки   X Настройки   Y Действия",
+                    "A Open   B Clear search   LB RB Folders   X Settings   Y Actions");
             }
             return;
         }
 
-        string aAction = activeChatCanSend ? "Ответить" : "";
+        string aAction = activeChatCanSend ? Loc.T("Ответить", "Reply") : "";
         if (selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count)
         {
             MessageItem sel = loadedMessages[selectedMessageIndex];
             aAction = sel.MediaKind switch
             {
-                MediaKind.Photo => "Открыть фото",
+                MediaKind.Photo => Loc.T("Открыть фото", "Open photo"),
                 MediaKind.Voice or MediaKind.Audio =>
                     activeVoiceDocId == sel.DocumentId && inlineVoicePlayer?.State == MediaState.Playing
-                        ? "Пауза"
-                        : "Слушать",
-                MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => "Смотреть",
-                MediaKind.Poll => sel.Poll is { IsClosed: false } ? "Голосовать" : "",
+                        ? Loc.T("Пауза", "Pause")
+                        : Loc.T("Слушать", "Play"),
+                MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => Loc.T("Смотреть", "Watch"),
+                MediaKind.Poll => sel.Poll is { IsClosed: false } ? Loc.T("Голосовать", "Vote") : "",
                 _ => sel.InlineButtons is { Count: > 0 }
-                    ? "Кнопки"
+                    ? Loc.T("Кнопки", "Buttons")
                     : (activeChatIsChannel && !activeChatCanSend && (sel.HasComments || sel.RepliesCount > 0)
-                        ? "Комментарии"
-                        : (activeChatCanSend ? "Ответить" : "")),
+                        ? Loc.T("Комментарии", "Comments")
+                        : (activeChatCanSend ? Loc.T("Ответить", "Reply") : "")),
             };
         }
 
         var parts = new List<string>(5);
         if (!string.IsNullOrEmpty(aAction))
             parts.Add($"A {aAction}");
-        parts.Add("Y Действия");
+        parts.Add(Loc.T("Y Действия", "Y Actions"));
         if (activeChatCanSend)
-            parts.Add("START Написать");
-        parts.Add("B К чатам");
-        parts.Add("X Настройки");
+            parts.Add(Loc.T("START Написать", "START Write"));
+        parts.Add(Loc.T("B К чатам", "B Chats"));
+        parts.Add(Loc.T("X Настройки", "X Settings"));
         footerLegend.Text = string.Join("   ", parts);
     }
 
@@ -432,7 +433,7 @@ sealed partial class MainView : UserControl
         else
         {
             authProxyDot.Background = AppTheme.Current.TextMuted;
-            authProxyText.Text = "Прокси";
+            authProxyText.Text = Loc.T("Прокси", "Proxy");
         }
     }
 
@@ -448,22 +449,28 @@ sealed partial class MainView : UserControl
         selectedAuthIndex = 0;
         authEntries.Clear();
         authBodyPanel.Children.Clear();
+        authLangText.Text = Loc.ShortLanguageLabel();
         UpdateAuthProxyChip();
         SetAuthError(error);
 
         switch (step)
         {
             case AuthStep.ApiKeys:
-                authStepTitle.Text = "Добро пожаловать в X360Gram";
-                authStepSubtitle.Text = "Шаг 1 · Введите ключи приложения с my.telegram.org";
-                authTipText.Text = "Вы также можете вставить apiId и apiHash напрямую в файл telegram.json рядом с default.xex.";
-                authEntries.Add(new MenuRowEntry("API ID", "например 12345678", false, () => service.Config.ApiId, v => service.Config.ApiId = v));
-                authEntries.Add(new MenuRowEntry("API Hash", "32-символьный hex-ключ", false, () => service.Config.ApiHash, v => service.Config.ApiHash = v));
-                authEntries.Add(new MenuRowEntry("Продолжить", true, () =>
+                authStepTitle.Text = Loc.T("Добро пожаловать в X360Gram", "Welcome to X360Gram");
+                authStepSubtitle.Text = Loc.T(
+                    "Шаг 1 · Введите ключи приложения с my.telegram.org",
+                    "Step 1 · Enter your app keys from my.telegram.org");
+                authTipText.Text = Loc.T(
+                    "Вы также можете вставить apiId и apiHash напрямую в файл telegram.json рядом с default.xex.",
+                    "You can also paste apiId and apiHash directly into telegram.json next to default.xex.");
+                authEntries.Add(new MenuRowEntry("API ID", Loc.T("например 12345678", "e.g. 12345678"), false, () => service.Config.ApiId, v => service.Config.ApiId = v));
+                authEntries.Add(new MenuRowEntry("API Hash", Loc.T("32-символьный hex-ключ", "32-character hex key"), false, () => service.Config.ApiHash, v => service.Config.ApiHash = v));
+                authEntries.Add(new MenuRowEntry(Loc.T("Язык", "Language"), () => Loc.LanguageLabel(service.Config.Language), CycleLanguageAsync));
+                authEntries.Add(new MenuRowEntry(Loc.T("Продолжить", "Continue"), true, () =>
                 {
                     if (!service.HasCredentials())
                     {
-                        SetAuthError("Заполните оба поля: API ID и API Hash.");
+                        SetAuthError(Loc.T("Заполните оба поля: API ID и API Hash.", "Please fill in both API ID and API Hash."));
                         return Task.CompletedTask;
                     }
                     service.SaveConfig(service.Config, resetClient: false);
@@ -474,42 +481,55 @@ sealed partial class MainView : UserControl
                 break;
 
             case AuthStep.Method:
-                authStepTitle.Text = "Вход в аккаунт";
-                authStepSubtitle.Text = "Шаг 2 · Выберите удобный способ авторизации";
-                authTipText.Text = "Ключи и прокси сохраняются в telegram.json — при следующем запуске вход произойдёт автоматически.";
-                authEntries.Add(new MenuRowEntry("Войти по QR-коду", true, () =>
+                authStepTitle.Text = Loc.T("Вход в аккаунт", "Sign in");
+                authStepSubtitle.Text = Loc.T(
+                    "Шаг 2 · Выберите удобный способ авторизации",
+                    "Step 2 · Choose a sign-in method");
+                authTipText.Text = Loc.T(
+                    "Ключи и прокси сохраняются в telegram.json — при следующем запуске вход произойдёт автоматически.",
+                    "Keys and proxy are saved in telegram.json — next launch will sign in automatically.");
+                authEntries.Add(new MenuRowEntry(Loc.T("Войти по QR-коду", "Sign in with QR code"), true, () =>
                 {
                     ShowAuth(AuthStep.QrCode);
                     _ = RunQrAuthAsync();
                     return Task.CompletedTask;
                 }));
-                authEntries.Add(new MenuRowEntry("Войти по номеру телефона", false, () =>
+                authEntries.Add(new MenuRowEntry(Loc.T("Войти по номеру телефона", "Sign in with phone number"), false, () =>
                 {
                     ShowAuth(AuthStep.Phone);
                     return Task.CompletedTask;
                 }));
-                authEntries.Add(new MenuRowEntry("Изменить ключи API", false, () =>
+                authEntries.Add(new MenuRowEntry(Loc.T("Изменить ключи API", "Edit API keys"), false, () =>
                 {
                     ShowAuth(AuthStep.ApiKeys);
                     return Task.CompletedTask;
                 }));
+                authEntries.Add(new MenuRowEntry(Loc.T("Язык", "Language"), () => Loc.LanguageLabel(service.Config.Language), CycleLanguageAsync));
                 RenderMenuList(authBodyPanel, authEntries, selectedAuthIndex);
                 break;
 
             case AuthStep.QrCode:
-                authStepTitle.Text = "Вход по QR-коду";
-                authStepSubtitle.Text = "Отсканируйте код камерой приложения Telegram на телефоне";
-                authTipText.Text = "Если QR-код не грузится, проверьте прокси кнопкой Y в правом верхнем углу.";
+                authStepTitle.Text = Loc.T("Вход по QR-коду", "Sign in with QR code");
+                authStepSubtitle.Text = Loc.T(
+                    "Отсканируйте код камерой приложения Telegram на телефоне",
+                    "Scan this code with the Telegram app on your phone");
+                authTipText.Text = Loc.T(
+                    "Если QR-код не грузится, проверьте прокси кнопкой Y в правом верхнем углу.",
+                    "If the QR code fails to load, check proxy settings with Y in the top-right corner.");
                 RenderQrAuthContent();
                 break;
 
             case AuthStep.Phone:
-                authStepTitle.Text = "Вход по номеру телефона";
-                authStepSubtitle.Text = "Укажите номер в международном формате, например +79001234567";
-                authTipText.Text = "На этот номер Telegram отправит код подтверждения.";
-                authEntries.Add(new MenuRowEntry("Номер телефона", "+79001234567", false, () => service.Config.Phone, v => service.Config.Phone = v));
-                authEntries.Add(new MenuRowEntry("Получить код", true, StartPhoneStepAsync));
-                authEntries.Add(new MenuRowEntry("Назад", false, () =>
+                authStepTitle.Text = Loc.T("Вход по номеру телефона", "Sign in with phone number");
+                authStepSubtitle.Text = Loc.T(
+                    "Укажите номер в международном формате, например +79001234567",
+                    "Enter your phone number in international format, e.g. +15551234567");
+                authTipText.Text = Loc.T(
+                    "На этот номер Telegram отправит код подтверждения.",
+                    "Telegram will send a verification code to this number.");
+                authEntries.Add(new MenuRowEntry(Loc.T("Номер телефона", "Phone number"), "+15551234567", false, () => service.Config.Phone, v => service.Config.Phone = v));
+                authEntries.Add(new MenuRowEntry(Loc.T("Получить код", "Send code"), true, StartPhoneStepAsync));
+                authEntries.Add(new MenuRowEntry(Loc.T("Назад", "Back"), false, () =>
                 {
                     ShowAuth(AuthStep.Method);
                     return Task.CompletedTask;
@@ -518,13 +538,17 @@ sealed partial class MainView : UserControl
                 break;
 
             case AuthStep.Code:
-                authStepTitle.Text = "Ожидание кода подтверждения";
-                authStepSubtitle.Text = $"Код отправлен в Telegram (или SMS) на {service.Config.Phone}";
-                authTipText.Text = "Введите код из сообщения Telegram и нажмите «Подтвердить».";
+                authStepTitle.Text = Loc.T("Ожидание кода подтверждения", "Enter verification code");
+                authStepSubtitle.Text = Loc.T(
+                    $"Код отправлен в Telegram (или SMS) на {service.Config.Phone}",
+                    $"Code sent via Telegram (or SMS) to {service.Config.Phone}");
+                authTipText.Text = Loc.T(
+                    "Введите код из сообщения Telegram и нажмите «Подтвердить».",
+                    "Enter the code from Telegram and press Confirm.");
                 pendingCode = "";
-                authEntries.Add(new MenuRowEntry("Код подтверждения", "например 12345", false, () => pendingCode, v => pendingCode = v));
-                authEntries.Add(new MenuRowEntry("Подтвердить", true, SubmitCodeStepAsync));
-                authEntries.Add(new MenuRowEntry("Изменить номер", false, () =>
+                authEntries.Add(new MenuRowEntry(Loc.T("Код подтверждения", "Verification code"), Loc.T("например 12345", "e.g. 12345"), false, () => pendingCode, v => pendingCode = v));
+                authEntries.Add(new MenuRowEntry(Loc.T("Подтвердить", "Confirm"), true, SubmitCodeStepAsync));
+                authEntries.Add(new MenuRowEntry(Loc.T("Изменить номер", "Change number"), false, () =>
                 {
                     ShowAuth(AuthStep.Phone);
                     return Task.CompletedTask;
@@ -533,13 +557,17 @@ sealed partial class MainView : UserControl
                 break;
 
             case AuthStep.Password2FA:
-                authStepTitle.Text = "Двухфакторная защита (2FA)";
-                authStepSubtitle.Text = "На аккаунте включён облачный пароль Telegram";
-                authTipText.Text = "Пароль не сохраняется в telegram.json — нужен только один раз для входа.";
+                authStepTitle.Text = Loc.T("Двухфакторная защита (2FA)", "Two-Step Verification (2FA)");
+                authStepSubtitle.Text = Loc.T(
+                    "На аккаунте включён облачный пароль Telegram",
+                    "Your account is protected with a cloud password");
+                authTipText.Text = Loc.T(
+                    "Пароль не сохраняется в telegram.json — нужен только один раз для входа.",
+                    "The password is not saved to telegram.json — only needed once to sign in.");
                 pendingPassword = "";
-                authEntries.Add(new MenuRowEntry("Облачный пароль", "введите пароль 2FA", true, () => pendingPassword, v => pendingPassword = v));
-                authEntries.Add(new MenuRowEntry("Войти", true, SubmitPasswordStepAsync));
-                authEntries.Add(new MenuRowEntry("Назад к способу входа", false, () =>
+                authEntries.Add(new MenuRowEntry(Loc.T("Облачный пароль", "Cloud password"), Loc.T("введите пароль 2FA", "enter 2FA password"), true, () => pendingPassword, v => pendingPassword = v));
+                authEntries.Add(new MenuRowEntry(Loc.T("Войти", "Sign in"), true, SubmitPasswordStepAsync));
+                authEntries.Add(new MenuRowEntry(Loc.T("Назад к способу входа", "Back to sign-in methods"), false, () =>
                 {
                     ShowAuth(AuthStep.Method);
                     return Task.CompletedTask;
@@ -568,7 +596,7 @@ sealed partial class MainView : UserControl
     void RenderQrAuthContent()
     {
         qrCodeView.SetUrl(null);
-        qrStatusText.Text = "Создание новой сессии и генерация QR-кода...";
+        qrStatusText.Text = Loc.T("Создание новой сессии и генерация QR-кода...", "Creating session and generating QR code...");
 
         var qrHolder = new Border
         {
@@ -586,10 +614,10 @@ sealed partial class MainView : UserControl
             VerticalAlignment = VerticalAlignment.Center,
             Children =
             {
-                new TextBlock { Text = "1. Откройте Telegram на телефоне", FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
-                new TextBlock { Text = "2. Настройки → Устройства", FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
-                new TextBlock { Text = "3. Нажмите «Подключить устройство»", FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
-                new TextBlock { Text = "4. Наведите камеру на QR-код слева", FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = Loc.T("1. Откройте Telegram на телефоне", "1. Open Telegram on your phone"), FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = Loc.T("2. Настройки → Устройства", "2. Go to Settings > Devices"), FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = Loc.T("3. Нажмите «Подключить устройство»", "3. Tap Link Desktop Device"), FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = Loc.T("4. Наведите камеру на QR-код слева", "4. Point your camera at the QR code"), FontSize = 16, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap },
                 qrStatusText,
             },
         };
@@ -605,13 +633,13 @@ sealed partial class MainView : UserControl
         row.Children.Add(instructions);
         authBodyPanel.Children.Add(row);
 
-        authEntries.Add(new MenuRowEntry("Повторить QR-код", false, () =>
+        authEntries.Add(new MenuRowEntry(Loc.T("Повторить QR-код", "Retry QR code"), false, () =>
         {
             SetAuthError(null);
             _ = RunQrAuthAsync();
             return Task.CompletedTask;
         }));
-        authEntries.Add(new MenuRowEntry("Войти по номеру телефона", false, () =>
+        authEntries.Add(new MenuRowEntry(Loc.T("Войти по номеру телефона", "Sign in with phone number"), false, () =>
         {
             ShowAuth(AuthStep.Phone);
             return Task.CompletedTask;
@@ -629,7 +657,7 @@ sealed partial class MainView : UserControl
         CancellationToken ct = qrCts.Token;
 
         SetAuthError(null);
-        qrStatusText.Text = "Генерация QR-кода...";
+        qrStatusText.Text = Loc.T("Генерация QR-кода...", "Generating QR code...");
 
         LoginState result = await service.LoginWithQrCodeAsync((url, expires) =>
         {
@@ -638,7 +666,9 @@ sealed partial class MainView : UserControl
                 if (currentScreen == ScreenMode.Auth && authStep == AuthStep.QrCode)
                 {
                     qrCodeView.SetUrl(url);
-                    qrStatusText.Text = $"Ожидание подтверждения... (обновится в {expires.ToLocalTime():HH:mm:ss})";
+                    qrStatusText.Text = Loc.T(
+                        $"Ожидание подтверждения... (обновится в {expires.ToLocalTime():HH:mm:ss})",
+                        $"Waiting for confirmation... (refreshes at {expires.ToLocalTime():HH:mm:ss})");
                 }
             });
         }, ct);
@@ -658,8 +688,8 @@ sealed partial class MainView : UserControl
         }
         else
         {
-            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? "Не удалось войти по QR-коду." : service.LastError);
-            qrStatusText.Text = "Нажмите «Повторить QR-код» или проверьте прокси (Y).";
+            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Не удалось войти по QR-коду.", "QR sign-in failed.") : service.LastError);
+            qrStatusText.Text = Loc.T("Нажмите «Повторить QR-код» или проверьте прокси (Y).", "Select Retry QR code or check proxy (Y).");
         }
     }
 
@@ -667,13 +697,13 @@ sealed partial class MainView : UserControl
     {
         if (string.IsNullOrWhiteSpace(service.Config.Phone))
         {
-            SetAuthError("Введите номер телефона.");
+            SetAuthError(Loc.T("Введите номер телефона.", "Enter your phone number."));
             return;
         }
 
         service.SaveConfig(service.Config, resetClient: false);
         SetAuthError(null);
-        authStepSubtitle.Text = "Отправка запроса в Telegram...";
+        authStepSubtitle.Text = Loc.T("Отправка запроса в Telegram...", "Sending request to Telegram...");
 
         LoginState result = await service.StartPhoneLoginAsync(service.Config.Phone);
         if (result == LoginState.NeedCode)
@@ -688,8 +718,10 @@ sealed partial class MainView : UserControl
         }
         else
         {
-            authStepSubtitle.Text = "Укажите номер в международном формате, например +79001234567";
-            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? "Не удалось отправить код." : service.LastError);
+            authStepSubtitle.Text = Loc.T(
+                "Укажите номер в международном формате, например +79001234567",
+                "Enter your phone number in international format, e.g. +15551234567");
+            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Не удалось отправить код.", "Failed to send code.") : service.LastError);
         }
     }
 
@@ -697,7 +729,7 @@ sealed partial class MainView : UserControl
     {
         if (string.IsNullOrWhiteSpace(pendingCode))
         {
-            SetAuthError("Введите код подтверждения.");
+            SetAuthError(Loc.T("Введите код подтверждения.", "Enter the verification code."));
             return;
         }
 
@@ -715,7 +747,7 @@ sealed partial class MainView : UserControl
         }
         else
         {
-            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? "Неверный код." : service.LastError);
+            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Неверный код.", "Invalid code.") : service.LastError);
         }
     }
 
@@ -723,7 +755,7 @@ sealed partial class MainView : UserControl
     {
         if (string.IsNullOrWhiteSpace(pendingPassword))
         {
-            SetAuthError("Введите облачный пароль.");
+            SetAuthError(Loc.T("Введите облачный пароль.", "Enter your cloud password."));
             return;
         }
 
@@ -738,7 +770,7 @@ sealed partial class MainView : UserControl
         }
         else
         {
-            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? "Неверный пароль 2FA." : service.LastError);
+            SetAuthError(string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Неверный пароль 2FA.", "Invalid 2FA password.") : service.LastError);
         }
     }
 
@@ -752,13 +784,13 @@ sealed partial class MainView : UserControl
         selectedProxyIndex = 0;
 
         proxyEntries.Clear();
-        proxyEntries.Add(new MenuRowEntry("Адрес SOCKS5", "socks5://192.168.1.5:7897", false, () => draftProxyUrl, v => draftProxyUrl = v));
-        proxyEntries.Add(new MenuRowEntry("Логин", "необязательно", false, () => draftProxyUser, v => draftProxyUser = v));
-        proxyEntries.Add(new MenuRowEntry("Пароль", "необязательно", true, () => draftProxyPass, v => draftProxyPass = v));
-        proxyEntries.Add(new MenuRowEntry("Сохранить прокси", true, SaveProxyModalAsync));
-        proxyEntries.Add(new MenuRowEntry("Отключить прокси", false, DisableProxyModalAsync));
+        proxyEntries.Add(new MenuRowEntry(Loc.T("Адрес SOCKS5", "SOCKS5 Address"), "socks5://192.168.1.5:7897", false, () => draftProxyUrl, v => draftProxyUrl = v));
+        proxyEntries.Add(new MenuRowEntry(Loc.T("Логин", "Username"), Loc.T("необязательно", "optional"), false, () => draftProxyUser, v => draftProxyUser = v));
+        proxyEntries.Add(new MenuRowEntry(Loc.T("Пароль", "Password"), Loc.T("необязательно", "optional"), true, () => draftProxyPass, v => draftProxyPass = v));
+        proxyEntries.Add(new MenuRowEntry(Loc.T("Сохранить прокси", "Save proxy"), true, SaveProxyModalAsync));
+        proxyEntries.Add(new MenuRowEntry(Loc.T("Отключить прокси", "Disable proxy"), false, DisableProxyModalAsync));
 
-        proxyStatusText.Text = "Изменения сохраняются в telegram.json.";
+        proxyStatusText.Text = Loc.T("Изменения сохраняются в telegram.json.", "Changes are saved to telegram.json.");
         RenderMenuList(proxyItemsPanel, proxyEntries, selectedProxyIndex);
         proxyOverlay.IsVisible = true;
         UpdateFooterLegend();
@@ -814,9 +846,9 @@ sealed partial class MainView : UserControl
 
     void RenderSettingsScreen()
     {
-        string displayName = string.IsNullOrWhiteSpace(service.AccountName) ? "Аккаунт Telegram" : service.AccountName;
+        string displayName = string.IsNullOrWhiteSpace(service.AccountName) ? Loc.T("Аккаунт Telegram", "Telegram Account") : service.AccountName;
         profileNameText.Text = displayName;
-        profileStatusText.Text = "в сети";
+        profileStatusText.Text = Loc.T("в сети", "online");
 
         var metaParts = new List<string>();
         if (!string.IsNullOrWhiteSpace(service.AccountUsername))
@@ -864,49 +896,54 @@ sealed partial class MainView : UserControl
             settingsItemsPanel.Children.Add(row);
         }
 
-        AddSection("ВНЕШНИЙ ВИД");
-        AddEntry(new MenuRowEntry("Тема оформления", () => AppTheme.ThemeLabel(service.Config.Theme), CycleThemeAsync));
-        AddEntry(new MenuRowEntry("Размер шрифта", () => AppTheme.FontScaleLabel(service.Config.FontScale), CycleFontScaleAsync));
+        AddSection(Loc.T("ВНЕШНИЙ ВИД", "APPEARANCE"));
+        AddEntry(new MenuRowEntry(Loc.T("Язык", "Language"), () => Loc.LanguageLabel(service.Config.Language), CycleLanguageAsync));
+        AddEntry(new MenuRowEntry(Loc.T("Тема оформления", "Theme"), () => AppTheme.ThemeLabel(service.Config.Theme), CycleThemeAsync));
+        AddEntry(new MenuRowEntry(Loc.T("Размер шрифта", "Font size"), () => AppTheme.FontScaleLabel(service.Config.FontScale), CycleFontScaleAsync));
 
-        AddSection("СЕТЬ И ДАННЫЕ");
-        AddEntry(new MenuRowEntry("Автозагрузка фото", () => service.Config.AutoLoadPhotos ? "Включена" : "Только по A", () =>
+        AddSection(Loc.T("СЕТЬ И ДАННЫЕ", "NETWORK & DATA"));
+        AddEntry(new MenuRowEntry(Loc.T("Автозагрузка фото", "Auto-load photos"), () => service.Config.AutoLoadPhotos ? Loc.T("Включена", "On") : Loc.T("Только по A", "Manual (A)"), () =>
         {
             service.Config.AutoLoadPhotos = !service.Config.AutoLoadPhotos;
             service.SaveConfig(service.Config, resetClient: false);
             RenderSettingsScreen();
             return Task.CompletedTask;
         }));
-        AddEntry(new MenuRowEntry("Уведомления", () => service.Config.NotificationsEnabled ? "Включены" : "Выключены", () =>
+        AddEntry(new MenuRowEntry(Loc.T("Уведомления", "Notifications"), () => service.Config.NotificationsEnabled ? Loc.T("Включены", "On") : Loc.T("Выключены", "Off"), () =>
         {
             service.Config.NotificationsEnabled = !service.Config.NotificationsEnabled;
             service.SaveConfig(service.Config, resetClient: false);
             RenderSettingsScreen();
             return Task.CompletedTask;
         }));
-        AddEntry(new MenuRowEntry("Прокси (SOCKS5)", () => service.IsUsingProxy ? service.ProxyLabel : "Выключен", () =>
+        AddEntry(new MenuRowEntry(Loc.T("Прокси (SOCKS5)", "Proxy (SOCKS5)"), () => service.IsUsingProxy ? service.ProxyLabel : Loc.T("Выключен", "Off"), () =>
         {
             OpenProxyModal();
             return Task.CompletedTask;
         }));
-        AddEntry(new MenuRowEntry("Очистить кэш", FormatCacheSize, ClearCacheFromSettingsAsync));
+        AddEntry(new MenuRowEntry(Loc.T("Очистить кэш", "Clear cache"), FormatCacheSize, ClearCacheFromSettingsAsync));
 
-        AddSection("ДИАГНОСТИКА (XBOX 360)");
+        AddSection(Loc.T("ДИАГНОСТИКА (XBOX 360)", "DIAGNOSTICS (XBOX 360)"));
         AddEntry(new MenuRowEntry(
-            "Память (RAM / GC)",
-            () => $"{(GC.GetTotalMemory(false) / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} МБ · {avatarBitmaps.Count} ав. / {photoThumbBitmaps.Count} фото",
+            Loc.T("Память (RAM / GC)", "Memory (RAM / GC)"),
+            () => Loc.T(
+                $"{(GC.GetTotalMemory(false) / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} МБ · {avatarBitmaps.Count} ав. / {photoThumbBitmaps.Count} фото",
+                $"{(GC.GetTotalMemory(false) / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} MB · {avatarBitmaps.Count} av. / {photoThumbBitmaps.Count} ph."),
             () =>
             {
                 GC.Collect();
                 RenderSettingsScreen();
-                ShowToast("X360Gram", "Сборка мусора выполнена");
+                ShowToast("X360Gram", Loc.T("Сборка мусора выполнена", "Garbage collection complete"));
                 return Task.CompletedTask;
             }));
         AddEntry(new MenuRowEntry(
-            "Кэш по типам",
+            Loc.T("Кэш по типам", "Cache breakdown"),
             () =>
             {
                 var b = service.GetDiskCacheBreakdown();
-                return $"Ав: {FormatBytes(b.Avatars)} · Фото: {FormatBytes(b.Photos)} · Медиа: {FormatBytes(b.Media)}";
+                return Loc.T(
+                    $"Ав: {FormatBytes(b.Avatars)} · Фото: {FormatBytes(b.Photos)} · Медиа: {FormatBytes(b.Media)}",
+                    $"Av: {FormatBytes(b.Avatars)} · Ph: {FormatBytes(b.Photos)} · Media: {FormatBytes(b.Media)}");
             },
             () =>
             {
@@ -914,8 +951,8 @@ sealed partial class MainView : UserControl
                 return Task.CompletedTask;
             }));
 
-        AddSection("АККАУНТ");
-        AddEntry(new MenuRowEntry("Выйти из аккаунта", () => "Удалить сессию", PerformLogoutAsync, isDanger: true));
+        AddSection(Loc.T("АККАУНТ", "ACCOUNT"));
+        AddEntry(new MenuRowEntry(Loc.T("Выйти из аккаунта", "Log out"), () => Loc.T("Удалить сессию", "Delete session"), PerformLogoutAsync, isDanger: true));
 
         EnsureSelectedSettingVisible();
     }
@@ -946,10 +983,10 @@ sealed partial class MainView : UserControl
     static string FormatBytes(long bytes)
     {
         if (bytes < 1024)
-            return $"{bytes} Б";
+            return $"{bytes} {Loc.T("Б", "B")}";
         if (bytes < 1024 * 1024)
-            return $"{(bytes / 1024.0).ToString("F0", CultureInfo.InvariantCulture)} КБ";
-        return $"{(bytes / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} МБ";
+            return $"{(bytes / 1024.0).ToString("F0", CultureInfo.InvariantCulture)} {Loc.T("КБ", "KB")}";
+        return $"{(bytes / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} {Loc.T("МБ", "MB")}";
     }
 
     Task ClearCacheFromSettingsAsync()
@@ -993,6 +1030,71 @@ sealed partial class MainView : UserControl
         ShowAuth(service.HasCredentials() ? AuthStep.Method : AuthStep.ApiKeys);
     }
 
+    Task CycleLanguageAsync()
+    {
+        service.Config.Language = Loc.NextLanguageKey(service.Config.Language);
+        service.SaveConfig(service.Config, resetClient: false);
+        ApplyLanguageLive();
+        return Task.CompletedTask;
+    }
+
+    void ApplyLanguageLive()
+    {
+        Loc.Apply(service.Config.Language);
+        ApplyLanguageToLayout();
+
+        for (int i = 0; i < folders.Count; i++)
+        {
+            if (folders[i].IsAllChats)
+                folders[i].Title = Loc.T("Все", "All");
+            else if (folders[i].IsArchive)
+                folders[i].Title = Loc.T("Архив", "Archive");
+        }
+
+        for (int i = 0; i < allChats.Count; i++)
+        {
+            ChatItem c = allChats[i];
+            if ((c.IsGroup || c.IsChannel) && c.ParticipantsCount > 0)
+            {
+                c.Subtitle = TelegramService.FormatMembersSubtitle(c.ParticipantsCount, c.OnlineCount, c.IsChannel);
+                if (c.Id == activeChatId)
+                {
+                    baseChatSubtitle = c.Subtitle;
+                    if (!typingTimer.IsEnabled)
+                        chatHeaderSubtitle.Text = c.Subtitle;
+                }
+            }
+        }
+
+        UpdateAuthProxyChip();
+        UpdateStatusBadge();
+        UpdateFooterLegend();
+
+        if (currentScreen == ScreenMode.Auth)
+        {
+            int savedIdx = selectedAuthIndex;
+            ShowAuth(authStep);
+            if (savedIdx >= 0 && savedIdx < authEntries.Count)
+            {
+                selectedAuthIndex = savedIdx;
+                if (authStep == AuthStep.QrCode)
+                    HighlightMenuList(authEntries, selectedAuthIndex);
+                else
+                    RenderMenuList(authBodyPanel, authEntries, selectedAuthIndex);
+            }
+        }
+        else if (currentScreen == ScreenMode.Settings)
+        {
+            RenderSettingsScreen();
+        }
+        else
+        {
+            RenderFoldersBar();
+            if (loadedMessages.Count > 0)
+                RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+        }
+    }
+
     Task CycleThemeAsync()
     {
         service.Config.Theme = AppTheme.NextThemeKey(service.Config.Theme);
@@ -1012,6 +1114,7 @@ sealed partial class MainView : UserControl
     void ApplyThemeLive()
     {
         AppTheme.Apply(service.Config.Theme, service.Config.FontScale);
+        Loc.Apply(service.Config.Language);
         ApplyThemeToLayout();
         chatTileTemplate.ApplyTheme();
         UpdatePanelFocus();
@@ -1162,8 +1265,8 @@ sealed partial class MainView : UserControl
 
         actionEntries.Clear();
         selectedActionIndex = 0;
-        actionModalTitle.Text = "Комментарии к посту";
-        actionModalSubtitle.Text = "Загрузка...";
+        actionModalTitle.Text = Loc.T("Комментарии к посту", "Post comments");
+        actionModalSubtitle.Text = Loc.T("Загрузка...", "Loading...");
         actionOverlay.IsVisible = true;
         RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
         UpdateFooterLegend();
@@ -1176,17 +1279,17 @@ sealed partial class MainView : UserControl
         actionEntries.Clear();
         selectedActionIndex = 0;
         actionModalSubtitle.Text = comments.Count > 0
-            ? $"Комментариев: {comments.Count}"
-            : "Пока нет комментариев";
+            ? Loc.T($"Комментариев: {comments.Count}", $"Comments: {comments.Count}")
+            : Loc.T("Пока нет комментариев", "No comments yet");
 
         if (discChatId != 0 && discRootMsgId != 0 && service.CanSendMessages(discChatId))
         {
-            actionEntries.Add(new MenuRowEntry("Написать комментарий", true, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Написать комментарий", "Write a comment"), true, () =>
             {
                 CloseActionModal();
                 _ = PromptTextAsync(
-                    "Комментарий к посту",
-                    "Введите текст комментария",
+                    Loc.T("Комментарий к посту", "Comment on post"),
+                    Loc.T("Введите текст комментария", "Enter comment text"),
                     "",
                     async text =>
                     {
@@ -1197,12 +1300,12 @@ sealed partial class MainView : UserControl
                         {
                             postMsg.RepliesCount++;
                             RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
-                            ShowToast("X360Gram", "Комментарий отправлен");
+                            ShowToast("X360Gram", Loc.T("Комментарий отправлен", "Comment sent"));
                             await OpenCommentsModalAsync(postMsg);
                         }
                         else
                         {
-                            ShowToast("Ошибка", service.LastError);
+                            ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
                         }
                     });
                 return Task.CompletedTask;
@@ -1214,11 +1317,11 @@ sealed partial class MainView : UserControl
             string body = !string.IsNullOrWhiteSpace(cm.Text) ? cm.Text.Replace('\n', ' ') : cm.MediaBadge;
             if (body.Length > 100)
                 body = body[..100] + "...";
-            string sender = string.IsNullOrWhiteSpace(cm.Sender) ? "Участник" : cm.Sender;
+            string sender = string.IsNullOrWhiteSpace(cm.Sender) ? Loc.T("Участник", "Member") : cm.Sender;
             actionEntries.Add(new MenuRowEntry($"{sender}: {body}", () => cm.Time, () => Task.CompletedTask));
         }
 
-        actionEntries.Add(new MenuRowEntry("Закрыть", false, () =>
+        actionEntries.Add(new MenuRowEntry(Loc.T("Закрыть", "Close"), false, () =>
         {
             CloseActionModal();
             return Task.CompletedTask;
@@ -1273,7 +1376,7 @@ sealed partial class MainView : UserControl
 
         actionEntries.Clear();
         selectedActionIndex = 0;
-        actionModalTitle.Text = "Кнопки сообщения";
+        actionModalTitle.Text = Loc.T("Кнопки сообщения", "Message buttons");
         actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Text) ? msg.Sender : msg.Text.Replace('\n', ' ');
 
         foreach (List<InlineButtonItem> row in rows)
@@ -1283,8 +1386,8 @@ sealed partial class MainView : UserControl
                 InlineButtonItem captured = btn;
                 string hint = captured.Kind switch
                 {
-                    InlineButtonKind.Url => "Ссылка",
-                    InlineButtonKind.Copy => "Текст",
+                    InlineButtonKind.Url => Loc.T("Ссылка", "Link"),
+                    InlineButtonKind.Copy => Loc.T("Текст", "Copy"),
                     InlineButtonKind.SwitchInline => "Inline",
                     _ => "",
                 };
@@ -1299,18 +1402,18 @@ sealed partial class MainView : UserControl
                                 var res = await service.ClickInlineCallbackAsync(activeChatId, (int)msg.Id, captured.CallbackData);
                                 string toastText = !string.IsNullOrWhiteSpace(res.Message)
                                     ? res.Message
-                                    : (res.Ok ? "Готово" : "Ошибка нажатия кнопки");
-                                ShowToast(res.IsAlert ? "Ответ бота" : (res.Ok ? "X360Gram" : "Ошибка"), toastText);
+                                    : (res.Ok ? Loc.T("Готово", "Done") : Loc.T("Ошибка нажатия кнопки", "Button request failed"));
+                                ShowToast(res.IsAlert ? Loc.T("Ответ бота", "Bot alert") : (res.Ok ? "X360Gram" : Loc.T("Ошибка", "Error")), toastText);
                                 break;
                             }
                         case InlineButtonKind.Url:
-                            ShowToast("Ссылка", string.IsNullOrWhiteSpace(captured.UrlOrText) ? captured.Text : captured.UrlOrText);
+                            ShowToast(Loc.T("Ссылка", "Link"), string.IsNullOrWhiteSpace(captured.UrlOrText) ? captured.Text : captured.UrlOrText);
                             break;
                         case InlineButtonKind.Copy:
-                            ShowToast("Текст", string.IsNullOrWhiteSpace(captured.UrlOrText) ? captured.Text : captured.UrlOrText);
+                            ShowToast(Loc.T("Текст", "Copy"), string.IsNullOrWhiteSpace(captured.UrlOrText) ? captured.Text : captured.UrlOrText);
                             break;
                         default:
-                            ShowToast("Кнопка", "Этот тип кнопки пока не поддерживается на Xbox 360");
+                            ShowToast(Loc.T("Кнопка", "Button"), Loc.T("Этот тип кнопки пока не поддерживается на Xbox 360", "This button type is not supported on Xbox 360 yet"));
                             break;
                     }
                 }));
@@ -1328,15 +1431,15 @@ sealed partial class MainView : UserControl
     {
         ThemePalette p = AppTheme.Current;
         bool showResults = poll.HasVoted || poll.IsClosed;
-        string typeLabel = poll.IsQuiz ? "Викторина" : poll.IsClosed ? "Опрос завершён" : "Опрос";
+        string typeLabel = poll.IsQuiz ? Loc.T("Викторина", "Quiz") : poll.IsClosed ? Loc.T("Опрос завершён", "Final results") : Loc.T("Опрос", "Poll");
         string votersLabel = poll.TotalVoters > 0
-            ? $"{typeLabel} · {TelegramService.FormatCompactCount(poll.TotalVoters)} голос."
+            ? Loc.T($"{typeLabel} · {TelegramService.FormatCompactCount(poll.TotalVoters)} голос.", $"{typeLabel} · {TelegramService.FormatCompactCount(poll.TotalVoters)} votes")
             : typeLabel;
 
         var panel = new StackPanel { Spacing = 6, MinWidth = 310, MaxWidth = 480 };
         panel.Children.Add(new TextBlock
         {
-            Text = string.IsNullOrWhiteSpace(poll.Question) ? "Опрос" : poll.Question,
+            Text = string.IsNullOrWhiteSpace(poll.Question) ? Loc.T("Опрос", "Poll") : poll.Question,
             FontSize = AppTheme.Fs(16),
             FontWeight = FontWeight.SemiBold,
             Foreground = Brushes.White,
@@ -1418,7 +1521,7 @@ sealed partial class MainView : UserControl
         {
             panel.Children.Add(new TextBlock
             {
-                Text = poll.HasVoted ? "A — изменить / отменить голос" : "A — проголосовать",
+                Text = poll.HasVoted ? Loc.T("A — изменить / отменить голос", "A — change / retract vote") : Loc.T("A — проголосовать", "A — vote"),
                 FontSize = AppTheme.Fs(12),
                 Foreground = p.Accent,
                 Margin = new Thickness(0, 2, 0, 0),
@@ -1436,15 +1539,15 @@ sealed partial class MainView : UserControl
         PollData poll = msg.Poll;
         actionEntries.Clear();
         selectedActionIndex = 0;
-        actionModalTitle.Text = string.IsNullOrWhiteSpace(poll.Question) ? "Опрос" : poll.Question;
+        actionModalTitle.Text = string.IsNullOrWhiteSpace(poll.Question) ? Loc.T("Опрос", "Poll") : poll.Question;
         actionModalSubtitle.Text = poll.TotalVoters > 0
-            ? $"Всего голосов: {TelegramService.FormatCompactCount(poll.TotalVoters)}"
-            : "Выберите вариант ответа";
+            ? Loc.T($"Всего голосов: {TelegramService.FormatCompactCount(poll.TotalVoters)}", $"Total votes: {TelegramService.FormatCompactCount(poll.TotalVoters)}")
+            : Loc.T("Выберите вариант ответа", "Select an option");
 
         foreach (PollOptionItem opt in poll.Options)
         {
             string optKey = opt.Option;
-            string label = opt.Chosen ? $"{opt.Text}  (выбран)" : opt.Text;
+            string label = opt.Chosen ? Loc.T($"{opt.Text}  (выбран)", $"{opt.Text}  (selected)") : opt.Text;
             actionEntries.Add(new MenuRowEntry(label, opt.Chosen, async () =>
             {
                 CloseActionModal();
@@ -1453,18 +1556,18 @@ sealed partial class MainView : UserControl
                 {
                     MergePollUpdate(poll, updated);
                     RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
-                    ShowToast("X360Gram", "Голос учтён");
+                    ShowToast("X360Gram", Loc.T("Голос учтён", "Vote recorded"));
                 }
                 else if (!string.IsNullOrWhiteSpace(service.LastError))
                 {
-                    ShowToast("Ошибка", service.LastError);
+                    ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
                 }
             }));
         }
 
         if (poll.HasVoted && !poll.IsQuiz)
         {
-            actionEntries.Add(new MenuRowEntry("Отменить голос", false, async () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Отменить голос", "Retract vote"), false, async () =>
             {
                 CloseActionModal();
                 PollData? updated = await service.VotePollAsync(activeChatId, (int)msg.Id, Array.Empty<string>());
@@ -1472,11 +1575,11 @@ sealed partial class MainView : UserControl
                 {
                     MergePollUpdate(poll, updated);
                     RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
-                    ShowToast("X360Gram", "Голос отменён");
+                    ShowToast("X360Gram", Loc.T("Голос отменён", "Vote retracted"));
                 }
                 else if (!string.IsNullOrWhiteSpace(service.LastError))
                 {
-                    ShowToast("Ошибка", service.LastError);
+                    ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
                 }
             }, isDanger: true));
         }
@@ -1519,10 +1622,10 @@ sealed partial class MainView : UserControl
     {
         actionEntries.Clear();
         selectedActionIndex = 0;
-        actionModalTitle.Text = "Выберите реакцию";
+        actionModalTitle.Text = Loc.T("Выберите реакцию", "Choose a reaction");
         actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Text) ? msg.MediaBadge : msg.Text.Replace('\n', ' ');
 
-        foreach (var (emoticon, displayName) in TelegramService.QuickReactions)
+        foreach (var (emoticon, displayName) in TelegramService.GetQuickReactions())
         {
             string em = emoticon;
             bool chosen = msg.Reactions is not null && msg.Reactions.Exists(r => r.Emoticon == em && r.IsChosen);
@@ -1537,14 +1640,14 @@ sealed partial class MainView : UserControl
                 }
                 else if (!string.IsNullOrWhiteSpace(service.LastError))
                 {
-                    ShowToast("Ошибка", service.LastError);
+                    ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
                 }
             }));
         }
 
         if (msg.Reactions is not null && msg.Reactions.Exists(r => r.IsChosen))
         {
-            actionEntries.Add(new MenuRowEntry("Убрать реакцию", false, async () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Убрать реакцию", "Remove reaction"), false, async () =>
             {
                 CloseActionModal();
                 bool ok = await service.SendReactionAsync(activeChatId, (int)msg.Id, null);
@@ -1712,7 +1815,7 @@ sealed partial class MainView : UserControl
         if (snap.Folders.Count > 0)
             folders.AddRange(snap.Folders);
         else
-            folders.Add(new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+            folders.Add(new ChatFolder { Id = 0, Title = Loc.T("Все", "All"), IsAllChats = true });
 
         selectedFolderIndex = 0;
         RebuildFolderUnreadCounts();
@@ -1738,12 +1841,12 @@ sealed partial class MainView : UserControl
 
             List<ChatFolder> loadedFolders = await service.GetFoldersAsync();
             if (allChats.Any(c => c.IsArchived))
-                loadedFolders.Add(new ChatFolder { Id = -1, Title = "Архив", IsArchive = true });
+                loadedFolders.Add(new ChatFolder { Id = -1, Title = Loc.T("Архив", "Archive"), IsArchive = true });
 
             folders.Clear();
             folders.AddRange(loadedFolders);
             if (folders.Count == 0)
-                folders.Add(new ChatFolder { Id = 0, Title = "Все", IsAllChats = true });
+                folders.Add(new ChatFolder { Id = 0, Title = Loc.T("Все", "All"), IsAllChats = true });
 
             if (selectedFolderIndex >= folders.Count)
                 selectedFolderIndex = 0;
@@ -1844,7 +1947,7 @@ sealed partial class MainView : UserControl
         }
 
         searchBadge.IsVisible = !string.IsNullOrWhiteSpace(searchQuery);
-        searchBadgeText.Text = $"Поиск: {searchQuery}";
+        searchBadgeText.Text = Loc.T($"Поиск: {searchQuery}", $"Search: {searchQuery}");
 
         selectedChatIndex = 0;
         RenderFoldersBar();
@@ -1876,7 +1979,7 @@ sealed partial class MainView : UserControl
                 ResetPhotoState();
                 oldestLoadedMessageId = 0;
                 hasMoreHistory = false;
-                chatHeaderTitle.Text = string.IsNullOrWhiteSpace(searchQuery) ? "В этой папке нет чатов" : "Ничего не найдено";
+                chatHeaderTitle.Text = string.IsNullOrWhiteSpace(searchQuery) ? Loc.T("В этой папке нет чатов", "No chats in this folder") : Loc.T("Ничего не найдено", "Nothing found");
                 chatHeaderSubtitle.Text = "";
                 SetHeaderAvatarFallback("", "#2B5278");
                 messagesPanel.Children.Clear();
@@ -1971,8 +2074,8 @@ sealed partial class MainView : UserControl
         if (focusOnMessages && activeChatId != 0)
         {
             _ = PromptTextAsync(
-                "Поиск в чате",
-                "Введите слово или фразу для поиска по сообщениям",
+                Loc.T("Поиск в чате", "Search in chat"),
+                Loc.T("Введите слово или фразу для поиска по сообщениям", "Enter a word or phrase to search messages"),
                 "",
                 query =>
                 {
@@ -1983,8 +2086,8 @@ sealed partial class MainView : UserControl
         }
 
         _ = PromptTextAsync(
-            "Поиск чатов и @username",
-            "Введите название или @username (пусто — сброс)",
+            Loc.T("Поиск чатов и @username", "Search chats & @username"),
+            Loc.T("Введите название или @username (пусто — сброс)", "Enter name or @username (empty to clear)"),
             searchQuery,
             query =>
             {
@@ -2038,21 +2141,21 @@ sealed partial class MainView : UserControl
 
     async Task RunInChatSearchAsync(long chatId, string query)
     {
-        ShowToast("Поиск", $"Ищем «{query}»...");
+        ShowToast(Loc.T("Поиск", "Search"), Loc.T($"Ищем «{query}»...", $"Searching \"{query}\"..."));
         List<MessageItem> found = await service.SearchMessagesInChatAsync(chatId, query, limit: 25);
         if (activeChatId != chatId)
             return;
 
         if (found.Count == 0)
         {
-            ShowToast("Поиск в чате", "Ничего не найдено");
+            ShowToast(Loc.T("Поиск в чате", "Search in chat"), Loc.T("Ничего не найдено", "Nothing found"));
             return;
         }
 
         actionEntries.Clear();
         selectedActionIndex = 0;
-        actionModalTitle.Text = $"Поиск: {query}";
-        actionModalSubtitle.Text = $"Найдено сообщений: {found.Count}";
+        actionModalTitle.Text = Loc.T($"Поиск: {query}", $"Search: {query}");
+        actionModalSubtitle.Text = Loc.T($"Найдено сообщений: {found.Count}", $"Messages found: {found.Count}");
 
         foreach (MessageItem m in found)
         {
@@ -2093,11 +2196,11 @@ sealed partial class MainView : UserControl
         }
 
         long chatId = activeChatId;
-        ShowToast("Переход", "Загрузка сообщения...");
+        ShowToast(Loc.T("Переход", "Jump"), Loc.T("Загрузка сообщения...", "Loading message..."));
         List<MessageItem> around = await service.GetMessagesAroundAsync(chatId, (int)targetMsgId, halfWindow: 12);
         if (activeChatId != chatId || around.Count == 0)
         {
-            ShowToast("Переход", "Сообщение не найдено");
+            ShowToast(Loc.T("Переход", "Jump"), Loc.T("Сообщение не найдено", "Message not found"));
             return;
         }
 
@@ -2142,22 +2245,22 @@ sealed partial class MainView : UserControl
             {
                 case SyncPhase.Connecting:
                     statusDot.Background = p.Accent;
-                    statusText.Text = "Соединение...";
+                    statusText.Text = Loc.T("Соединение...", "Connecting...");
                     statusText.Foreground = p.Accent;
                     return;
                 case SyncPhase.Offline:
                     statusDot.Background = p.BadgeWarn;
-                    statusText.Text = "Соединение...";
+                    statusText.Text = Loc.T("Соединение...", "Connecting...");
                     statusText.Foreground = p.Accent;
                     return;
                 case SyncPhase.Updating:
                     statusDot.Background = p.Accent;
-                    statusText.Text = "Обновление...";
+                    statusText.Text = Loc.T("Обновление...", "Updating...");
                     statusText.Foreground = p.Accent;
                     return;
                 case SyncPhase.Connected:
                     statusDot.Background = OnlineDotBrush;
-                    statusText.Text = string.IsNullOrWhiteSpace(service.AccountName) ? "В сети" : service.AccountName;
+                    statusText.Text = string.IsNullOrWhiteSpace(service.AccountName) ? Loc.T("В сети", "Online") : service.AccountName;
                     statusText.Foreground = p.TextMuted;
                     return;
             }
@@ -2168,29 +2271,29 @@ sealed partial class MainView : UserControl
         {
             case LoginState.Connected:
                 statusDot.Background = OnlineDotBrush;
-                statusText.Text = string.IsNullOrWhiteSpace(service.AccountName) ? "В сети" : service.AccountName;
+                statusText.Text = string.IsNullOrWhiteSpace(service.AccountName) ? Loc.T("В сети", "Online") : service.AccountName;
                 break;
             case LoginState.Connecting:
                 statusDot.Background = p.Accent;
-                statusText.Text = "Соединение...";
+                statusText.Text = Loc.T("Соединение...", "Connecting...");
                 statusText.Foreground = p.Accent;
                 break;
             case LoginState.NeedCode:
                 statusDot.Background = p.BadgeWarn;
-                statusText.Text = "Ожидание кода";
+                statusText.Text = Loc.T("Ожидание кода", "Waiting for code");
                 break;
             case LoginState.NeedPassword:
                 statusDot.Background = p.BadgeWarn;
-                statusText.Text = "Пароль 2FA";
+                statusText.Text = Loc.T("Пароль 2FA", "2FA Password");
                 break;
             case LoginState.Error:
                 statusDot.Background = p.BadgeWarn;
-                statusText.Text = "Соединение...";
+                statusText.Text = Loc.T("Соединение...", "Connecting...");
                 statusText.Foreground = p.Accent;
                 break;
             default:
                 statusDot.Background = p.TextMuted;
-                statusText.Text = "Не выполнен вход";
+                statusText.Text = Loc.T("Не выполнен вход", "Not signed in");
                 break;
         }
     }
@@ -2223,11 +2326,11 @@ sealed partial class MainView : UserControl
         selectedActionIndex = 0;
 
         actionModalTitle.Text = chat.Title;
-        actionModalSubtitle.Text = string.IsNullOrWhiteSpace(chat.Subtitle) ? "Действия с чатом" : chat.Subtitle;
+        actionModalSubtitle.Text = string.IsNullOrWhiteSpace(chat.Subtitle) ? Loc.T("Действия с чатом", "Chat actions") : chat.Subtitle;
 
         if (chat.HasUnread && chat.LastMessageId > 0)
         {
-            actionEntries.Add(new MenuRowEntry("Прочитать всё", true, async () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Прочитать всё", "Mark as read"), true, async () =>
             {
                 CloseActionModal();
                 bool ok = await service.MarkChatAllReadAsync(chat.Id, (int)chat.LastMessageId);
@@ -2238,16 +2341,16 @@ sealed partial class MainView : UserControl
                     chatTileTemplate.UpdateChatRow(chat);
                     RebuildFolderUnreadCounts();
                     RenderFoldersBar();
-                    ShowToast("X360Gram", "Отмечено прочитанным");
+                    ShowToast("X360Gram", Loc.T("Отмечено прочитанным", "Marked as read"));
                 }
                 else
                 {
-                    ShowToast("Ошибка", service.LastError);
+                    ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
                 }
             }));
         }
 
-        actionEntries.Add(new MenuRowEntry(chat.IsMuted ? "Включить звук" : "Без звука", false, async () =>
+        actionEntries.Add(new MenuRowEntry(chat.IsMuted ? Loc.T("Включить звук", "Unmute") : Loc.T("Без звука", "Mute"), false, async () =>
         {
             CloseActionModal();
             bool nextMuted = !chat.IsMuted;
@@ -2256,15 +2359,15 @@ sealed partial class MainView : UserControl
             {
                 chat.IsMuted = nextMuted;
                 chatTileTemplate.UpdateChatRow(chat);
-                ShowToast("X360Gram", nextMuted ? "Уведомления отключены" : "Уведомления включены");
+                ShowToast("X360Gram", nextMuted ? Loc.T("Уведомления отключены", "Notifications muted") : Loc.T("Уведомления включены", "Notifications unmuted"));
             }
             else
             {
-                ShowToast("Ошибка", service.LastError);
+                ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
             }
         }));
 
-        actionEntries.Add(new MenuRowEntry(chat.IsPinned ? "Открепить чат" : "Закрепить чат", false, async () =>
+        actionEntries.Add(new MenuRowEntry(chat.IsPinned ? Loc.T("Открепить чат", "Unpin chat") : Loc.T("Закрепить чат", "Pin chat"), false, async () =>
         {
             CloseActionModal();
             bool nextPinned = !chat.IsPinned;
@@ -2286,15 +2389,15 @@ sealed partial class MainView : UserControl
                     }
                 }
                 await ApplyActiveFolderAsync(openFirstChat: false);
-                ShowToast("X360Gram", nextPinned ? "Чат закреплён" : "Чат откреплён");
+                ShowToast("X360Gram", nextPinned ? Loc.T("Чат закреплён", "Chat pinned") : Loc.T("Чат откреплён", "Chat unpinned"));
             }
             else
             {
-                ShowToast("Ошибка", service.LastError);
+                ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
             }
         }));
 
-        actionEntries.Add(new MenuRowEntry(chat.IsArchived ? "Вернуть из архива" : "В архив", false, async () =>
+        actionEntries.Add(new MenuRowEntry(chat.IsArchived ? Loc.T("Вернуть из архива", "Unarchive") : Loc.T("В архив", "Archive"), false, async () =>
         {
             CloseActionModal();
             bool nextArchived = !chat.IsArchived;
@@ -2303,25 +2406,25 @@ sealed partial class MainView : UserControl
             {
                 chat.IsArchived = nextArchived;
                 if (nextArchived && !folders.Any(f => f.IsArchive))
-                    folders.Add(new ChatFolder { Id = -1, Title = "Архив", IsArchive = true });
+                    folders.Add(new ChatFolder { Id = -1, Title = Loc.T("Архив", "Archive"), IsArchive = true });
                 RebuildFolderUnreadCounts();
                 await ApplyActiveFolderAsync(openFirstChat: true);
-                ShowToast("X360Gram", nextArchived ? "Перемещено в архив" : "Возвращено из архива");
+                ShowToast("X360Gram", nextArchived ? Loc.T("Перемещено в архив", "Moved to archive") : Loc.T("Возвращено из архива", "Unarchived"));
             }
             else
             {
-                ShowToast("Ошибка", service.LastError);
+                ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
             }
         }));
 
-        actionEntries.Add(new MenuRowEntry("Инфо о чате", false, () =>
+        actionEntries.Add(new MenuRowEntry(Loc.T("Инфо о чате", "Chat info"), false, () =>
         {
             CloseActionModal();
             _ = OpenPeerProfileAsync(chat.Id);
             return Task.CompletedTask;
         }));
 
-        actionEntries.Add(new MenuRowEntry("Обновить список", false, () =>
+        actionEntries.Add(new MenuRowEntry(Loc.T("Обновить список", "Refresh list"), false, () =>
         {
             CloseActionModal();
             _ = LoadChatsAsync(preserveSelection: true);
@@ -2344,15 +2447,15 @@ sealed partial class MainView : UserControl
         actionEntries.Clear();
         selectedActionIndex = 0;
 
-        actionModalTitle.Text = "Действия с сообщением";
+        actionModalTitle.Text = Loc.T("Действия с сообщением", "Message actions");
         string preview = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : msg.MediaBadge;
         actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Sender) ? preview : $"{msg.Sender}: {preview}";
 
         if (activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
         {
             string commentsLabel = msg.RepliesCount > 0
-                ? $"Комментарии ({TelegramService.FormatCompactCount(msg.RepliesCount)})"
-                : "Комментарии";
+                ? Loc.T($"Комментарии ({TelegramService.FormatCompactCount(msg.RepliesCount)})", $"Comments ({TelegramService.FormatCompactCount(msg.RepliesCount)})")
+                : Loc.T("Комментарии", "Comments");
             actionEntries.Add(new MenuRowEntry(commentsLabel, !activeChatCanSend, () =>
             {
                 CloseActionModal();
@@ -2363,7 +2466,7 @@ sealed partial class MainView : UserControl
 
         if (msg.InlineButtons is { Count: > 0 })
         {
-            actionEntries.Add(new MenuRowEntry("Кнопки сообщения", true, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Кнопки сообщения", "Message buttons"), true, () =>
             {
                 CloseActionModal();
                 OpenInlineButtonsModal(msg);
@@ -2373,7 +2476,7 @@ sealed partial class MainView : UserControl
 
         if (msg.Poll is { IsClosed: false })
         {
-            actionEntries.Add(new MenuRowEntry("Проголосовать", true, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Проголосовать", "Vote"), true, () =>
             {
                 CloseActionModal();
                 OpenPollVoteModal(msg);
@@ -2381,7 +2484,7 @@ sealed partial class MainView : UserControl
             }));
         }
 
-        actionEntries.Add(new MenuRowEntry("Реакция", false, () =>
+        actionEntries.Add(new MenuRowEntry(Loc.T("Реакция", "Reaction"), false, () =>
         {
             OpenReactionPicker(msg);
             return Task.CompletedTask;
@@ -2389,7 +2492,7 @@ sealed partial class MainView : UserControl
 
         if (activeChatCanSend)
         {
-            actionEntries.Add(new MenuRowEntry("Ответить", true, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Ответить", "Reply"), true, () =>
             {
                 CloseActionModal();
                 OpenComposer(replyTo: msg);
@@ -2402,19 +2505,19 @@ sealed partial class MainView : UserControl
             && activeVoiceDocId == msg.DocumentId
             && inlineVoicePlayer is not null)
         {
-            actionEntries.Add(new MenuRowEntry("Перемотать -5 сек", false, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Перемотать -5 сек", "Seek -5s"), false, () =>
             {
                 CloseActionModal();
                 SeekInlineVoice(-5.0);
                 return Task.CompletedTask;
             }));
-            actionEntries.Add(new MenuRowEntry("Перемотать +5 сек", false, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Перемотать +5 сек", "Seek +5s"), false, () =>
             {
                 CloseActionModal();
                 SeekInlineVoice(5.0);
                 return Task.CompletedTask;
             }));
-            actionEntries.Add(new MenuRowEntry("Остановить аудио", false, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Остановить аудио", "Stop audio"), false, () =>
             {
                 CloseActionModal();
                 StopVoicePlayback();
@@ -2425,7 +2528,7 @@ sealed partial class MainView : UserControl
         if (msg.ReplyToMsgId > 0)
         {
             int replyTargetId = msg.ReplyToMsgId;
-            actionEntries.Add(new MenuRowEntry("Перейти к ответу", false, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Перейти к ответу", "Go to replied message"), false, () =>
             {
                 CloseActionModal();
                 _ = JumpToMessageAsync(replyTargetId);
@@ -2436,7 +2539,7 @@ sealed partial class MainView : UserControl
         if (activePinnedMessageId > 0)
         {
             int pinnedTargetId = activePinnedMessageId;
-            actionEntries.Add(new MenuRowEntry("К закреплённому", false, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("К закреплённому", "Go to pinned"), false, () =>
             {
                 CloseActionModal();
                 _ = JumpToMessageAsync(pinnedTargetId);
@@ -2444,14 +2547,14 @@ sealed partial class MainView : UserControl
             }));
         }
 
-        actionEntries.Add(new MenuRowEntry("В Избранное", false, async () =>
+        actionEntries.Add(new MenuRowEntry(Loc.T("В Избранное", "Save to Saved Messages"), false, async () =>
         {
             CloseActionModal();
             bool ok = await service.ForwardMessageAsync(activeChatId, (int)msg.Id, 0);
-            ShowToast(ok ? "X360Gram" : "Ошибка", ok ? "Сохранено в Избранное" : service.LastError);
+            ShowToast(ok ? "X360Gram" : Loc.T("Ошибка", "Error"), ok ? Loc.T("Сохранено в Избранное", "Saved to Saved Messages") : service.LastError);
         }));
 
-        actionEntries.Add(new MenuRowEntry("Переслать в чат...", false, () =>
+        actionEntries.Add(new MenuRowEntry(Loc.T("Переслать в чат...", "Forward to chat..."), false, () =>
         {
             OpenForwardPicker(msg);
             return Task.CompletedTask;
@@ -2459,7 +2562,7 @@ sealed partial class MainView : UserControl
 
         if (activeChatIsGroup && !msg.IsOutgoing && msg.SenderId != 0)
         {
-            actionEntries.Add(new MenuRowEntry($"Профиль: {msg.Sender}", false, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T($"Профиль: {msg.Sender}", $"Profile: {msg.Sender}"), false, () =>
             {
                 CloseActionModal();
                 _ = OpenPeerProfileAsync(msg.SenderId);
@@ -2467,7 +2570,7 @@ sealed partial class MainView : UserControl
             }));
         }
 
-        actionEntries.Add(new MenuRowEntry("Инфо о чате", false, () =>
+        actionEntries.Add(new MenuRowEntry(Loc.T("Инфо о чате", "Chat info"), false, () =>
         {
             CloseActionModal();
             _ = OpenPeerProfileAsync(activeChatId);
@@ -2476,10 +2579,10 @@ sealed partial class MainView : UserControl
 
         if (activeChatCanSend && msg.IsOutgoing && !string.IsNullOrWhiteSpace(msg.Text))
         {
-            actionEntries.Add(new MenuRowEntry("Редактировать", false, () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Редактировать", "Edit"), false, () =>
             {
                 CloseActionModal();
-                _ = PromptTextAsync("Редактировать сообщение", "Измените текст", msg.Text, async newText =>
+                _ = PromptTextAsync(Loc.T("Редактировать сообщение", "Edit message"), Loc.T("Измените текст", "Edit text"), msg.Text, async newText =>
                 {
                     if (string.IsNullOrWhiteSpace(newText) || newText == msg.Text)
                         return;
@@ -2489,11 +2592,11 @@ sealed partial class MainView : UserControl
                         msg.Text = TextSanitizer.Clean(newText);
                         msg.IsEdited = true;
                         RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
-                        ShowToast("X360Gram", "Сообщение изменено");
+                        ShowToast("X360Gram", Loc.T("Сообщение изменено", "Message edited"));
                     }
                     else
                     {
-                        ShowToast("Ошибка", service.LastError);
+                        ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
                     }
                 });
                 return Task.CompletedTask;
@@ -2502,7 +2605,7 @@ sealed partial class MainView : UserControl
 
         if (msg.IsOutgoing)
         {
-            actionEntries.Add(new MenuRowEntry("Удалить сообщение", false, async () =>
+            actionEntries.Add(new MenuRowEntry(Loc.T("Удалить сообщение", "Delete message"), false, async () =>
             {
                 CloseActionModal();
                 bool ok = await service.DeleteMessageAsync(activeChatId, (int)msg.Id);
@@ -2513,11 +2616,11 @@ sealed partial class MainView : UserControl
                         selectedMessageIndex = loadedMessages.Count - 1;
                     RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
                     UpdateFooterLegend();
-                    ShowToast("X360Gram", "Сообщение удалено");
+                    ShowToast("X360Gram", Loc.T("Сообщение удалено", "Message deleted"));
                 }
                 else
                 {
-                    ShowToast("Ошибка", service.LastError);
+                    ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
                 }
             }, isDanger: true));
         }
@@ -2534,14 +2637,14 @@ sealed partial class MainView : UserControl
         actionEntries.Clear();
         selectedActionIndex = 0;
 
-        actionModalTitle.Text = "Переслать в чат";
+        actionModalTitle.Text = Loc.T("Переслать в чат", "Forward to chat");
         actionModalSubtitle.Text = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : msg.MediaBadge;
 
-        actionEntries.Add(new MenuRowEntry("Избранное", true, async () =>
+        actionEntries.Add(new MenuRowEntry(Loc.T("Избранное", "Saved Messages"), true, async () =>
         {
             CloseActionModal();
             bool ok = await service.ForwardMessageAsync(activeChatId, (int)msg.Id, 0);
-            ShowToast(ok ? "X360Gram" : "Ошибка", ok ? "Переслано в Избранное" : service.LastError);
+            ShowToast(ok ? "X360Gram" : Loc.T("Ошибка", "Error"), ok ? Loc.T("Переслано в Избранное", "Forwarded to Saved Messages") : service.LastError);
         }));
 
         int limit = Math.Min(allChats.Count, 24);
@@ -2554,7 +2657,7 @@ sealed partial class MainView : UserControl
             {
                 CloseActionModal();
                 bool ok = await service.ForwardMessageAsync(activeChatId, (int)msg.Id, target.Id);
-                ShowToast(ok ? "X360Gram" : "Ошибка", ok ? $"Переслано: {target.Title}" : service.LastError);
+                ShowToast(ok ? "X360Gram" : Loc.T("Ошибка", "Error"), ok ? Loc.T($"Переслано: {target.Title}", $"Forwarded to: {target.Title}") : service.LastError);
             }));
         }
 
@@ -2587,7 +2690,7 @@ sealed partial class MainView : UserControl
             }
         }
 
-        peerTitleText.Text = existingChat?.Title ?? "Загрузка...";
+        peerTitleText.Text = existingChat?.Title ?? Loc.T("Загрузка...", "Loading...");
         peerSubtitleText.Text = existingChat?.Subtitle ?? "";
         peerMetaText.Text = "";
         peerBioBorder.IsVisible = false;
@@ -2610,9 +2713,9 @@ sealed partial class MainView : UserControl
 
         if (info is null)
         {
-            peerTitleText.Text = existingChat?.Title ?? "Профиль недоступен";
+            peerTitleText.Text = existingChat?.Title ?? Loc.T("Профиль недоступен", "Profile unavailable");
             peerSubtitleText.Text = service.LastError;
-            profileEntries.Add(new MenuRowEntry("Закрыть", false, () =>
+            profileEntries.Add(new MenuRowEntry(Loc.T("Закрыть", "Close"), false, () =>
             {
                 CloseProfileModal();
                 return Task.CompletedTask;
@@ -2642,7 +2745,7 @@ sealed partial class MainView : UserControl
 
         if (info.IsUser && peerId != activeChatId)
         {
-            profileEntries.Add(new MenuRowEntry("Написать в ЛС", true, () =>
+            profileEntries.Add(new MenuRowEntry(Loc.T("Написать в ЛС", "Send message"), true, () =>
             {
                 CloseProfileModal();
                 _ = OpenDirectChatAndComposeAsync(peerId);
@@ -2651,7 +2754,7 @@ sealed partial class MainView : UserControl
         }
         else if (peerId == activeChatId && activeChatCanSend)
         {
-            profileEntries.Add(new MenuRowEntry("Написать сообщение", true, () =>
+            profileEntries.Add(new MenuRowEntry(Loc.T("Написать сообщение", "Write message"), true, () =>
             {
                 CloseProfileModal();
                 OpenComposer(replyTo: null);
@@ -2660,7 +2763,7 @@ sealed partial class MainView : UserControl
         }
 
         bool isMuted = info.IsMuted;
-        profileEntries.Add(new MenuRowEntry("Уведомления", () => isMuted ? "Без звука" : "Включены", async () =>
+        profileEntries.Add(new MenuRowEntry(Loc.T("Уведомления", "Notifications"), () => isMuted ? Loc.T("Без звука", "Muted") : Loc.T("Включены", "On"), async () =>
         {
             bool nextMuted = !isMuted;
             bool ok = await service.SetChatMutedAsync(peerId, nextMuted);
@@ -2673,11 +2776,11 @@ sealed partial class MainView : UserControl
                     chatTileTemplate.UpdateChatRow(existingChat);
                 }
                 RenderMenuList(peerActionsPanel, profileEntries, selectedProfileIndex);
-                ShowToast("X360Gram", nextMuted ? "Уведомления отключены" : "Уведомления включены");
+                ShowToast("X360Gram", nextMuted ? Loc.T("Уведомления отключены", "Notifications muted") : Loc.T("Уведомления включены", "Notifications unmuted"));
             }
         }));
 
-        profileEntries.Add(new MenuRowEntry("Закрыть", false, () =>
+        profileEntries.Add(new MenuRowEntry(Loc.T("Закрыть", "Close"), false, () =>
         {
             CloseProfileModal();
             return Task.CompletedTask;
@@ -2814,7 +2917,7 @@ sealed partial class MainView : UserControl
         messagesPanel.Children.Add(loadingOlderBanner);
         messagesPanel.Children.Add(new TextBlock
         {
-            Text = "Загрузка сообщений...",
+            Text = Loc.T("Загрузка сообщений...", "Loading messages..."),
             FontSize = AppTheme.Fs(15),
             Foreground = AppTheme.Current.TextMuted,
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -3029,15 +3132,7 @@ sealed partial class MainView : UserControl
 
     static Control BuildDateSeparator(DateTime date)
     {
-        string text;
-        if (date == DateTime.Today)
-            text = "Сегодня";
-        else if (date == DateTime.Today.AddDays(-1))
-            text = "Вчера";
-        else if (date.Year == DateTime.Today.Year)
-            text = $"{date.Day} {RuMonths[date.Month - 1]}";
-        else
-            text = $"{date.Day} {RuMonths[date.Month - 1]} {date.Year}";
+        string text = Loc.FormatDateSeparator(date);
 
         return new Border
         {
@@ -3077,7 +3172,7 @@ sealed partial class MainView : UserControl
         {
             content.Children.Add(new TextBlock
             {
-                Text = $"Переслано от {msg.ForwardedFrom}",
+                Text = Loc.T($"Переслано от {msg.ForwardedFrom}", $"Forwarded from {msg.ForwardedFrom}"),
                 FontSize = AppTheme.Fs(12),
                 FontStyle = FontStyle.Italic,
                 Foreground = p.Accent,
@@ -3186,7 +3281,7 @@ sealed partial class MainView : UserControl
         {
             metaRow.Children.Add(new TextBlock
             {
-                Text = "ред.",
+                Text = Loc.T("ред.", "edited"),
                 FontSize = AppTheme.Fs(11),
                 FontStyle = FontStyle.Italic,
                 Foreground = p.TextMuted,
@@ -3246,8 +3341,8 @@ sealed partial class MainView : UserControl
         if (activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
         {
             string cText = msg.RepliesCount > 0
-                ? $"Комментарии ({TelegramService.FormatCompactCount(msg.RepliesCount)})  ·  A"
-                : "Комментарии  ·  A";
+                ? Loc.T($"Комментарии ({TelegramService.FormatCompactCount(msg.RepliesCount)})  ·  A", $"Comments ({TelegramService.FormatCompactCount(msg.RepliesCount)})  ·  A")
+                : Loc.T("Комментарии  ·  A", "Comments  ·  A");
             content.Children.Add(new Border
             {
                 BorderBrush = p.BorderSubtle,
@@ -3363,7 +3458,7 @@ sealed partial class MainView : UserControl
                             HorizontalAlignment = HorizontalAlignment.Left,
                             Child = new TextBlock
                             {
-                                Text = $"Альбом ({album.Count} фото)  ·  A — открыть",
+                                Text = Loc.T($"Альбом ({album.Count} фото)  ·  A — открыть", $"Album ({album.Count} photos)  ·  A — open"),
                                 FontSize = AppTheme.Fs(14),
                                 FontWeight = FontWeight.SemiBold,
                                 Foreground = p.Accent,
@@ -3454,7 +3549,7 @@ sealed partial class MainView : UserControl
                             HorizontalAlignment = HorizontalAlignment.Left,
                             Child = new TextBlock
                             {
-                                Text = "Фото  ·  A — загрузить и открыть",
+                                Text = Loc.T("Фото  ·  A — загрузить и открыть", "Photo  ·  A — load & open"),
                                 FontSize = AppTheme.Fs(14),
                                 FontWeight = FontWeight.SemiBold,
                                 Foreground = p.Accent,
@@ -3465,7 +3560,7 @@ sealed partial class MainView : UserControl
                     var img = new Image { Stretch = Stretch.Uniform, MaxWidth = 400, MaxHeight = 260 };
                     var statusLbl = new TextBlock
                     {
-                        Text = "Загрузка фото...",
+                        Text = Loc.T("Загрузка фото...", "Loading photo..."),
                         FontSize = AppTheme.Fs(13),
                         Foreground = p.TextMuted,
                         HorizontalAlignment = HorizontalAlignment.Center,
@@ -3502,7 +3597,7 @@ sealed partial class MainView : UserControl
                     var img = new Image { Stretch = Stretch.Uniform, Width = 172, Height = 172 };
                     var statusLbl = new TextBlock
                     {
-                        Text = "Стикер",
+                        Text = Loc.T("Стикер", "Sticker"),
                         FontSize = AppTheme.Fs(13),
                         Foreground = p.TextMuted,
                         HorizontalAlignment = HorizontalAlignment.Center,
@@ -3606,7 +3701,7 @@ sealed partial class MainView : UserControl
                 new TextBlock
                 {
                     Text = msg.MediaKind == MediaKind.Voice
-                        ? $"Голосовое · {FormatDuration(msg.MediaDuration)}"
+                        ? Loc.T($"Голосовое · {FormatDuration(msg.MediaDuration)}", $"Voice · {FormatDuration(msg.MediaDuration)}")
                         : msg.MediaBadge,
                     FontSize = AppTheme.Fs(12),
                     Foreground = p.TextMuted,
@@ -3805,8 +3900,8 @@ sealed partial class MainView : UserControl
 
         loadingVoiceDocId = msg.DocumentId;
         activeVoiceDocId = msg.DocumentId;
-        string author = string.IsNullOrWhiteSpace(msg.Sender) ? "Голосовое" : msg.Sender;
-        voiceBarTitle.Text = $"Загрузка: {author}...";
+        string author = string.IsNullOrWhiteSpace(msg.Sender) ? Loc.T("Голосовое", "Voice") : msg.Sender;
+        voiceBarTitle.Text = Loc.T($"Загрузка: {author}...", $"Loading: {author}...");
         voiceBarTime.Text = FormatDuration(msg.MediaDuration);
         voiceBarFill.Width = 0;
         voicePlayerBar.IsVisible = true;
@@ -3822,7 +3917,7 @@ sealed partial class MainView : UserControl
 
         if (string.IsNullOrEmpty(filePath))
         {
-            voiceBarTitle.Text = string.IsNullOrWhiteSpace(service.LastError) ? "Ошибка загрузки аудио" : service.LastError;
+            voiceBarTitle.Text = string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Ошибка загрузки аудио", "Audio download failed") : service.LastError;
             activeVoiceDocId = 0;
             return;
         }
@@ -3842,18 +3937,18 @@ sealed partial class MainView : UserControl
             inlineVoicePlayer.Ended += () => Dispatcher.UIThread.Post(() => OnInlineVoiceEnded(finishedDocId));
             inlineVoicePlayer.Failed += () =>
             {
-                voiceBarTitle.Text = "Ошибка воспроизведения аудио";
+                voiceBarTitle.Text = Loc.T("Ошибка воспроизведения аудио", "Audio playback error");
                 StopVoicePlayback(keepBarText: true);
             };
             inlineVoicePlayer.Play();
-            voiceBarTitle.Text = $"{(msg.MediaKind == MediaKind.Voice ? "Голосовое" : "Аудио")} · {author}";
+            voiceBarTitle.Text = $"{(msg.MediaKind == MediaKind.Voice ? Loc.T("Голосовое", "Voice") : Loc.T("Аудио", "Audio"))} · {author}";
             voiceProgressTimer.Start();
             UpdateVoiceProgress();
             UpdateFooterLegend();
         }
         catch (Exception ex)
         {
-            voiceBarTitle.Text = $"Не удалось воспроизвести: {ex.Message}";
+            voiceBarTitle.Text = Loc.T($"Не удалось воспроизвести: {ex.Message}", $"Playback failed: {ex.Message}");
             activeVoiceDocId = 0;
         }
     }
@@ -3959,7 +4054,7 @@ sealed partial class MainView : UserControl
 
         if (string.IsNullOrEmpty(filePath))
         {
-            mediaPlayerOverlay.ShowError(string.IsNullOrWhiteSpace(service.LastError) ? "Не удалось скачать видео" : service.LastError);
+            mediaPlayerOverlay.ShowError(string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Не удалось скачать видео", "Failed to download video") : service.LastError);
             return;
         }
 
@@ -4092,7 +4187,7 @@ sealed partial class MainView : UserControl
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (photoTargets.TryGetValue(photoId, out var t) && t.Status is not null)
-                        t.Status.Text = "Фото";
+                        t.Status.Text = Loc.T("Фото", "Photo");
                 });
                 return;
             }
@@ -4232,7 +4327,7 @@ sealed partial class MainView : UserControl
         viewerFullBitmap = null;
 
         photoThumbBitmaps.TryGetValue(msg.PhotoMediaId, out Bitmap? preview);
-        string title = string.IsNullOrWhiteSpace(msg.Sender) ? chatHeaderTitle.Text ?? "Фото" : $"{msg.Sender} · {msg.Time}";
+        string title = string.IsNullOrWhiteSpace(msg.Sender) ? chatHeaderTitle.Text ?? Loc.T("Фото", "Photo") : $"{msg.Sender} · {msg.Time}";
         string counter = $"{viewerPhotoIndex + 1} / {viewerPhotos.Count}";
         photoViewer.Show(title, msg.Text, counter, preview);
         FocusHelper.Focus(this);
@@ -4356,7 +4451,7 @@ sealed partial class MainView : UserControl
                         last.AlbumItems.Add(item);
                         if (string.IsNullOrWhiteSpace(last.Text) && !string.IsNullOrWhiteSpace(item.Text))
                             last.Text = item.Text;
-                        last.MediaBadge = $"Альбом ({last.AlbumItems.Count} фото)";
+                        last.MediaBadge = Loc.T($"Альбом ({last.AlbumItems.Count} фото)", $"Album ({last.AlbumItems.Count} photos)");
                         RebuildMessageViews(preserveScroll: false, scrollToBottom: wasAtBottom);
                     }
                     else
@@ -4662,11 +4757,11 @@ sealed partial class MainView : UserControl
             return;
 
         string title = replyTo is not null
-            ? $"Ответ ({replyTo.Sender})"
-            : $"Сообщение: {chat.Title}";
+            ? Loc.T($"Ответ ({replyTo.Sender})", $"Reply ({replyTo.Sender})")
+            : Loc.T($"Сообщение: {chat.Title}", $"Message: {chat.Title}");
         string desc = replyTo is not null && !string.IsNullOrWhiteSpace(replyTo.Text)
-            ? $"На: {replyTo.Text[..Math.Min(48, replyTo.Text.Length)]}"
-            : "Введите текст сообщения";
+            ? Loc.T($"На: {replyTo.Text[..Math.Min(48, replyTo.Text.Length)]}", $"To: {replyTo.Text[..Math.Min(48, replyTo.Text.Length)]}")
+            : Loc.T("Введите текст сообщения", "Enter message text");
 
         _ = PromptTextAsync(
             title,
@@ -4681,7 +4776,7 @@ sealed partial class MainView : UserControl
 
     async Task SendMessageAndRefreshAsync(ChatItem chat, string text, MessageItem? replyTo)
     {
-        statusText.Text = "Отправка...";
+        statusText.Text = Loc.T("Отправка...", "Sending...");
         int replyId = replyTo is not null ? (int)replyTo.Id : 0;
         MessageItem? sent = await service.SendMessageAsync(chat.Id, text, replyId);
         if (sent is not null)
@@ -4713,7 +4808,7 @@ sealed partial class MainView : UserControl
         else
         {
             statusText.Text = string.IsNullOrWhiteSpace(service.LastError)
-                ? "Не удалось отправить сообщение"
+                ? Loc.T("Не удалось отправить сообщение", "Failed to send message")
                 : service.LastError;
         }
     }
@@ -5028,6 +5123,13 @@ sealed partial class MainView : UserControl
 
         if (currentScreen == ScreenMode.Auth)
         {
+            if (e.Button == GamePadButton.X)
+            {
+                _ = CycleLanguageAsync();
+                e.Handled = true;
+                return;
+            }
+
             if (e.Button == GamePadButton.Y)
             {
                 OpenProxyModal();

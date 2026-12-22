@@ -33,7 +33,7 @@ sealed class MediaPlayerOverlay : Border
         Foreground = Brushes.White,
         HorizontalAlignment = HorizontalAlignment.Center,
         VerticalAlignment = VerticalAlignment.Center,
-        Text = "Загрузка...",
+        Text = Loc.T("Загрузка...", "Loading..."),
     };
     readonly TextBlock captionBlock = new()
     {
@@ -72,7 +72,7 @@ sealed class MediaPlayerOverlay : Border
         FontSize = 16,
         Foreground = Brushes.Gainsboro,
         HorizontalAlignment = HorizontalAlignment.Center,
-        Text = "A Пауза   LB RB ±5 сек   B Закрыть",
+        Text = Loc.T("A Пауза   LB RB ±5 сек   B Закрыть", "A Pause   LB RB ±5s   B Close"),
     };
 
     readonly DispatcherTimer progressTimer;
@@ -138,7 +138,8 @@ sealed class MediaPlayerOverlay : Border
         titleBlock.Text = title;
         captionBlock.Text = caption;
         captionBlock.IsVisible = !string.IsNullOrWhiteSpace(caption);
-        stateBlock.Text = "Загрузка медиа...";
+        legend.Text = Loc.T("A Пауза   LB RB ±5 сек   B Закрыть", "A Pause   LB RB ±5s   B Close");
+        stateBlock.Text = Loc.T("Загрузка медиа...", "Loading media...");
         stateBlock.IsVisible = true;
         progressFill.Width = 0;
         timeBlock.Text = "0:00 / 0:00";
@@ -195,7 +196,7 @@ sealed class MediaPlayerOverlay : Border
         {
             if (IsOpen && gen == openGeneration)
             {
-                stateBlock.Text = $"Не удалось воспроизвести: {ex.Message}";
+                stateBlock.Text = Loc.T($"Не удалось воспроизвести: {ex.Message}", $"Playback failed: {ex.Message}");
                 stateBlock.IsVisible = true;
             }
         }
@@ -217,7 +218,7 @@ sealed class MediaPlayerOverlay : Border
         if (player.State == MediaState.Playing)
         {
             player.Pause();
-            stateBlock.Text = "Пауза";
+            stateBlock.Text = Loc.T("Пауза", "Paused");
             stateBlock.IsVisible = true;
         }
         else
@@ -264,14 +265,14 @@ sealed class MediaPlayerOverlay : Border
         }
         else
         {
-            stateBlock.Text = "Завершено (A — повтор)";
+            stateBlock.Text = Loc.T("Завершено (A — повтор)", "Finished (A — replay)");
             stateBlock.IsVisible = true;
         }
     }
 
     void OnPlayerFailed()
     {
-        stateBlock.Text = "Ошибка воспроизведения";
+        stateBlock.Text = Loc.T("Ошибка воспроизведения", "Playback error");
         stateBlock.IsVisible = true;
     }
 

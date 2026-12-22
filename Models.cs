@@ -54,6 +54,9 @@ sealed class TelegramConfig
     [JsonPropertyName("fontScale")]
     public string FontScale { get; set; } = "normal";
 
+    [JsonPropertyName("language")]
+    public string Language { get; set; } = "auto";
+
     [JsonPropertyName("autoLoadPhotos")]
     public bool AutoLoadPhotos { get; set; } = true;
 
