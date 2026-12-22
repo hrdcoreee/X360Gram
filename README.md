@@ -17,5 +17,5 @@ The Xbox 360 build (`default.xex` and required files) will be placed in `bin/Rel
 
 ## Setup
 
-Copy the contents of `bin/Release/xbox/` to your Xbox 360 and launch `default.xex`.
+Copy the builded contents of `bin/Release/xbox/` to your Xbox 360 and launch `default.xex`.
 On first launch, enter your Telegram `api_id` and `api_hash` (from https://my.telegram.org) and sign in via QR code or phone number, or pre-fill `telegram.json`.
