@@ -186,6 +186,15 @@ sealed class MessageItem
     public List<List<InlineButtonItem>>? InlineButtons { get; set; }
     public int RepliesCount { get; set; }
     public bool HasComments { get; set; }
+    public List<ReactionItem>? Reactions { get; set; }
+}
+
+sealed class ReactionItem
+{
+    public string Emoticon { get; set; } = "";
+    public string Label { get; set; } = "*";
+    public int Count { get; set; }
+    public bool IsChosen { get; set; }
 }
 
 enum InlineButtonKind

@@ -257,6 +257,7 @@ sealed partial class MainView : UserControl
         service.SyncStateChanged += OnServiceSyncStateChanged;
         service.ConnectionLost += OnServiceConnectionLost;
         service.PollUpdated += OnServicePollUpdated;
+        service.MessageReactionsUpdated += OnServiceMessageReactionsUpdated;
 
         AttachedToVisualTree += OnAttached;
         DetachedFromVisualTree += OnDetached;
@@ -1514,6 +1515,108 @@ sealed partial class MainView : UserControl
         }
     }
 
+    void OpenReactionPicker(MessageItem msg)
+    {
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = "Выберите реакцию";
+        actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Text) ? msg.MediaBadge : msg.Text.Replace('\n', ' ');
+
+        foreach (var (emoticon, displayName) in TelegramService.QuickReactions)
+        {
+            string em = emoticon;
+            bool chosen = msg.Reactions is not null && msg.Reactions.Exists(r => r.Emoticon == em && r.IsChosen);
+            actionEntries.Add(new MenuRowEntry(displayName, chosen, async () =>
+            {
+                CloseActionModal();
+                bool ok = await service.SendReactionAsync(activeChatId, (int)msg.Id, chosen ? null : em);
+                if (ok)
+                {
+                    ApplyLocalReaction(msg, chosen ? null : em);
+                    RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                }
+                else if (!string.IsNullOrWhiteSpace(service.LastError))
+                {
+                    ShowToast("Ошибка", service.LastError);
+                }
+            }));
+        }
+
+        if (msg.Reactions is not null && msg.Reactions.Exists(r => r.IsChosen))
+        {
+            actionEntries.Add(new MenuRowEntry("Убрать реакцию", false, async () =>
+            {
+                CloseActionModal();
+                bool ok = await service.SendReactionAsync(activeChatId, (int)msg.Id, null);
+                if (ok)
+                {
+                    ApplyLocalReaction(msg, null);
+                    RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                }
+            }, isDanger: true));
+        }
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionModalScroll.ScrollToTop();
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    static void ApplyLocalReaction(MessageItem msg, string? emoticon)
+    {
+        msg.Reactions ??= new List<ReactionItem>();
+        for (int i = msg.Reactions.Count - 1; i >= 0; i--)
+        {
+            ReactionItem r = msg.Reactions[i];
+            if (r.IsChosen)
+            {
+                r.IsChosen = false;
+                r.Count--;
+                if (r.Count <= 0)
+                    msg.Reactions.RemoveAt(i);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(emoticon))
+        {
+            ReactionItem? existing = msg.Reactions.Find(r => r.Emoticon == emoticon);
+            if (existing is not null)
+            {
+                existing.IsChosen = true;
+                existing.Count++;
+            }
+            else
+            {
+                msg.Reactions.Add(new ReactionItem
+                {
+                    Emoticon = emoticon,
+                    Label = TelegramService.FormatReactionLabel(emoticon),
+                    Count = 1,
+                    IsChosen = true,
+                });
+            }
+            msg.Reactions.Sort((a, b) => b.Count.CompareTo(a.Count));
+        }
+    }
+
+    void OnServiceMessageReactionsUpdated(long chatId, int messageId, List<ReactionItem> reactions)
+    {
+        if (chatId != activeChatId)
+            return;
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (chatId != activeChatId)
+                return;
+            int idx = FindLoadedMessageIndexById(messageId);
+            if (idx < 0)
+                return;
+            loadedMessages[idx].Reactions = reactions.Count > 0 ? reactions : null;
+            RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+        });
+    }
+
     void OnServicePollUpdated(long pollId, PollData update)
     {
         Dispatcher.UIThread.Post(() =>
@@ -2277,6 +2380,12 @@ sealed partial class MainView : UserControl
                 return Task.CompletedTask;
             }));
         }
+
+        actionEntries.Add(new MenuRowEntry("Реакция", false, () =>
+        {
+            OpenReactionPicker(msg);
+            return Task.CompletedTask;
+        }));
 
         if (activeChatCanSend)
         {
@@ -3105,6 +3214,31 @@ sealed partial class MainView : UserControl
         }
 
         content.Children.Add(metaRow);
+
+        if (msg.Reactions is { Count: > 0 } reactions)
+        {
+            var reactionsWrap = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+            foreach (ReactionItem r in reactions)
+            {
+                reactionsWrap.Children.Add(new Border
+                {
+                    Background = r.IsChosen ? p.BgSelected : p.ReplyBg,
+                    BorderBrush = r.IsChosen ? p.Accent : p.BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(7, 2),
+                    Margin = new Thickness(0, 2, 5, 0),
+                    Child = new TextBlock
+                    {
+                        Text = $"{r.Label} {TelegramService.FormatCompactCount(r.Count)}",
+                        FontSize = AppTheme.Fs(11),
+                        FontWeight = r.IsChosen ? FontWeight.Bold : FontWeight.SemiBold,
+                        Foreground = r.IsChosen ? Brushes.White : Brushes.Gainsboro,
+                    },
+                });
+            }
+            content.Children.Add(reactionsWrap);
+        }
 
         if (msg.InlineButtons is { Count: > 0 } inlineRows)
             content.Children.Add(BuildInlineButtonsPreview(inlineRows));

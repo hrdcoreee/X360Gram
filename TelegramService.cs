@@ -64,6 +64,77 @@ sealed class TelegramService : IDisposable
     public event Action<SyncPhase>? SyncStateChanged;
     public event Action<string>? ConnectionLost;
     public event Action<long, PollData>? PollUpdated;
+    public event Action<long, int, List<ReactionItem>>? MessageReactionsUpdated;
+
+    public static readonly (string Emoticon, string DisplayName)[] QuickReactions =
+    {
+        ("\U0001F44D", "Нравится (+1)"),
+        ("\u2764", "Сердце (<3)"),
+        ("\U0001F525", "Огонь"),
+        ("\U0001F602", "Ха-ха"),
+        ("\U0001F44F", "Аплодисменты"),
+        ("\U0001F62E", "Шок"),
+        ("\U0001F622", "Грусть"),
+        ("\U0001F44E", "Не нравится (-1)"),
+    };
+
+    public static string FormatReactionLabel(string emoticon)
+    {
+        if (string.IsNullOrEmpty(emoticon))
+            return "*";
+        string normalized = emoticon.Replace("\uFE0F", "");
+        return normalized switch
+        {
+            "\U0001F44D" => "+1",
+            "\U0001F44E" => "-1",
+            "\u2764" => "<3",
+            "\U0001F494" => "</3",
+            "\U0001F525" => "Огонь",
+            "\U0001F602" or "\U0001F923" or "\U0001F604" => "Ха-ха",
+            "\U0001F622" or "\U0001F62D" or "\U0001F61E" => "Грусть",
+            "\U0001F62E" or "\U0001F631" or "\U0001F92F" => "Шок",
+            "\U0001F44F" => "Хлоп",
+            "\U0001F389" => "Ура",
+            "\U0001F64F" => "Спс",
+            "\U0001F44C" => "Ок",
+            "\U0001F929" or "\U0001F60D" => "Вау",
+            "\U0001F4AF" => "100",
+            "\U0001F921" => "Клоун",
+            "\u26A1" => "Молния",
+            "\U0001F440" => "Глаза",
+            "\U0001F914" => "Хм",
+            "\U0001F51D" or "\U0001F451" => "Топ",
+            _ => "*",
+        };
+    }
+
+    static List<ReactionItem>? MapReactions(MessageReactions? reactions)
+    {
+        if (reactions?.results is null || reactions.results.Length == 0)
+            return null;
+
+        var list = new List<ReactionItem>();
+        foreach (ReactionCount rc in reactions.results)
+        {
+            if (rc.reaction is not ReactionEmoji re || string.IsNullOrEmpty(re.emoticon) || rc.count <= 0)
+                continue;
+            list.Add(new ReactionItem
+            {
+                Emoticon = re.emoticon,
+                Label = FormatReactionLabel(re.emoticon),
+                Count = rc.count,
+                IsChosen = rc.flags.HasFlag(ReactionCount.Flags.has_chosen_order),
+            });
+        }
+
+        if (list.Count == 0)
+            return null;
+
+        list.Sort((a, b) => b.Count.CompareTo(a.Count));
+        if (list.Count > 6)
+            list.RemoveRange(6, list.Count - 6);
+        return list;
+    }
 
     public bool IsClientDisconnected => client is null || client.Disconnected;
 
@@ -510,6 +581,17 @@ sealed class TelegramService : IDisposable
                             {
                                 updated.PollId = ump.poll_id;
                                 PollUpdated?.Invoke(ump.poll_id, updated);
+                            }
+                            break;
+                        }
+
+                    case UpdateMessageReactions umr:
+                        {
+                            long peerId = umr.peer?.ID ?? 0;
+                            if (peerId != 0)
+                            {
+                                List<ReactionItem> mapped = MapReactions(umr.reactions) ?? new List<ReactionItem>();
+                                MessageReactionsUpdated?.Invoke(peerId, umr.msg_id, mapped);
                             }
                             break;
                         }
@@ -1756,6 +1838,8 @@ sealed class TelegramService : IDisposable
             item.HasComments = mr.flags.HasFlag(MessageReplies.Flags.comments);
         }
 
+        item.Reactions = MapReactions(m.reactions);
+
         if (m.reply_markup is ReplyInlineMarkup rim && rim.rows is { Length: > 0 })
         {
             var rows = new List<List<InlineButtonItem>>();
@@ -2051,6 +2135,30 @@ sealed class TelegramService : IDisposable
         catch (Exception ex)
         {
             return (false, ex.Message, false);
+        }
+    }
+
+    public async Task<bool> SendReactionAsync(long chatId, int messageId, string? emoticon)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+        {
+            LastError = "Нет активного подключения к Telegram.";
+            return false;
+        }
+
+        try
+        {
+            Reaction[] payload = string.IsNullOrEmpty(emoticon)
+                ? Array.Empty<Reaction>()
+                : new Reaction[] { new ReactionEmoji { emoticon = emoticon } };
+            await client.Messages_SendReaction(peer, messageId, payload).ConfigureAwait(false);
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
         }
     }
 
