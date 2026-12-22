@@ -175,6 +175,7 @@ sealed partial class MainView : UserControl
     int selectedChatIndex;
     int selectedMessageIndex = -1;
     int oldestLoadedMessageId;
+    int activePinnedMessageId;
     bool hasMoreHistory;
     bool isLoadingOlderMessages;
     bool focusOnMessages;
@@ -981,6 +982,7 @@ sealed partial class MainView : UserControl
         activeChatId = 0;
         activeChatIsChannel = false;
         activeChatCanSend = false;
+        activePinnedMessageId = 0;
         composeBar.IsVisible = false;
         selectedMessageIndex = -1;
         searchQuery = "";
@@ -1763,6 +1765,7 @@ sealed partial class MainView : UserControl
                 activeChatIsGroup = false;
                 activeChatIsChannel = false;
                 activeChatCanSend = false;
+                activePinnedMessageId = 0;
                 composeBar.IsVisible = false;
                 outgoingReadIndicators.Clear();
                 selectedMessageIndex = -1;
@@ -2310,6 +2313,28 @@ sealed partial class MainView : UserControl
             }));
         }
 
+        if (msg.ReplyToMsgId > 0)
+        {
+            int replyTargetId = msg.ReplyToMsgId;
+            actionEntries.Add(new MenuRowEntry("Перейти к ответу", false, () =>
+            {
+                CloseActionModal();
+                _ = JumpToMessageAsync(replyTargetId);
+                return Task.CompletedTask;
+            }));
+        }
+
+        if (activePinnedMessageId > 0)
+        {
+            int pinnedTargetId = activePinnedMessageId;
+            actionEntries.Add(new MenuRowEntry("К закреплённому", false, () =>
+            {
+                CloseActionModal();
+                _ = JumpToMessageAsync(pinnedTargetId);
+                return Task.CompletedTask;
+            }));
+        }
+
         actionEntries.Add(new MenuRowEntry("В Избранное", false, async () =>
         {
             CloseActionModal();
@@ -2617,7 +2642,7 @@ sealed partial class MainView : UserControl
 
     async Task LoadPinnedBannerAsync(long chatId)
     {
-        string text = await service.GetPinnedMessagePreviewAsync(chatId);
+        var (pinnedId, text) = await service.GetPinnedMessageAsync(chatId);
         if (activeChatId != chatId)
             return;
 
@@ -2625,6 +2650,7 @@ sealed partial class MainView : UserControl
         {
             if (activeChatId != chatId)
                 return;
+            activePinnedMessageId = pinnedId;
             if (!string.IsNullOrWhiteSpace(text))
             {
                 pinnedBarText.Text = text;
@@ -2659,6 +2685,7 @@ sealed partial class MainView : UserControl
         hasMoreHistory = false;
         isLoadingOlderMessages = false;
         typingTimer.Stop();
+        activePinnedMessageId = 0;
         pinnedBar.IsVisible = false;
 
         ResetPhotoState();

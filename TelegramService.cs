@@ -2303,10 +2303,10 @@ sealed class TelegramService : IDisposable
         }
     }
 
-    public async Task<string> GetPinnedMessagePreviewAsync(long chatId, CancellationToken ct = default)
+    public async Task<(int Id, string Preview)> GetPinnedMessageAsync(long chatId, CancellationToken ct = default)
     {
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
-            return "";
+            return (0, "");
 
         try
         {
@@ -2320,14 +2320,14 @@ sealed class TelegramService : IDisposable
                 foreach (MessageBase mb in res.Messages)
                 {
                     if (mb is Message m)
-                        return TextSanitizer.Clean(BuildPreviewText(m)).Replace('\n', ' ');
+                        return (m.ID, TextSanitizer.Clean(BuildPreviewText(m)).Replace('\n', ' '));
                 }
             }
         }
         catch
         {
         }
-        return "";
+        return (0, "");
     }
 
     public async Task<(int Members, int Online)> GetChatMemberCountAsync(long chatId, CancellationToken ct = default)
