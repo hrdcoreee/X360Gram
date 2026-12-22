@@ -184,6 +184,8 @@ sealed class MessageItem
     public int Views { get; set; }
     public PollData? Poll { get; set; }
     public List<List<InlineButtonItem>>? InlineButtons { get; set; }
+    public int RepliesCount { get; set; }
+    public bool HasComments { get; set; }
 }
 
 enum InlineButtonKind

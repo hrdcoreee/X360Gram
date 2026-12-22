@@ -401,7 +401,11 @@ sealed partial class MainView : UserControl
                         : "Слушать",
                 MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => "Смотреть",
                 MediaKind.Poll => sel.Poll is { IsClosed: false } ? "Голосовать" : "",
-                _ => sel.InlineButtons is { Count: > 0 } ? "Кнопки" : (activeChatCanSend ? "Ответить" : ""),
+                _ => sel.InlineButtons is { Count: > 0 }
+                    ? "Кнопки"
+                    : (activeChatIsChannel && !activeChatCanSend && (sel.HasComments || sel.RepliesCount > 0)
+                        ? "Комментарии"
+                        : (activeChatCanSend ? "Ответить" : "")),
             };
         }
 
@@ -1145,6 +1149,80 @@ sealed partial class MainView : UserControl
     void OnServiceSyncStateChanged(SyncPhase phase)
     {
         Dispatcher.UIThread.Post(UpdateStatusBadge);
+    }
+
+    async Task OpenCommentsModalAsync(MessageItem postMsg)
+    {
+        long channelId = activeChatId;
+        if (channelId == 0)
+            return;
+
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = "Комментарии к посту";
+        actionModalSubtitle.Text = "Загрузка...";
+        actionOverlay.IsVisible = true;
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+
+        var (discChatId, discRootMsgId, comments) = await service.GetPostCommentsAsync(channelId, (int)postMsg.Id, limit: 30);
+        if (!actionOverlay.IsVisible || activeChatId != channelId)
+            return;
+
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalSubtitle.Text = comments.Count > 0
+            ? $"Комментариев: {comments.Count}"
+            : "Пока нет комментариев";
+
+        if (discChatId != 0 && discRootMsgId != 0 && service.CanSendMessages(discChatId))
+        {
+            actionEntries.Add(new MenuRowEntry("Написать комментарий", true, () =>
+            {
+                CloseActionModal();
+                _ = PromptTextAsync(
+                    "Комментарий к посту",
+                    "Введите текст комментария",
+                    "",
+                    async text =>
+                    {
+                        if (string.IsNullOrWhiteSpace(text))
+                            return;
+                        MessageItem? sent = await service.SendMessageAsync(discChatId, text, replyToMsgId: discRootMsgId);
+                        if (sent is not null)
+                        {
+                            postMsg.RepliesCount++;
+                            RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                            ShowToast("X360Gram", "Комментарий отправлен");
+                            await OpenCommentsModalAsync(postMsg);
+                        }
+                        else
+                        {
+                            ShowToast("Ошибка", service.LastError);
+                        }
+                    });
+                return Task.CompletedTask;
+            }));
+        }
+
+        foreach (MessageItem cm in comments)
+        {
+            string body = !string.IsNullOrWhiteSpace(cm.Text) ? cm.Text.Replace('\n', ' ') : cm.MediaBadge;
+            if (body.Length > 100)
+                body = body[..100] + "...";
+            string sender = string.IsNullOrWhiteSpace(cm.Sender) ? "Участник" : cm.Sender;
+            actionEntries.Add(new MenuRowEntry($"{sender}: {body}", () => cm.Time, () => Task.CompletedTask));
+        }
+
+        actionEntries.Add(new MenuRowEntry("Закрыть", false, () =>
+        {
+            CloseActionModal();
+            return Task.CompletedTask;
+        }));
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionModalScroll.ScrollToTop();
     }
 
     Control BuildInlineButtonsPreview(List<List<InlineButtonItem>> rows)
@@ -2164,6 +2242,19 @@ sealed partial class MainView : UserControl
         string preview = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : msg.MediaBadge;
         actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Sender) ? preview : $"{msg.Sender}: {preview}";
 
+        if (activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
+        {
+            string commentsLabel = msg.RepliesCount > 0
+                ? $"Комментарии ({TelegramService.FormatCompactCount(msg.RepliesCount)})"
+                : "Комментарии";
+            actionEntries.Add(new MenuRowEntry(commentsLabel, !activeChatCanSend, () =>
+            {
+                CloseActionModal();
+                _ = OpenCommentsModalAsync(msg);
+                return Task.CompletedTask;
+            }));
+        }
+
         if (msg.InlineButtons is { Count: > 0 })
         {
             actionEntries.Add(new MenuRowEntry("Кнопки сообщения", true, () =>
@@ -2991,6 +3082,27 @@ sealed partial class MainView : UserControl
         if (msg.InlineButtons is { Count: > 0 } inlineRows)
             content.Children.Add(BuildInlineButtonsPreview(inlineRows));
 
+        if (activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
+        {
+            string cText = msg.RepliesCount > 0
+                ? $"Комментарии ({TelegramService.FormatCompactCount(msg.RepliesCount)})  ·  A"
+                : "Комментарии  ·  A";
+            content.Children.Add(new Border
+            {
+                BorderBrush = p.BorderSubtle,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(0, 5, 0, 0),
+                Margin = new Thickness(0, 4, 0, 0),
+                Child = new TextBlock
+                {
+                    Text = cText,
+                    FontSize = AppTheme.Fs(12),
+                    FontWeight = FontWeight.SemiBold,
+                    Foreground = p.Accent,
+                },
+            });
+        }
+
         CornerRadius radius = msg.IsOutgoing
             ? new CornerRadius(12, grouped ? 4 : 12, 4, 12)
             : new CornerRadius(grouped ? 4 : 12, 12, 12, 4);
@@ -3497,6 +3609,8 @@ sealed partial class MainView : UserControl
             default:
                 if (msg.InlineButtons is { Count: > 0 })
                     OpenInlineButtonsModal(msg);
+                else if (activeChatIsChannel && !activeChatCanSend && (msg.HasComments || msg.RepliesCount > 0))
+                    _ = OpenCommentsModalAsync(msg);
                 else if (activeChatCanSend)
                     OpenComposer(replyTo: msg);
                 break;

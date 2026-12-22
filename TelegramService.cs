@@ -1750,6 +1750,12 @@ sealed class TelegramService : IDisposable
         if (m.media is not null)
             PopulateMediaInfo(m.media, item);
 
+        if (m.replies is MessageReplies mr)
+        {
+            item.RepliesCount = mr.replies;
+            item.HasComments = mr.flags.HasFlag(MessageReplies.Flags.comments);
+        }
+
         if (m.reply_markup is ReplyInlineMarkup rim && rim.rows is { Length: > 0 })
         {
             var rows = new List<List<InlineButtonItem>>();
@@ -1960,6 +1966,72 @@ sealed class TelegramService : IDisposable
         }
 
         return data;
+    }
+
+    public async Task<(long DiscussionChatId, int DiscussionRootMsgId, List<MessageItem> Comments)> GetPostCommentsAsync(
+        long channelId,
+        int postMsgId,
+        int limit = 30,
+        CancellationToken ct = default)
+    {
+        var comments = new List<MessageItem>();
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(channelId, out InputPeer? peer))
+            return (0, 0, comments);
+
+        long discussionChatId = 0;
+        int discussionRootMsgId = 0;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_DiscussionMessage disc = await client.Messages_GetDiscussionMessage(peer, postMsgId)
+                .ConfigureAwait(false);
+            IngestUsersAndChats(disc.users, disc.chats);
+
+            if (disc.messages is { Length: > 0 } && disc.messages[0] is Message rootMsg && rootMsg.Peer is not null)
+            {
+                discussionChatId = rootMsg.Peer.ID;
+                discussionRootMsgId = rootMsg.ID;
+                IPeerInfo? info = disc.UserOrChat(rootMsg.Peer);
+                if (info is not null)
+                {
+                    peersById[discussionChatId] = info.ToInputPeer();
+                    peerInfosById[discussionChatId] = info;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+        }
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_MessagesBase rep = await client.Messages_GetReplies(peer, postMsgId, limit: limit)
+                .ConfigureAwait(false);
+            IngestMessagesResult(rep);
+
+            var pageLookup = new Dictionary<int, Message>();
+            foreach (MessageBase mb in rep.Messages)
+            {
+                if (mb is Message msg)
+                    pageLookup[msg.ID] = msg;
+            }
+
+            foreach (MessageBase mb in rep.Messages.Reverse())
+            {
+                if (mb is Message m)
+                    comments.Add(MapMessage(m, pageLookup, discussionChatId != 0 ? discussionChatId : channelId));
+            }
+        }
+        catch (Exception ex)
+        {
+            if (string.IsNullOrEmpty(LastError))
+                LastError = ex.Message;
+        }
+
+        return (discussionChatId, discussionRootMsgId, comments);
     }
 
     public async Task<(bool Ok, string Message, bool IsAlert)> ClickInlineCallbackAsync(long chatId, int messageId, byte[] data)
