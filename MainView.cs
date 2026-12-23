@@ -127,6 +127,20 @@ sealed partial class MainView : UserControl
         public bool IsFromDiskOnly { get; set; }
     }
 
+    sealed class CommentThreadContext
+    {
+        public required long ChannelId { get; init; }
+        public required ChatItem ChannelChat { get; init; }
+        public required MessageItem PostMessage { get; init; }
+        public required long ReturnPostMessageId { get; init; }
+        public long DiscussionChatId { get; set; }
+        public int DiscussionRootMsgId { get; set; }
+        public int TotalCount { get; set; }
+    }
+
+    CommentThreadContext? activeCommentThread;
+    bool IsInCommentThread => activeCommentThread is not null;
+
     readonly TelegramService service = new();
     readonly List<ChatItem> allChats = new();
     readonly List<ChatItem> chats = new();
@@ -472,10 +486,10 @@ sealed partial class MainView : UserControl
             parts.Add($"A {aAction}");
         parts.Add(Loc.T("Y Действия", "Y Actions"));
         if (activeChatCanSend)
-            parts.Add(Loc.T("START Написать", "START Write"));
+            parts.Add(IsInCommentThread ? Loc.T("START Комментировать", "START Comment") : Loc.T("START Написать", "START Write"));
         else if (showStartComments)
             parts.Add(Loc.T("START Комментарии", "START Comments"));
-        parts.Add(Loc.T("B К чатам", "B Chats"));
+        parts.Add(IsInCommentThread ? Loc.T("B К каналу", "B Back to channel") : Loc.T("B К чатам", "B Chats"));
         parts.Add(Loc.T("X Настройки", "X Settings"));
         footerLegend.Text = string.Join("   ", parts);
     }
@@ -1184,6 +1198,8 @@ sealed partial class MainView : UserControl
         activeChatIsChannel = false;
         activeChatCanSend = false;
         activePinnedMessageId = 0;
+        activeCommentThread = null;
+        pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
         composeBar.IsVisible = false;
         selectedMessageIndex = -1;
         searchQuery = "";
@@ -1255,6 +1271,13 @@ sealed partial class MainView : UserControl
         else
         {
             RenderFoldersBar(forceRebuild: true);
+            if (IsInCommentThread && activeCommentThread is { } thread)
+            {
+                chatHeaderTitle.Text = Loc.T("Комментарии", "Comments");
+                baseChatSubtitle = FormatCommentsHeaderSubtitle(thread.ChannelChat.Title, thread.TotalCount);
+                chatHeaderSubtitle.Text = baseChatSubtitle;
+                pinnedBarLabel.Text = thread.ChannelChat.Title;
+            }
             if (loadedMessages.Count > 0)
                 RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
         }
@@ -1433,79 +1456,262 @@ sealed partial class MainView : UserControl
         Dispatcher.UIThread.Post(UpdateStatusBadge);
     }
 
-    async Task OpenCommentsModalAsync(MessageItem postMsg)
+    static string FormatCommentsHeaderSubtitle(string channelTitle, int count) =>
+        count > 0
+            ? Loc.T($"{channelTitle} · {TelegramService.FormatCompactCount(count)} коммент.", $"{channelTitle} · {TelegramService.FormatCompactCount(count)} comments")
+            : channelTitle;
+
+    async Task OpenCommentsThreadAsync(MessageItem postMsg)
     {
-        long channelId = activeChatId;
-        if (channelId == 0)
+        if (activeChatId == 0)
             return;
 
-        actionEntries.Clear();
-        selectedActionIndex = 0;
-        actionModalTitle.Text = Loc.T("Комментарии к посту", "Post comments");
-        actionModalSubtitle.Text = Loc.T("Загрузка...", "Loading...");
-        actionOverlay.IsVisible = true;
-        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
-        UpdateFooterLegend();
-        FocusHelper.Focus(this);
-
-        var (discChatId, discRootMsgId, comments) = await service.GetPostCommentsAsync(channelId, (int)postMsg.Id, limit: 30);
-        if (!actionOverlay.IsVisible || activeChatId != channelId)
-            return;
-
-        actionEntries.Clear();
-        selectedActionIndex = 0;
-        actionModalSubtitle.Text = comments.Count > 0
-            ? Loc.T($"Комментариев: {comments.Count}", $"Comments: {comments.Count}")
-            : Loc.T("Пока нет комментариев", "No comments yet");
-
-        if (discChatId != 0 && discRootMsgId != 0 && service.CanSendMessages(discChatId))
+        ChatItem? channelChat = null;
+        for (int i = 0; i < chats.Count; i++)
         {
-            actionEntries.Add(new MenuRowEntry(Loc.T("Написать комментарий", "Write a comment"), true, () =>
+            if (chats[i].Id == activeChatId)
             {
-                CloseActionModal();
-                _ = PromptTextAsync(
-                    Loc.T("Комментарий к посту", "Comment on post"),
-                    Loc.T("Введите текст комментария", "Enter comment text"),
-                    "",
-                    async text =>
+                channelChat = chats[i];
+                break;
+            }
+        }
+        if (channelChat is null)
+        {
+            for (int i = 0; i < allChats.Count; i++)
+            {
+                if (allChats[i].Id == activeChatId)
+                {
+                    channelChat = allChats[i];
+                    break;
+                }
+            }
+        }
+        if (channelChat is null)
+            return;
+
+        if (!IsInCommentThread)
+            SyncActiveChatToCache();
+
+        var thread = new CommentThreadContext
+        {
+            ChannelId = channelChat.Id,
+            ChannelChat = channelChat,
+            PostMessage = postMsg,
+            ReturnPostMessageId = postMsg.Id,
+            TotalCount = postMsg.RepliesCount,
+        };
+        activeCommentThread = thread;
+        int reqSeq = ++chatOpenRequestSeq;
+
+        chatHeaderTitle.Text = Loc.T("Комментарии", "Comments");
+        baseChatSubtitle = FormatCommentsHeaderSubtitle(channelChat.Title, postMsg.RepliesCount);
+        chatHeaderSubtitle.Text = baseChatSubtitle;
+        chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
+        ApplyHeaderAvatar(channelChat);
+
+        pinnedBarLabel.Text = channelChat.Title;
+        string postSnippet = !string.IsNullOrWhiteSpace(postMsg.Text)
+            ? postMsg.Text.Replace('\n', ' ')
+            : (!string.IsNullOrWhiteSpace(postMsg.MediaBadge) ? postMsg.MediaBadge : Loc.T("Пост канала", "Channel post"));
+        pinnedBarText.Text = postSnippet;
+        pinnedBar.IsVisible = true;
+        activePinnedMessageId = 0;
+
+        activeChatIsGroup = true;
+        activeChatIsChannel = false;
+        activeChatCanSend = false;
+        composeBar.IsVisible = false;
+        outgoingReadIndicators.Clear();
+        selectedMessageIndex = -1;
+        oldestLoadedMessageId = 0;
+        hasMoreHistory = false;
+        isLoadingOlderMessages = false;
+        typingTimer.Stop();
+
+        ResetPhotoState();
+        photoLoadCts = new CancellationTokenSource();
+
+        loadedMessages.Clear();
+        loadingOlderBanner.IsVisible = false;
+        messagesPanel.Children.Clear();
+        messagesPanel.Children.Add(loadingOlderBanner);
+        messagesPanel.Children.Add(new TextBlock
+        {
+            Text = Loc.T("Загрузка комментариев...", "Loading comments..."),
+            FontSize = AppTheme.Fs(15),
+            Foreground = AppTheme.Current.TextMuted,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 24, 0, 0),
+        });
+        messagesScroll.ScrollToBottom();
+        SetFocusOnMessages(true);
+
+        var (discChatId, discRootMsgId, totalCount, comments) = await service.GetPostCommentsAsync(channelChat.Id, (int)postMsg.Id, limit: HistoryPageSize);
+        if (reqSeq != chatOpenRequestSeq || !ReferenceEquals(activeCommentThread, thread))
+            return;
+
+        thread.DiscussionChatId = discChatId;
+        thread.DiscussionRootMsgId = discRootMsgId;
+        thread.TotalCount = Math.Max(totalCount, comments.Count);
+
+        activeChatId = discChatId != 0 ? discChatId : channelChat.Id;
+        activeChatCanSend = discChatId != 0 && discRootMsgId != 0 && service.CanSendMessages(discChatId);
+        composeBar.IsVisible = activeChatCanSend;
+
+        baseChatSubtitle = FormatCommentsHeaderSubtitle(channelChat.Title, thread.TotalCount);
+        chatHeaderSubtitle.Text = baseChatSubtitle;
+
+        if (comments.Count > 0)
+        {
+            loadedMessages.AddRange(comments);
+            selectedMessageIndex = loadedMessages.Count - 1;
+            oldestLoadedMessageId = (int)comments[0].Id;
+            hasMoreHistory = comments.Count >= HistoryPageSize;
+            RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
+        }
+        else
+        {
+            messagesPanel.Children.Clear();
+            messagesPanel.Children.Add(loadingOlderBanner);
+            var emptyStack = new StackPanel
+            {
+                Spacing = 8,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 32, 0, 0),
+            };
+            emptyStack.Children.Add(new TextBlock
+            {
+                Text = Loc.T("Пока нет комментариев", "No comments yet"),
+                FontSize = AppTheme.Fs(16),
+                FontWeight = FontWeight.SemiBold,
+                Foreground = AppTheme.Current.TextMuted,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            });
+            if (activeChatCanSend)
+            {
+                emptyStack.Children.Add(new TextBlock
+                {
+                    Text = Loc.T("Нажмите START, чтобы написать первый комментарий", "Press START to write the first comment"),
+                    FontSize = AppTheme.Fs(14),
+                    Foreground = AppTheme.Current.TextMuted,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                });
+            }
+            messagesPanel.Children.Add(emptyStack);
+        }
+
+        UpdateFooterLegend();
+    }
+
+    void CloseCommentThread()
+    {
+        if (activeCommentThread is not { } thread)
+            return;
+
+        activeCommentThread = null;
+        pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
+        ++chatOpenRequestSeq;
+
+        ChatItem channelChat = thread.ChannelChat;
+        activeChatId = thread.ChannelId;
+        activeChatIsGroup = channelChat.IsGroup;
+        activeChatIsChannel = channelChat.IsChannel;
+        activeChatCanSend = channelChat.CanSendMessages;
+        composeBar.IsVisible = activeChatCanSend;
+        outgoingReadIndicators.Clear();
+        baseChatSubtitle = channelChat.Subtitle;
+        chatHeaderTitle.Text = channelChat.Title;
+        chatHeaderSubtitle.Text = channelChat.Subtitle;
+        chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
+        ApplyHeaderAvatar(channelChat);
+        ResetPhotoState();
+        photoLoadCts = new CancellationTokenSource();
+        typingTimer.Stop();
+        isLoadingOlderMessages = false;
+        loadingOlderBanner.IsVisible = false;
+
+        if (chatCache.TryGetValue(thread.ChannelId, out CachedChatState? cached) && cached.Messages.Count > 0)
+        {
+            loadedMessages.Clear();
+            loadedMessages.AddRange(cached.Messages);
+            oldestLoadedMessageId = cached.OldestLoadedMessageId;
+            hasMoreHistory = cached.HasMoreHistory;
+            ApplyPinnedBarState(cached.PinnedMessageId, cached.PinnedText);
+
+            int postIdx = FindLoadedMessageIndexById(thread.ReturnPostMessageId);
+            selectedMessageIndex = postIdx >= 0 ? postIdx : loadedMessages.Count - 1;
+            RebuildMessageViews(preserveScroll: false, scrollToBottom: false);
+            if (selectedMessageIndex >= 0 && selectedMessageIndex < messageBubbleBorders.Count)
+                messagesScroll.EnsureChildVisible(messageBubbleBorders[selectedMessageIndex], padding: 48);
+
+            SetFocusOnMessages(true);
+            UpdateFooterLegend();
+        }
+        else
+        {
+            int chatIdx = chats.FindIndex(c => c.Id == thread.ChannelId);
+            if (chatIdx >= 0)
+            {
+                chatListGrid.SelectedIndex = chatIdx;
+                selectedChatIndex = chatIdx;
+            }
+            _ = OpenSelectedChatAsync();
+        }
+    }
+
+    async Task SendCommentAndRefreshAsync(CommentThreadContext thread, string text, MessageItem? replyTo)
+    {
+        statusText.Text = Loc.T("Отправка...", "Sending...");
+        int replyId = replyTo is not null ? (int)replyTo.Id : thread.DiscussionRootMsgId;
+        MessageItem? sent = await service.SendMessageAsync(thread.DiscussionChatId, text, replyId);
+        if (sent is not null)
+        {
+            if (replyTo is not null)
+            {
+                sent.ReplySender = replyTo.Sender;
+                sent.ReplySnippet = !string.IsNullOrWhiteSpace(replyTo.Text) ? replyTo.Text.Replace('\n', ' ') : replyTo.MediaBadge;
+            }
+            else
+            {
+                sent.ReplyToMsgId = 0;
+            }
+
+            thread.PostMessage.RepliesCount++;
+            thread.TotalCount++;
+
+            if (ReferenceEquals(activeCommentThread, thread))
+            {
+                baseChatSubtitle = FormatCommentsHeaderSubtitle(thread.ChannelChat.Title, thread.TotalCount);
+                chatHeaderSubtitle.Text = baseChatSubtitle;
+
+                if (!loadedMessages.Any(m => m.Id == sent.Id))
+                {
+                    if (loadedMessages.Count == 0)
                     {
-                        if (string.IsNullOrWhiteSpace(text))
-                            return;
-                        MessageItem? sent = await service.SendMessageAsync(discChatId, text, replyToMsgId: discRootMsgId);
-                        if (sent is not null)
-                        {
-                            postMsg.RepliesCount++;
-                            SyncActiveChatToCache();
-                            RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
-                            ShowToast("X360Gram", Loc.T("Комментарий отправлен", "Comment sent"));
-                            await OpenCommentsModalAsync(postMsg);
-                        }
-                        else
-                        {
-                            ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
-                        }
-                    });
-                return Task.CompletedTask;
-            }));
+                        loadedMessages.Add(sent);
+                        selectedMessageIndex = 0;
+                        RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
+                    }
+                    else
+                    {
+                        loadedMessages.Add(sent);
+                        selectedMessageIndex = loadedMessages.Count - 1;
+                        AppendSingleMessage(sent, scrollToBottom: true);
+                    }
+                }
+            }
+
+            UpdateStatusBadge();
+            UpdateFooterLegend();
         }
-
-        foreach (MessageItem cm in comments)
+        else
         {
-            string body = !string.IsNullOrWhiteSpace(cm.Text) ? cm.Text.Replace('\n', ' ') : cm.MediaBadge;
-            if (body.Length > 100)
-                body = body[..100] + "...";
-            string sender = string.IsNullOrWhiteSpace(cm.Sender) ? Loc.T("Участник", "Member") : cm.Sender;
-            actionEntries.Add(new MenuRowEntry($"{sender}: {body}", () => cm.Time, () => Task.CompletedTask));
+            string err = string.IsNullOrWhiteSpace(service.LastError)
+                ? Loc.T("Не удалось отправить комментарий", "Failed to send comment")
+                : service.LastError;
+            statusText.Text = err;
+            ShowToast(Loc.T("Ошибка", "Error"), err);
         }
-
-        actionEntries.Add(new MenuRowEntry(Loc.T("Закрыть", "Close"), false, () =>
-        {
-            CloseActionModal();
-            return Task.CompletedTask;
-        }));
-
-        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
-        actionModalScroll.ScrollToTop();
     }
 
     Control BuildInlineButtonsPreview(List<List<InlineButtonItem>> rows)
@@ -2433,6 +2639,8 @@ sealed partial class MainView : UserControl
 
         if (focusOnMessages && activeChatId != 0)
         {
+            if (IsInCommentThread)
+                return;
             _ = PromptTextAsync(
                 Loc.T("Поиск в чате", "Search in chat"),
                 Loc.T("Введите слово или фразу для поиска по сообщениям", "Enter a word or phrase to search messages"),
@@ -2552,6 +2760,12 @@ sealed partial class MainView : UserControl
             HighlightSelectedMessage();
             if (existingIdx < messageBubbleBorders.Count)
                 messagesScroll.EnsureChildVisible(messageBubbleBorders[existingIdx], padding: 48);
+            return;
+        }
+
+        if (IsInCommentThread)
+        {
+            ShowToast(Loc.T("Переход", "Jump"), Loc.T("Сообщение не найдено", "Message not found"));
             return;
         }
 
@@ -2822,7 +3036,7 @@ sealed partial class MainView : UserControl
             actionEntries.Add(new MenuRowEntry(commentsLabel, !activeChatCanSend, () =>
             {
                 CloseActionModal();
-                _ = OpenCommentsModalAsync(msg);
+                _ = OpenCommentsThreadAsync(msg);
                 return Task.CompletedTask;
             }));
         }
@@ -2936,7 +3150,7 @@ sealed partial class MainView : UserControl
         actionEntries.Add(new MenuRowEntry(Loc.T("Инфо о чате", "Chat info"), false, () =>
         {
             CloseActionModal();
-            _ = OpenPeerProfileAsync(activeChatId);
+            _ = OpenPeerProfileAsync(activeCommentThread?.ChannelId ?? activeChatId);
             return Task.CompletedTask;
         }));
 
@@ -3283,7 +3497,7 @@ sealed partial class MainView : UserControl
 
     void SyncActiveChatToCache(bool persistToDisk = false)
     {
-        if (activeChatId == 0 || loadedMessages.Count == 0)
+        if (IsInCommentThread || activeChatId == 0 || loadedMessages.Count == 0)
             return;
 
         string pinnedText = pinnedBar.IsVisible ? pinnedBarText.Text ?? "" : "";
@@ -3405,7 +3619,7 @@ sealed partial class MainView : UserControl
         selectedChatIndex = idx;
         ChatItem chat = chats[idx];
 
-        if (!forceRefresh && activeChatId == chat.Id && loadedMessages.Count > 0)
+        if (!IsInCommentThread && !forceRefresh && activeChatId == chat.Id && loadedMessages.Count > 0)
         {
             if (service.State == LoginState.Connected && chatCache.TryGetValue(chat.Id, out CachedChatState? sameCached))
             {
@@ -3418,7 +3632,15 @@ sealed partial class MainView : UserControl
             return;
         }
 
-        SyncActiveChatToCache();
+        if (IsInCommentThread)
+        {
+            activeCommentThread = null;
+            pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
+        }
+        else
+        {
+            SyncActiveChatToCache();
+        }
         int reqSeq = ++chatOpenRequestSeq;
 
         activeChatId = chat.Id;
@@ -3664,10 +3886,13 @@ sealed partial class MainView : UserControl
         loadingOlderBanner.IsVisible = true;
 
         int fetchOffsetId = oldestLoadedMessageId;
-        List<MessageItem> older = await service.GetMessagesAsync(chatId, offsetId: fetchOffsetId, limit: HistoryPageSize);
+        CommentThreadContext? thread = activeCommentThread;
+        List<MessageItem> older = thread is not null
+            ? await service.GetPostCommentsPageAsync(thread.ChannelId, (int)thread.PostMessage.Id, thread.DiscussionChatId, thread.DiscussionRootMsgId, fetchOffsetId, HistoryPageSize)
+            : await service.GetMessagesAsync(chatId, offsetId: fetchOffsetId, limit: HistoryPageSize);
 
         loadingOlderBanner.IsVisible = false;
-        if (activeChatId != chatId)
+        if (activeChatId != chatId || !ReferenceEquals(activeCommentThread, thread))
         {
             isLoadingOlderMessages = false;
             return;
@@ -4556,7 +4781,7 @@ sealed partial class MainView : UserControl
                 if (msg.InlineButtons is { Count: > 0 })
                     OpenInlineButtonsModal(msg);
                 else if (activeChatIsChannel && !activeChatCanSend && (msg.HasComments || msg.RepliesCount > 0))
-                    _ = OpenCommentsModalAsync(msg);
+                    _ = OpenCommentsThreadAsync(msg);
                 else if (activeChatCanSend)
                     OpenComposer(replyTo: msg);
                 break;
@@ -5113,7 +5338,44 @@ sealed partial class MainView : UserControl
                 }
             }
 
-            if (chatId == activeChatId)
+            if (IsInCommentThread && activeCommentThread is { } thread)
+            {
+                if (chatId == thread.DiscussionChatId
+                    && thread.DiscussionRootMsgId != 0
+                    && (item.ReplyToMsgId == thread.DiscussionRootMsgId || loadedMessages.Any(m => m.Id == item.ReplyToMsgId)))
+                {
+                    if (!loadedMessages.Any(m => m.Id == item.Id))
+                    {
+                        if (item.ReplyToMsgId == thread.DiscussionRootMsgId)
+                        {
+                            item.ReplyToMsgId = 0;
+                            item.ReplySender = "";
+                            item.ReplySnippet = "";
+                        }
+                        thread.PostMessage.RepliesCount++;
+                        thread.TotalCount++;
+                        baseChatSubtitle = FormatCommentsHeaderSubtitle(thread.ChannelChat.Title, thread.TotalCount);
+                        chatHeaderSubtitle.Text = baseChatSubtitle;
+
+                        bool wasAtBottom = selectedMessageIndex >= loadedMessages.Count - 1;
+                        if (loadedMessages.Count == 0)
+                        {
+                            loadedMessages.Add(item);
+                            selectedMessageIndex = 0;
+                            RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
+                        }
+                        else
+                        {
+                            loadedMessages.Add(item);
+                            if (wasAtBottom)
+                                selectedMessageIndex = loadedMessages.Count - 1;
+                            AppendSingleMessage(item, scrollToBottom: wasAtBottom);
+                        }
+                        UpdateFooterLegend();
+                    }
+                }
+            }
+            else if (chatId == activeChatId)
             {
                 bool exists = false;
                 for (int i = loadedMessages.Count - 1; i >= 0; i--)
@@ -5541,6 +5803,27 @@ sealed partial class MainView : UserControl
     {
         if (!activeChatCanSend || service.State != LoginState.Connected || activeChatId == 0)
             return;
+
+        if (IsInCommentThread && activeCommentThread is { DiscussionChatId: > 0, DiscussionRootMsgId: > 0 } thread)
+        {
+            string cTitle = replyTo is not null
+                ? Loc.T($"Ответ ({replyTo.Sender})", $"Reply ({replyTo.Sender})")
+                : Loc.T("Комментарий", "Comment");
+            string cDesc = replyTo is not null && !string.IsNullOrWhiteSpace(replyTo.Text)
+                ? Loc.T($"На: {replyTo.Text[..Math.Min(48, replyTo.Text.Length)]}", $"To: {replyTo.Text[..Math.Min(48, replyTo.Text.Length)]}")
+                : Loc.T("Введите текст комментария", "Enter comment text");
+
+            _ = PromptTextAsync(
+                cTitle,
+                cDesc,
+                "",
+                text =>
+                {
+                    if (!string.IsNullOrWhiteSpace(text))
+                        _ = SendCommentAndRefreshAsync(thread, text, replyTo);
+                });
+            return;
+        }
 
         ChatItem? chat = chats.FirstOrDefault(c => c.Id == activeChatId);
         if (chat is null || !chat.CanSendMessages)
@@ -5985,7 +6268,7 @@ sealed partial class MainView : UserControl
 
             case GamePadButton.RightStick:
                 if (focusOnMessages && activeChatId != 0)
-                    _ = OpenPeerProfileAsync(activeChatId);
+                    _ = OpenPeerProfileAsync(activeCommentThread?.ChannelId ?? activeChatId);
                 else
                     OpenPhotoViewer();
                 e.Handled = true;
@@ -6014,7 +6297,7 @@ sealed partial class MainView : UserControl
                 {
                     MessageItem sel = loadedMessages[selectedMessageIndex];
                     if (sel.HasComments || sel.RepliesCount > 0)
-                        _ = OpenCommentsModalAsync(sel);
+                        _ = OpenCommentsThreadAsync(sel);
                 }
                 e.Handled = true;
                 break;
@@ -6022,7 +6305,10 @@ sealed partial class MainView : UserControl
             case GamePadButton.B:
                 if (focusOnMessages)
                 {
-                    SetFocusOnMessages(false);
+                    if (IsInCommentThread)
+                        CloseCommentThread();
+                    else
+                        SetFocusOnMessages(false);
                     e.Handled = true;
                 }
                 else if (!string.IsNullOrEmpty(searchQuery))

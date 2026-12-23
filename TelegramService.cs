@@ -2322,7 +2322,7 @@ sealed class TelegramService : IDisposable
         return data;
     }
 
-    public async Task<(long DiscussionChatId, int DiscussionRootMsgId, List<MessageItem> Comments)> GetPostCommentsAsync(
+    public async Task<(long DiscussionChatId, int DiscussionRootMsgId, int TotalCount, List<MessageItem> Comments)> GetPostCommentsAsync(
         long channelId,
         int postMsgId,
         int limit = 30,
@@ -2330,10 +2330,11 @@ sealed class TelegramService : IDisposable
     {
         var comments = new List<MessageItem>();
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(channelId, out InputPeer? peer))
-            return (0, 0, comments);
+            return (0, 0, 0, comments);
 
         long discussionChatId = 0;
         int discussionRootMsgId = 0;
+        int totalCount = 0;
 
         try
         {
@@ -2365,6 +2366,7 @@ sealed class TelegramService : IDisposable
             Messages_MessagesBase rep = await client.Messages_GetReplies(peer, postMsgId, limit: limit)
                 .ConfigureAwait(false);
             IngestMessagesResult(rep);
+            totalCount = rep.Count;
 
             var pageLookup = new Dictionary<int, Message>();
             foreach (MessageBase mb in rep.Messages)
@@ -2373,10 +2375,20 @@ sealed class TelegramService : IDisposable
                     pageLookup[msg.ID] = msg;
             }
 
+            long fallbackChatId = discussionChatId != 0 ? discussionChatId : channelId;
             foreach (MessageBase mb in rep.Messages.Reverse())
             {
                 if (mb is Message m)
-                    comments.Add(MapMessage(m, pageLookup, discussionChatId != 0 ? discussionChatId : channelId));
+                {
+                    MessageItem mapped = MapMessage(m, pageLookup, fallbackChatId);
+                    if (discussionRootMsgId != 0 && mapped.ReplyToMsgId == discussionRootMsgId)
+                    {
+                        mapped.ReplyToMsgId = 0;
+                        mapped.ReplySender = "";
+                        mapped.ReplySnippet = "";
+                    }
+                    comments.Add(mapped);
+                }
             }
         }
         catch (Exception ex)
@@ -2385,7 +2397,61 @@ sealed class TelegramService : IDisposable
                 LastError = ex.Message;
         }
 
-        return (discussionChatId, discussionRootMsgId, comments);
+        List<MessageItem> collapsed = CollapsePhotoAlbums(comments);
+        if (totalCount <= 0)
+            totalCount = collapsed.Count;
+        return (discussionChatId, discussionRootMsgId, totalCount, collapsed);
+    }
+
+    public async Task<List<MessageItem>> GetPostCommentsPageAsync(
+        long channelId,
+        int postMsgId,
+        long discussionChatId,
+        int discussionRootMsgId,
+        int offsetId,
+        int limit = 25,
+        CancellationToken ct = default)
+    {
+        var comments = new List<MessageItem>();
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(channelId, out InputPeer? peer))
+            return comments;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_MessagesBase rep = await client.Messages_GetReplies(peer, postMsgId, offset_id: offsetId, limit: limit)
+                .ConfigureAwait(false);
+            IngestMessagesResult(rep);
+
+            var pageLookup = new Dictionary<int, Message>();
+            foreach (MessageBase mb in rep.Messages)
+            {
+                if (mb is Message msg)
+                    pageLookup[msg.ID] = msg;
+            }
+
+            long fallbackChatId = discussionChatId != 0 ? discussionChatId : channelId;
+            foreach (MessageBase mb in rep.Messages.Reverse())
+            {
+                if (mb is Message m)
+                {
+                    MessageItem mapped = MapMessage(m, pageLookup, fallbackChatId);
+                    if (discussionRootMsgId != 0 && mapped.ReplyToMsgId == discussionRootMsgId)
+                    {
+                        mapped.ReplyToMsgId = 0;
+                        mapped.ReplySender = "";
+                        mapped.ReplySnippet = "";
+                    }
+                    comments.Add(mapped);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+        }
+
+        return CollapsePhotoAlbums(comments);
     }
 
     public async Task<(bool Ok, string Message, bool IsAlert)> ClickInlineCallbackAsync(long chatId, int messageId, byte[] data)
