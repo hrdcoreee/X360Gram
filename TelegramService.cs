@@ -42,6 +42,7 @@ sealed class TelegramService : IDisposable
     };
 
     static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    static readonly object FileWriteLock = new();
 
     public TelegramConfig Config { get; private set; }
     public LoginState State { get; private set; } = LoginState.NotConfigured;
@@ -207,7 +208,10 @@ sealed class TelegramService : IDisposable
                 Chats = chats,
                 Folders = folders,
             };
-            File.WriteAllText(dialogsCachePath, JsonSerializer.Serialize(snap));
+            lock (FileWriteLock)
+            {
+                WriteFileSafely(dialogsCachePath, JsonSerializer.Serialize(snap), keepBackup: false);
+            }
         }
         catch
         {
@@ -223,23 +227,75 @@ sealed class TelegramService : IDisposable
     }
 
     static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "telegram.json");
+    static string ConfigBackupPath => ConfigPath + ".bak";
 
-    static TelegramConfig LoadConfig()
+    static void WriteFileSafely(string targetPath, string content, bool keepBackup)
+    {
+        string? dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        string tmpPath = targetPath + ".tmp";
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(content);
+        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(flushToDisk: true);
+        }
+
+        if (keepBackup && File.Exists(targetPath))
+        {
+            try
+            {
+                File.Copy(targetPath, targetPath + ".bak", overwrite: true);
+            }
+            catch
+            {
+            }
+        }
+
+        if (File.Exists(targetPath))
+            File.Delete(targetPath);
+        File.Move(tmpPath, targetPath);
+    }
+
+    static TelegramConfig? TryReadConfigFile(string path)
     {
         try
         {
-            if (File.Exists(ConfigPath))
-            {
-                string json = File.ReadAllText(ConfigPath);
-                TelegramConfig? cfg = JsonSerializer.Deserialize<TelegramConfig>(json);
-                if (cfg is not null)
-                    return cfg;
-            }
+            if (!File.Exists(path))
+                return null;
+            string json = File.ReadAllText(path);
+            return JsonSerializer.Deserialize<TelegramConfig>(json);
         }
         catch
         {
-            // Keep empty config.
+            return null;
         }
+    }
+
+    static TelegramConfig LoadConfig()
+    {
+        TelegramConfig? cfg = TryReadConfigFile(ConfigPath);
+        if (cfg is not null)
+            return cfg;
+
+        TelegramConfig? backupCfg = TryReadConfigFile(ConfigBackupPath);
+        if (backupCfg is not null)
+        {
+            try
+            {
+                lock (FileWriteLock)
+                {
+                    WriteFileSafely(ConfigPath, JsonSerializer.Serialize(backupCfg, JsonOptions), keepBackup: false);
+                }
+            }
+            catch
+            {
+            }
+            return backupCfg;
+        }
+
         return new TelegramConfig();
     }
 
@@ -249,7 +305,10 @@ sealed class TelegramService : IDisposable
         UpdateProxyState();
         try
         {
-            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(Config, JsonOptions));
+            lock (FileWriteLock)
+            {
+                WriteFileSafely(ConfigPath, JsonSerializer.Serialize(Config, JsonOptions), keepBackup: true);
+            }
         }
         catch (Exception ex)
         {
