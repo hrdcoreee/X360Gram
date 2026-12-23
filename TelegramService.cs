@@ -35,6 +35,9 @@ sealed class TelegramService : IDisposable
 {
     const long MaxDownloadBytes = 15L * 1024 * 1024;
     const int MaxCachedEntities = 1500;
+    const int MaxCachedMediaHandles = 350;
+    const int MaxDiskCachedChats = 15;
+    const int MaxDiskCachedMessagesPerChat = 25;
 
     static readonly string[] AvatarColors =
     {
@@ -150,12 +153,14 @@ sealed class TelegramService : IDisposable
     readonly ConcurrentDictionary<long, byte> noAvatarPeers = new();
     readonly ConcurrentDictionary<long, int> readOutboxMaxByChat = new();
     readonly ConcurrentDictionary<long, (int Members, int Online)> chatMemberCounts = new();
+    readonly ConcurrentDictionary<long, (int Id, string Preview, DateTime FetchedUtc)> pinnedByChat = new();
     readonly SemaphoreSlim avatarSemaphore = new(1, 1);
     readonly SemaphoreSlim photoSemaphore = new(1, 1);
     readonly SemaphoreSlim docSemaphore = new(1, 1);
     readonly string avatarCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "avatars");
     readonly string photoCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "photos");
     readonly string mediaCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "media");
+    readonly string messagesCacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "messages");
     readonly string dialogsCachePath = Path.Combine(AppContext.BaseDirectory, "cache", "dialogs.json");
 
     void SetSyncState(SyncPhase phase)
@@ -194,23 +199,161 @@ sealed class TelegramService : IDisposable
 
     public void SaveCachedDialogs(List<ChatItem> chats, List<ChatFolder> folders)
     {
+        var snap = new DialogsCacheSnapshot
+        {
+            AccountName = AccountName,
+            AccountUserId = AccountUserId,
+            AccountUsername = AccountUsername,
+            AccountPhone = AccountPhone,
+            Chats = new List<ChatItem>(chats),
+            Folders = new List<ChatFolder>(folders),
+        };
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                string json = JsonSerializer.Serialize(snap);
+                lock (FileWriteLock)
+                {
+                    WriteFileSafely(dialogsCachePath, json, keepBackup: false);
+                }
+            }
+            catch
+            {
+            }
+        });
+    }
+
+    public Task<ChatHistoryCacheSnapshot?> LoadCachedChatMessagesAsync(long chatId)
+    {
+        string path = Path.Combine(messagesCacheDir, $"{chatId}.json");
+        return Task.Run<ChatHistoryCacheSnapshot?>(() =>
+        {
+            try
+            {
+                if (!File.Exists(path))
+                    return null;
+                string json = File.ReadAllText(path);
+                return JsonSerializer.Deserialize<ChatHistoryCacheSnapshot>(json);
+            }
+            catch
+            {
+                return null;
+            }
+        });
+    }
+
+    public void SaveCachedChatMessagesBackground(long chatId, List<MessageItem> messages, int pinnedId, string pinnedText, long topMsgId)
+    {
+        if (chatId == 0 || messages.Count == 0)
+            return;
+
+        int start = Math.Max(0, messages.Count - MaxDiskCachedMessagesPerChat);
+        var cloned = new List<MessageItem>(messages.Count - start);
+        for (int i = start; i < messages.Count; i++)
+            cloned.Add(CloneMessageForDisk(messages[i]));
+
+        var snap = new ChatHistoryCacheSnapshot
+        {
+            ChatId = chatId,
+            PinnedMessageId = pinnedId,
+            PinnedText = pinnedText,
+            LastSyncedTopMsgId = topMsgId,
+            Messages = cloned,
+        };
+        string path = Path.Combine(messagesCacheDir, $"{chatId}.json");
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                string json = JsonSerializer.Serialize(snap);
+                lock (FileWriteLock)
+                {
+                    WriteFileSafely(path, json, keepBackup: false);
+                    PruneMessageDiskCache();
+                }
+            }
+            catch
+            {
+            }
+        });
+    }
+
+    static MessageItem CloneMessageForDisk(MessageItem m, bool includeAlbum = true)
+    {
+        List<MessageItem>? albumCopy = null;
+        if (includeAlbum && m.AlbumItems is { Count: > 0 } album)
+        {
+            albumCopy = new List<MessageItem>(album.Count);
+            for (int i = 0; i < album.Count; i++)
+                albumCopy.Add(CloneMessageForDisk(album[i], includeAlbum: false));
+        }
+
+        return new MessageItem
+        {
+            Id = m.Id,
+            SenderId = m.SenderId,
+            Sender = m.Sender,
+            SenderInitials = m.SenderInitials,
+            SenderAccentHex = m.SenderAccentHex,
+            SenderHasPhoto = m.SenderHasPhoto,
+            SenderPhotoId = m.SenderPhotoId,
+            Text = m.Text,
+            Time = m.Time,
+            LocalDate = m.LocalDate,
+            IsOutgoing = m.IsOutgoing,
+            IsRead = m.IsRead,
+            ReplyToMsgId = m.ReplyToMsgId,
+            ReplySender = m.ReplySender,
+            ReplySnippet = m.ReplySnippet,
+            MediaKind = m.MediaKind,
+            MediaBadge = m.MediaBadge,
+            HasPhotoMedia = m.HasPhotoMedia,
+            PhotoMediaId = m.PhotoMediaId,
+            PhotoWidth = m.PhotoWidth,
+            PhotoHeight = m.PhotoHeight,
+            DocumentId = m.DocumentId,
+            DocumentMime = m.DocumentMime,
+            DocumentFileName = m.DocumentFileName,
+            DocumentSize = m.DocumentSize,
+            MediaDuration = m.MediaDuration,
+            Waveform = m.Waveform,
+            HasDocumentThumb = m.HasDocumentThumb,
+            GroupedId = m.GroupedId,
+            AlbumItems = albumCopy,
+            ForwardedFrom = m.ForwardedFrom,
+            IsEdited = m.IsEdited,
+            Views = m.Views,
+            Poll = m.Poll,
+            InlineButtons = m.InlineButtons,
+            RepliesCount = m.RepliesCount,
+            HasComments = m.HasComments,
+            Reactions = m.Reactions,
+        };
+    }
+
+    void PruneMessageDiskCache()
+    {
         try
         {
-            string? dir = Path.GetDirectoryName(dialogsCachePath);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
-            var snap = new DialogsCacheSnapshot
+            if (!Directory.Exists(messagesCacheDir))
+                return;
+
+            var files = new List<FileInfo>();
+            foreach (string path in Directory.EnumerateFiles(messagesCacheDir, "*.json"))
             {
-                AccountName = AccountName,
-                AccountUserId = AccountUserId,
-                AccountUsername = AccountUsername,
-                AccountPhone = AccountPhone,
-                Chats = chats,
-                Folders = folders,
-            };
-            lock (FileWriteLock)
+                try { files.Add(new FileInfo(path)); } catch { }
+            }
+
+            if (files.Count <= MaxDiskCachedChats)
+                return;
+
+            files.Sort((a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
+            int toDelete = files.Count - MaxDiskCachedChats;
+            for (int i = 0; i < toDelete; i++)
             {
-                WriteFileSafely(dialogsCachePath, JsonSerializer.Serialize(snap), keepBackup: false);
+                try { files[i].Delete(); } catch { }
             }
         }
         catch
@@ -325,6 +468,27 @@ sealed class TelegramService : IDisposable
         messageDocumentsById.Clear();
     }
 
+    public void TrimChatMediaHandles()
+    {
+        TrimDictionary(messagePhotosById, MaxCachedMediaHandles, 120);
+        TrimDictionary(messageDocumentsById, MaxCachedMediaHandles, 120);
+    }
+
+    static void TrimDictionary<T>(ConcurrentDictionary<long, T> dict, int maxCount, int removeCount)
+    {
+        if (dict.Count <= maxCount)
+            return;
+
+        int removed = 0;
+        foreach (long key in dict.Keys)
+        {
+            if (removed >= removeCount)
+                break;
+            if (dict.TryRemove(key, out _))
+                removed++;
+        }
+    }
+
     void ResetClient()
     {
         if (client is not null)
@@ -343,6 +507,7 @@ sealed class TelegramService : IDisposable
         noAvatarPeers.Clear();
         readOutboxMaxByChat.Clear();
         chatMemberCounts.Clear();
+        pinnedByChat.Clear();
     }
 
     Client CreateClient()
@@ -1002,6 +1167,7 @@ sealed class TelegramService : IDisposable
         ResetClient();
         DeleteSessionFile();
         try { if (File.Exists(dialogsCachePath)) File.Delete(dialogsCachePath); } catch { }
+        ClearDirectoryFiles(messagesCacheDir);
         ClearAccountProfile();
         Config.UserId = 0;
         SaveConfig(Config, resetClient: false);
@@ -1017,6 +1183,7 @@ sealed class TelegramService : IDisposable
         long avatars = MeasureDirSize(avatarCacheDir);
         long photos = MeasureDirSize(photoCacheDir);
         long media = MeasureDirSize(mediaCacheDir);
+        long messages = MeasureDirSize(messagesCacheDir);
         long dialogs = 0;
         try
         {
@@ -1026,7 +1193,7 @@ sealed class TelegramService : IDisposable
         catch
         {
         }
-        return (avatars, photos, media, avatars + photos + media + dialogs);
+        return (avatars, photos, media, avatars + photos + media + messages + dialogs);
     }
 
     static long MeasureDirSize(string dir)
@@ -1050,21 +1217,25 @@ sealed class TelegramService : IDisposable
     public void ClearDiskCache()
     {
         noAvatarPeers.Clear();
+        pinnedByChat.Clear();
         try { if (File.Exists(dialogsCachePath)) File.Delete(dialogsCachePath); } catch { }
-        foreach (string dir in new[] { avatarCacheDir, photoCacheDir, mediaCacheDir })
+        foreach (string dir in new[] { avatarCacheDir, photoCacheDir, mediaCacheDir, messagesCacheDir })
+            ClearDirectoryFiles(dir);
+    }
+
+    static void ClearDirectoryFiles(string dir)
+    {
+        try
         {
-            try
+            if (!Directory.Exists(dir))
+                return;
+            foreach (string file in Directory.EnumerateFiles(dir))
             {
-                if (!Directory.Exists(dir))
-                    continue;
-                foreach (string file in Directory.EnumerateFiles(dir))
-                {
-                    try { File.Delete(file); } catch { }
-                }
+                try { File.Delete(file); } catch { }
             }
-            catch
-            {
-            }
+        }
+        catch
+        {
         }
     }
 
@@ -1327,12 +1498,6 @@ sealed class TelegramService : IDisposable
 
     public async Task<byte[]?> GetAvatarBytesAsync(long peerId, long photoId, CancellationToken ct = default)
     {
-        if (noAvatarPeers.ContainsKey(peerId))
-            return null;
-
-        if (State != LoginState.Connected || client is null || !peerInfosById.TryGetValue(peerId, out IPeerInfo? info))
-            return null;
-
         string? diskPath = photoId != 0
             ? Path.Combine(avatarCacheDir, $"{peerId}_{photoId}.jpg")
             : null;
@@ -1352,6 +1517,12 @@ sealed class TelegramService : IDisposable
             {
             }
         }
+
+        if (noAvatarPeers.ContainsKey(peerId))
+            return null;
+
+        if (State != LoginState.Connected || client is null || !peerInfosById.TryGetValue(peerId, out IPeerInfo? info))
+            return null;
 
         await avatarSemaphore.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -1401,9 +1572,6 @@ sealed class TelegramService : IDisposable
 
     public async Task<byte[]?> DownloadMessagePhotoAsync(long photoId, bool fullSize, CancellationToken ct = default)
     {
-        if (State != LoginState.Connected || client is null || !messagePhotosById.TryGetValue(photoId, out Photo? photo))
-            return null;
-
         string suffix = fullSize ? "full" : "thumb";
         string diskPath = Path.Combine(photoCacheDir, $"{photoId}_{suffix}.jpg");
         try
@@ -1418,6 +1586,9 @@ sealed class TelegramService : IDisposable
         catch
         {
         }
+
+        if (State != LoginState.Connected || client is null || !messagePhotosById.TryGetValue(photoId, out Photo? photo))
+            return null;
 
         PhotoSizeBase? chosenSize = PickPhotoSize(photo, fullSize);
         if (chosenSize is null)
@@ -1458,9 +1629,6 @@ sealed class TelegramService : IDisposable
 
     public async Task<byte[]?> DownloadDocumentThumbAsync(long docId, CancellationToken ct = default)
     {
-        if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
-            return null;
-
         string diskPath = Path.Combine(photoCacheDir, $"doc_{docId}_thumb.bin");
         try
         {
@@ -1474,6 +1642,9 @@ sealed class TelegramService : IDisposable
         catch
         {
         }
+
+        if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
+            return null;
 
         await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -1527,18 +1698,6 @@ sealed class TelegramService : IDisposable
 
     public async Task<string?> DownloadDocumentToFileAsync(long docId, string extension, CancellationToken ct = default)
     {
-        if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
-        {
-            LastError = Loc.T("Медиафайл недоступен.", "Media file unavailable.");
-            return null;
-        }
-
-        if (doc.size > MaxDownloadBytes)
-        {
-            LastError = Loc.T("Файл слишком большой (> 15 МБ).", "File is too large (> 15 MB).");
-            return null;
-        }
-
         string safeExt = extension.TrimStart('.').ToLowerInvariant();
         if (string.IsNullOrWhiteSpace(safeExt))
             safeExt = "bin";
@@ -1551,6 +1710,18 @@ sealed class TelegramService : IDisposable
         }
         catch
         {
+        }
+
+        if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
+        {
+            LastError = Loc.T("Медиафайл недоступен.", "Media file unavailable.");
+            return null;
+        }
+
+        if (doc.size > MaxDownloadBytes)
+        {
+            LastError = Loc.T("Файл слишком большой (> 15 МБ).", "File is too large (> 15 MB).");
+            return null;
         }
 
         await docSemaphore.WaitAsync(ct).ConfigureAwait(false);
@@ -2506,8 +2677,15 @@ sealed class TelegramService : IDisposable
         }
     }
 
-    public async Task<(int Id, string Preview)> GetPinnedMessageAsync(long chatId, CancellationToken ct = default)
+    public async Task<(int Id, string Preview)> GetPinnedMessageAsync(long chatId, bool forceRefresh = false, CancellationToken ct = default)
     {
+        if (!forceRefresh
+            && pinnedByChat.TryGetValue(chatId, out var cached)
+            && (DateTime.UtcNow - cached.FetchedUtc).TotalSeconds < 180)
+        {
+            return (cached.Id, cached.Preview);
+        }
+
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
             return (0, "");
 
@@ -2523,9 +2701,14 @@ sealed class TelegramService : IDisposable
                 foreach (MessageBase mb in res.Messages)
                 {
                     if (mb is Message m)
-                        return (m.ID, TextSanitizer.Clean(BuildPreviewText(m)).Replace('\n', ' '));
+                    {
+                        string preview = TextSanitizer.Clean(BuildPreviewText(m)).Replace('\n', ' ');
+                        pinnedByChat[chatId] = (m.ID, preview, DateTime.UtcNow);
+                        return (m.ID, preview);
+                    }
                 }
             }
+            pinnedByChat[chatId] = (0, "", DateTime.UtcNow);
         }
         catch
         {

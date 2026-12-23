@@ -20,6 +20,7 @@ sealed class ChatTileControl : Border
     public bool IsFocusedState { get; set; }
     public bool IsMuted { get; set; }
     public bool LastMessageIsRead { get; set; }
+    public int AppliedThemeVersion { get; set; } = -1;
     public Border AccentBar { get; }
     public Border AvatarBorder { get; }
     public TextBlock InitialsBlock { get; }
@@ -155,8 +156,9 @@ sealed class ChatTileControl : Border
         Child = rowGrid;
     }
 
-    public void RefreshTheme()
+    public void RefreshTheme(int version)
     {
+        AppliedThemeVersion = version;
         AccentBar.Background = AppTheme.Current.Accent;
         UpdateUnreadBadgeBrush();
         UpdateReadCheckBrush();
@@ -177,12 +179,20 @@ sealed class ChatTileControl : Border
     public void ApplyReadIndicator(ChatItem chat)
     {
         bool show = chat.LastMessageIsOutgoing && !chat.IsChannel && chat.LastMessageId > 0;
-        ReadCheckIcon.IsVisible = show;
         if (!show)
+        {
+            if (ReadCheckIcon.IsVisible)
+                ReadCheckIcon.IsVisible = false;
             return;
+        }
 
-        LastMessageIsRead = chat.ReadOutboxMaxId > 0 && chat.LastMessageId <= chat.ReadOutboxMaxId;
-        ReadCheckIcon.Data = LastMessageIsRead ? DoubleCheckGeometry : SingleCheckGeometry;
+        bool isRead = chat.ReadOutboxMaxId > 0 && chat.LastMessageId <= chat.ReadOutboxMaxId;
+        if (!ReadCheckIcon.IsVisible || LastMessageIsRead != isRead)
+        {
+            ReadCheckIcon.IsVisible = true;
+            LastMessageIsRead = isRead;
+            ReadCheckIcon.Data = isRead ? DoubleCheckGeometry : SingleCheckGeometry;
+        }
         UpdateReadCheckBrush();
     }
 
@@ -196,13 +206,14 @@ sealed class ChatTileControl : Border
 
 sealed class ChatTileTemplate : IReusableTileTemplate
 {
-    readonly Func<long, Bitmap?> getAvatarBitmap;
+    readonly Func<long, ImageBrush?> getAvatarBrush;
     readonly Func<string, string, IBrush> parseBrush;
     readonly List<ChatTileControl> realizedTiles = new();
+    int themeVersion;
 
-    public ChatTileTemplate(Func<long, Bitmap?> getAvatarBitmap, Func<string, string, IBrush> parseBrush)
+    public ChatTileTemplate(Func<long, ImageBrush?> getAvatarBrush, Func<string, string, IBrush> parseBrush)
     {
-        this.getAvatarBitmap = getAvatarBitmap;
+        this.getAvatarBrush = getAvatarBrush;
         this.parseBrush = parseBrush;
     }
 
@@ -254,22 +265,23 @@ sealed class ChatTileTemplate : IReusableTileTemplate
 
     public void ApplyTheme()
     {
+        themeVersion++;
         for (int i = 0; i < realizedTiles.Count; i++)
         {
             ChatTileControl tile = realizedTiles[i];
-            tile.RefreshTheme();
+            tile.RefreshTheme(themeVersion);
             SetSelected(tile, tile.IsSelected, tile.IsFocusedState);
         }
     }
 
-    public void ApplyAvatar(long peerId, Bitmap bitmap)
+    public void ApplyAvatar(long peerId, ImageBrush brush)
     {
         for (int i = 0; i < realizedTiles.Count; i++)
         {
             ChatTileControl tile = realizedTiles[i];
             if (tile.BoundChatId == peerId)
             {
-                tile.AvatarBorder.Background = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
+                tile.AvatarBorder.Background = brush;
                 tile.InitialsBlock.IsVisible = false;
             }
         }
@@ -284,12 +296,20 @@ sealed class ChatTileTemplate : IReusableTileTemplate
             {
                 tile.IsMuted = chat.IsMuted;
                 tile.UpdateUnreadBadgeBrush();
-                tile.TimeBlock.Text = chat.Time;
-                tile.LastMessageBlock.Text = chat.LastMessage;
+                if (tile.TimeBlock.Text != chat.Time)
+                    tile.TimeBlock.Text = chat.Time;
+                if (tile.LastMessageBlock.Text != chat.LastMessage)
+                    tile.LastMessageBlock.Text = chat.LastMessage;
                 tile.ApplyReadIndicator(chat);
-                tile.UnreadBadge.IsVisible = chat.Unread > 0;
-                if (chat.Unread > 0)
-                    tile.UnreadText.Text = FormatUnread(chat.Unread);
+                bool showUnread = chat.Unread > 0;
+                if (tile.UnreadBadge.IsVisible != showUnread)
+                    tile.UnreadBadge.IsVisible = showUnread;
+                if (showUnread)
+                {
+                    string formatted = FormatUnread(chat.Unread);
+                    if (tile.UnreadText.Text != formatted)
+                        tile.UnreadText.Text = formatted;
+                }
             }
         }
     }
@@ -308,33 +328,46 @@ sealed class ChatTileTemplate : IReusableTileTemplate
     {
         tile.BoundChatId = chat.Id;
         tile.IsMuted = chat.IsMuted;
-        tile.RefreshTheme();
-        tile.TitleBlock.Text = chat.Title;
-        tile.TimeBlock.Text = chat.Time;
-        tile.LastMessageBlock.Text = chat.LastMessage;
+        if (tile.AppliedThemeVersion != themeVersion)
+            tile.RefreshTheme(themeVersion);
+        else
+            tile.UpdateUnreadBadgeBrush();
+
+        if (tile.TitleBlock.Text != chat.Title)
+            tile.TitleBlock.Text = chat.Title;
+        if (tile.TimeBlock.Text != chat.Time)
+            tile.TimeBlock.Text = chat.Time;
+        if (tile.LastMessageBlock.Text != chat.LastMessage)
+            tile.LastMessageBlock.Text = chat.LastMessage;
         tile.ApplyReadIndicator(chat);
 
         if (chat.Unread > 0)
         {
-            tile.UnreadBadge.IsVisible = true;
-            tile.UnreadText.Text = FormatUnread(chat.Unread);
+            if (!tile.UnreadBadge.IsVisible)
+                tile.UnreadBadge.IsVisible = true;
+            string formatted = FormatUnread(chat.Unread);
+            if (tile.UnreadText.Text != formatted)
+                tile.UnreadText.Text = formatted;
         }
-        else
+        else if (tile.UnreadBadge.IsVisible)
         {
             tile.UnreadBadge.IsVisible = false;
         }
 
-        Bitmap? bmp = getAvatarBitmap(chat.Id);
-        if (bmp is not null)
+        ImageBrush? brush = getAvatarBrush(chat.Id);
+        if (brush is not null)
         {
-            tile.AvatarBorder.Background = new ImageBrush(bmp) { Stretch = Stretch.UniformToFill };
-            tile.InitialsBlock.IsVisible = false;
+            tile.AvatarBorder.Background = brush;
+            if (tile.InitialsBlock.IsVisible)
+                tile.InitialsBlock.IsVisible = false;
         }
         else
         {
             tile.AvatarBorder.Background = parseBrush(chat.AccentHex, "#2B5278");
-            tile.InitialsBlock.Text = chat.Initials;
-            tile.InitialsBlock.IsVisible = true;
+            if (tile.InitialsBlock.Text != chat.Initials)
+                tile.InitialsBlock.Text = chat.Initials;
+            if (!tile.InitialsBlock.IsVisible)
+                tile.InitialsBlock.IsVisible = true;
         }
     }
 

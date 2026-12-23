@@ -23,8 +23,9 @@ sealed partial class MainView : UserControl
     enum ScreenMode { Auth, Chats, Settings }
     enum AuthStep { ApiKeys, Method, QrCode, Phone, Code, Password2FA }
 
-    const int MaxCachedAvatarBitmaps = 40;
-    const int MaxCachedPhotoBitmaps = 10;
+    const int MaxCachedAvatarBitmaps = 96;
+    const int MaxCachedPhotoBitmaps = 14;
+    const int MaxCachedChatHistories = 20;
     const int HistoryPageSize = 25;
     const int MaxLoadedMessages = 75;
 
@@ -95,13 +96,49 @@ sealed partial class MainView : UserControl
         public required Control PauseIcon { get; init; }
     }
 
+    static readonly Dictionary<string, IBrush> ParsedBrushCache = new(StringComparer.OrdinalIgnoreCase);
+
+    sealed class FolderTabUi
+    {
+        public required Border Tab { get; init; }
+        public required TextBlock Title { get; init; }
+        public required Border Badge { get; init; }
+        public required TextBlock BadgeText { get; init; }
+        public required Border Underline { get; init; }
+    }
+
+    sealed class FolderCacheEntry
+    {
+        public List<ChatItem> Chats { get; } = new();
+        public List<object> GridItems { get; } = new();
+        public int UnreadCount { get; set; }
+    }
+
+    sealed class CachedChatState
+    {
+        public long ChatId { get; init; }
+        public List<MessageItem> Messages { get; set; } = new();
+        public int OldestLoadedMessageId { get; set; }
+        public bool HasMoreHistory { get; set; }
+        public int PinnedMessageId { get; set; }
+        public string PinnedText { get; set; } = "";
+        public long LastSyncedTopMsgId { get; set; }
+        public DateTime LastFetchedUtc { get; set; }
+        public bool IsFromDiskOnly { get; set; }
+    }
+
     readonly TelegramService service = new();
     readonly List<ChatItem> allChats = new();
     readonly List<ChatItem> chats = new();
     readonly List<ChatItem> globalSearchResults = new();
     readonly List<ChatFolder> folders = new();
     readonly List<Border> folderTabs = new();
+    readonly List<FolderTabUi> folderTabUis = new();
+    readonly Dictionary<int, FolderCacheEntry> folderChatCache = new();
+    readonly Dictionary<int, long> folderSelectedChatIds = new();
     readonly Dictionary<int, int> folderUnreadCounts = new();
+    readonly Dictionary<long, CachedChatState> chatCache = new();
+    readonly LinkedList<long> chatCacheOrder = new();
     readonly List<MessageItem> loadedMessages = new();
     readonly List<Border> messageBubbleBorders = new();
     readonly List<bool> messageBubbleIsSticker = new();
@@ -113,6 +150,7 @@ sealed partial class MainView : UserControl
     readonly List<MenuRowEntry> profileEntries = new();
 
     readonly Dictionary<long, Bitmap> avatarBitmaps = new();
+    readonly Dictionary<long, ImageBrush> avatarBrushes = new();
     readonly LinkedList<long> avatarBitmapOrder = new();
     readonly HashSet<long> avatarsInFlight = new();
     readonly Dictionary<long, List<(Border Avatar, TextBlock Initials)>> senderAvatarTargets = new();
@@ -130,6 +168,11 @@ sealed partial class MainView : UserControl
     readonly DispatcherTimer toastTimer;
     readonly DispatcherTimer typingTimer;
     readonly DispatcherTimer connectionWatchTimer;
+    readonly DispatcherTimer avatarQueueTimer;
+    int pendingAvatarStartIndex;
+    int pendingAvatarCount;
+    int renderedActiveFolderIndex = -1;
+    int chatOpenRequestSeq;
 
     readonly ChatTileTemplate chatTileTemplate;
 
@@ -226,11 +269,19 @@ sealed partial class MainView : UserControl
         };
         connectionWatchTimer.Start();
 
-        chatTileTemplate = new ChatTileTemplate(GetCachedAvatarBitmap, ParseBrush);
+        avatarQueueTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        avatarQueueTimer.Tick += (_, _) =>
+        {
+            avatarQueueTimer.Stop();
+            if (avatarLoadCts is not null && !avatarLoadCts.IsCancellationRequested)
+                QueueAvatarsForRange(pendingAvatarStartIndex, pendingAvatarCount, avatarLoadCts.Token);
+        };
+
+        chatTileTemplate = new ChatTileTemplate(GetCachedAvatarBrush, ParseBrush);
         InitializeLayout();
 
         chatListGrid.TileTemplate = chatTileTemplate;
-        chatListGrid.TileKey = item => ((ChatItem)item).Id.ToString();
+        chatListGrid.TileKey = item => ((ChatItem)item).IdKey;
         chatListGrid.SelectionChanged += OnChatSelectionChanged;
         chatListGrid.ItemInvoked += (_, _) =>
         {
@@ -281,8 +332,8 @@ sealed partial class MainView : UserControl
         }
     }
 
-    Bitmap? GetCachedAvatarBitmap(long peerId) =>
-        avatarBitmaps.TryGetValue(peerId, out Bitmap? bmp) ? bmp : null;
+    ImageBrush? GetCachedAvatarBrush(long peerId) =>
+        avatarBrushes.TryGetValue(peerId, out ImageBrush? brush) ? brush : null;
 
     void OnAttached(object? sender, VisualTreeAttachmentEventArgs e)
     {
@@ -302,6 +353,7 @@ sealed partial class MainView : UserControl
         qrCts?.Cancel();
         reconnectCts?.Cancel();
         globalSearchCts?.Cancel();
+        avatarQueueTimer.Stop();
         connectionWatchTimer.Stop();
         toastTimer.Stop();
         typingTimer.Stop();
@@ -912,7 +964,7 @@ sealed partial class MainView : UserControl
         {
             await LoadChatsAsync(preserveSelection: true);
             if (activeChatId != 0)
-                await OpenSelectedChatAsync();
+                await OpenSelectedChatAsync(forceRefresh: true);
         }
         else if (!service.IsAuthFailure)
         {
@@ -952,9 +1004,9 @@ sealed partial class MainView : UserControl
             metaParts.Add($"ID {service.AccountUserId}");
         profileMetaText.Text = string.Join("   ·   ", metaParts);
 
-        if (service.AccountUserId != 0 && avatarBitmaps.TryGetValue(service.AccountUserId, out Bitmap? myBmp))
+        if (service.AccountUserId != 0 && avatarBrushes.TryGetValue(service.AccountUserId, out ImageBrush? myBrush))
         {
-            ApplyBitmapToAvatar(profileAvatarBorder, profileAvatarInitials, myBmp);
+            ApplyBrushToAvatar(profileAvatarBorder, profileAvatarInitials, myBrush);
         }
         else
         {
@@ -1027,8 +1079,8 @@ sealed partial class MainView : UserControl
         AddEntry(new MenuRowEntry(
             Loc.T("Память (RAM / GC)", "Memory (RAM / GC)"),
             () => Loc.T(
-                $"{(GC.GetTotalMemory(false) / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} МБ · {avatarBitmaps.Count} ав. / {photoThumbBitmaps.Count} фото",
-                $"{(GC.GetTotalMemory(false) / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} MB · {avatarBitmaps.Count} av. / {photoThumbBitmaps.Count} ph."),
+                $"{(GC.GetTotalMemory(false) / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} МБ · {avatarBitmaps.Count} ав. / {photoThumbBitmaps.Count} фото / {chatCache.Count} чат.",
+                $"{(GC.GetTotalMemory(false) / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture)} MB · {avatarBitmaps.Count} av. / {photoThumbBitmaps.Count} ph. / {chatCache.Count} ch."),
             () =>
             {
                 GC.Collect();
@@ -1069,8 +1121,8 @@ sealed partial class MainView : UserControl
             Bitmap bmp = Bitmap.DecodeToWidth(ms, 84, BitmapInterpolationMode.MediumQuality);
             Dispatcher.UIThread.Post(() =>
             {
-                CacheAvatarBitmap(userId, bmp);
-                ApplyBitmapToAvatar(profileAvatarBorder, profileAvatarInitials, bmp);
+                ImageBrush brush = CacheAvatarBitmap(userId, bmp);
+                ApplyBrushToAvatar(profileAvatarBorder, profileAvatarInitials, brush);
             });
         }
         catch
@@ -1093,6 +1145,7 @@ sealed partial class MainView : UserControl
     {
         service.ClearDiskCache();
         DisposeAllPhotoBitmaps();
+        ClearChatHistoryCache();
         RenderSettingsScreen();
         return Task.CompletedTask;
     }
@@ -1100,6 +1153,7 @@ sealed partial class MainView : UserControl
     async Task PerformLogoutAsync()
     {
         StopVoicePlayback();
+        avatarQueueTimer.Stop();
         reconnectCts?.Cancel();
         globalSearchCts?.Cancel();
         connectionWatchTimer.Stop();
@@ -1108,6 +1162,11 @@ sealed partial class MainView : UserControl
         ResetPhotoState();
         DisposeAllPhotoBitmaps();
         ResetAvatarBitmaps();
+        ClearChatHistoryCache();
+        folderChatCache.Clear();
+        folderSelectedChatIds.Clear();
+        folderTabUis.Clear();
+        renderedActiveFolderIndex = -1;
 
         await service.LogoutAsync();
 
@@ -1125,6 +1184,8 @@ sealed partial class MainView : UserControl
         selectedMessageIndex = -1;
         searchQuery = "";
         chatListGrid.Items = Array.Empty<object>();
+        foldersPanel.Children.Clear();
+        folderTabs.Clear();
         messagesPanel.Children.Clear();
 
         ShowAuth(service.HasCredentials() ? AuthStep.Method : AuthStep.ApiKeys);
@@ -1189,7 +1250,7 @@ sealed partial class MainView : UserControl
         }
         else
         {
-            RenderFoldersBar();
+            RenderFoldersBar(forceRebuild: true);
             if (loadedMessages.Count > 0)
                 RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
         }
@@ -1219,7 +1280,7 @@ sealed partial class MainView : UserControl
         chatTileTemplate.ApplyTheme();
         UpdatePanelFocus();
         UpdateStatusBadge();
-        RenderFoldersBar();
+        RenderFoldersBar(forceRebuild: true);
         if (currentScreen == ScreenMode.Settings)
             RenderSettingsScreen();
         if (loadedMessages.Count > 0)
@@ -1348,8 +1409,19 @@ sealed partial class MainView : UserControl
     void OnChatSelectionChanged(object? sender, EventArgs e)
     {
         selectedChatIndex = chatListGrid.SelectedIndex;
+        if (selectedChatIndex >= 0 && selectedChatIndex < chats.Count && string.IsNullOrWhiteSpace(searchQuery))
+            folderSelectedChatIds[selectedFolderIndex] = chats[selectedChatIndex].Id;
+
         if (avatarLoadCts is not null && selectedChatIndex >= 0)
-            QueueAvatarsForRange(selectedChatIndex, 6, avatarLoadCts.Token);
+            ScheduleAvatarsForRange(selectedChatIndex, 6);
+    }
+
+    void ScheduleAvatarsForRange(int startIndex, int count)
+    {
+        pendingAvatarStartIndex = startIndex;
+        pendingAvatarCount = count;
+        avatarQueueTimer.Stop();
+        avatarQueueTimer.Start();
     }
 
     void OnServiceSyncStateChanged(SyncPhase phase)
@@ -1399,6 +1471,7 @@ sealed partial class MainView : UserControl
                         if (sent is not null)
                         {
                             postMsg.RepliesCount++;
+                            SyncActiveChatToCache();
                             RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
                             ShowToast("X360Gram", Loc.T("Комментарий отправлен", "Comment sent"));
                             await OpenCommentsModalAsync(postMsg);
@@ -1655,6 +1728,7 @@ sealed partial class MainView : UserControl
                 if (updated is not null)
                 {
                     MergePollUpdate(poll, updated);
+                    SyncActiveChatToCache();
                     RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
                     ShowToast("X360Gram", Loc.T("Голос учтён", "Vote recorded"));
                 }
@@ -1674,6 +1748,7 @@ sealed partial class MainView : UserControl
                 if (updated is not null)
                 {
                     MergePollUpdate(poll, updated);
+                    SyncActiveChatToCache();
                     RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
                     ShowToast("X360Gram", Loc.T("Голос отменён", "Vote retracted"));
                 }
@@ -1736,6 +1811,7 @@ sealed partial class MainView : UserControl
                 if (ok)
                 {
                     ApplyLocalReaction(msg, chosen ? null : em);
+                    SyncActiveChatToCache();
                     RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
                 }
                 else if (!string.IsNullOrWhiteSpace(service.LastError))
@@ -1754,6 +1830,7 @@ sealed partial class MainView : UserControl
                 if (ok)
                 {
                     ApplyLocalReaction(msg, null);
+                    SyncActiveChatToCache();
                     RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
                 }
             }, isDanger: true));
@@ -1816,6 +1893,7 @@ sealed partial class MainView : UserControl
             if (idx < 0)
                 return;
             loadedMessages[idx].Reactions = reactions.Count > 0 ? reactions : null;
+            SyncActiveChatToCache();
             RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
         });
     }
@@ -1835,7 +1913,10 @@ sealed partial class MainView : UserControl
                 }
             }
             if (changed)
+            {
+                SyncActiveChatToCache();
                 RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+            }
         });
     }
 
@@ -1879,7 +1960,7 @@ sealed partial class MainView : UserControl
                 {
                     await LoadChatsAsync(preserveSelection: true);
                     if (activeChatId != 0)
-                        await OpenSelectedChatAsync();
+                        await OpenSelectedChatAsync(forceRefresh: true);
                     return;
                 }
 
@@ -1918,7 +1999,8 @@ sealed partial class MainView : UserControl
             folders.Add(new ChatFolder { Id = 0, Title = Loc.T("Все", "All"), IsAllChats = true });
 
         selectedFolderIndex = 0;
-        RebuildFolderUnreadCounts();
+        RebuildFolderCaches();
+        RenderFoldersBar(forceRebuild: true);
         _ = ApplyActiveFolderAsync(openFirstChat: false);
         UpdateStatusBadge();
     }
@@ -1952,7 +2034,8 @@ sealed partial class MainView : UserControl
                 selectedFolderIndex = 0;
 
             service.SaveCachedDialogs(allChats, folders);
-            RebuildFolderUnreadCounts();
+            RebuildFolderCaches();
+            RenderFoldersBar(forceRebuild: true);
             await ApplyActiveFolderAsync(openFirstChat: !preserveSelection || previousActiveChatId == 0);
 
             if (preserveSelection && previousActiveChatId != 0)
@@ -1962,6 +2045,8 @@ sealed partial class MainView : UserControl
                 {
                     chatListGrid.SelectedIndex = idx;
                     selectedChatIndex = idx;
+                    if (string.IsNullOrWhiteSpace(searchQuery))
+                        folderSelectedChatIds[selectedFolderIndex] = previousActiveChatId;
                 }
             }
 
@@ -1981,17 +2066,103 @@ sealed partial class MainView : UserControl
         {
             chats.Clear();
             folders.Clear();
+            folderChatCache.Clear();
+            folderSelectedChatIds.Clear();
             folderUnreadCounts.Clear();
             chatListGrid.Items = Array.Empty<object>();
-            RenderFoldersBar();
+            RenderFoldersBar(forceRebuild: true);
             ShowAuth(service.HasCredentials() ? AuthStep.Method : AuthStep.ApiKeys, service.LastError);
         }
 
         isBusy = false;
     }
 
+    void RebuildFolderCaches()
+    {
+        folderChatCache.Clear();
+        folderUnreadCounts.Clear();
+
+        for (int i = 0; i < folders.Count; i++)
+        {
+            ChatFolder folder = folders[i];
+            var entry = new FolderCacheEntry();
+            int unreadCount = 0;
+
+            if (folder.PinnedPeerIds.Count > 0)
+            {
+                var pinnedOrder = new Dictionary<long, int>(folder.PinnedPeerIds.Count);
+                for (int p = 0; p < folder.PinnedPeerIds.Count; p++)
+                    pinnedOrder.TryAdd(folder.PinnedPeerIds[p], p);
+
+                var pinned = new List<(int Order, ChatItem Chat)>();
+                var unpinned = new List<ChatItem>();
+
+                for (int j = 0; j < allChats.Count; j++)
+                {
+                    ChatItem chat = allChats[j];
+                    if (!folder.Matches(chat))
+                        continue;
+                    if (chat.HasUnread)
+                        unreadCount++;
+                    if (pinnedOrder.TryGetValue(chat.Id, out int order))
+                        pinned.Add((order, chat));
+                    else
+                        unpinned.Add(chat);
+                }
+
+                if (pinned.Count > 1)
+                    pinned.Sort((a, b) => a.Order.CompareTo(b.Order));
+
+                for (int k = 0; k < pinned.Count; k++)
+                {
+                    entry.Chats.Add(pinned[k].Chat);
+                    entry.GridItems.Add(pinned[k].Chat);
+                }
+                for (int k = 0; k < unpinned.Count; k++)
+                {
+                    entry.Chats.Add(unpinned[k]);
+                    entry.GridItems.Add(unpinned[k]);
+                }
+            }
+            else
+            {
+                for (int j = 0; j < allChats.Count; j++)
+                {
+                    ChatItem chat = allChats[j];
+                    if (!folder.Matches(chat))
+                        continue;
+                    if (chat.HasUnread)
+                        unreadCount++;
+                    entry.Chats.Add(chat);
+                    entry.GridItems.Add(chat);
+                }
+            }
+
+            entry.UnreadCount = unreadCount;
+            folderChatCache[i] = entry;
+            folderUnreadCounts[i] = unreadCount;
+        }
+    }
+
     void RebuildFolderUnreadCounts()
     {
+        if (folderChatCache.Count == folders.Count)
+        {
+            for (int i = 0; i < folders.Count; i++)
+            {
+                FolderCacheEntry entry = folderChatCache[i];
+                int count = 0;
+                for (int j = 0; j < entry.Chats.Count; j++)
+                {
+                    if (entry.Chats[j].HasUnread)
+                        count++;
+                }
+                entry.UnreadCount = count;
+                folderUnreadCounts[i] = count;
+            }
+            return;
+        }
+
         folderUnreadCounts.Clear();
         for (int i = 0; i < folders.Count; i++)
         {
@@ -2007,57 +2178,92 @@ sealed partial class MainView : UserControl
         }
     }
 
+    void UpdateFolderUnreadBadges()
+    {
+        if (folderTabUis.Count != folders.Count)
+        {
+            RenderFoldersBar(forceRebuild: true);
+            return;
+        }
+
+        ThemePalette p = AppTheme.Current;
+        for (int i = 0; i < folderTabUis.Count; i++)
+        {
+            FolderTabUi ui = folderTabUis[i];
+            int unreadCount = folderUnreadCounts.GetValueOrDefault(i);
+            bool active = i == selectedFolderIndex;
+            bool show = unreadCount > 0;
+            if (ui.Badge.IsVisible != show)
+                ui.Badge.IsVisible = show;
+            if (show)
+            {
+                string txt = unreadCount > 99 ? "99+" : unreadCount.ToString();
+                if (ui.BadgeText.Text != txt)
+                    ui.BadgeText.Text = txt;
+                ui.Badge.Background = active ? p.Accent : MutedFolderBadgeBrush;
+            }
+        }
+    }
+
     async Task ApplyActiveFolderAsync(bool openFirstChat)
     {
         avatarLoadCts?.Cancel();
         avatarLoadCts?.Dispose();
         avatarLoadCts = new CancellationTokenSource();
-        CancellationToken ct = avatarLoadCts.Token;
+
+        if (folders.Count > 0 && folderChatCache.Count != folders.Count)
+            RebuildFolderCaches();
 
         chats.Clear();
-        if (folders.Count > 0)
+        int targetSelectedIdx = 0;
+        List<object> gridItems;
+
+        if (folders.Count > 0 && folderChatCache.TryGetValue(selectedFolderIndex, out FolderCacheEntry? entry))
         {
-            ChatFolder folder = folders[selectedFolderIndex];
-            IEnumerable<ChatItem> filtered = allChats.Where(folder.Matches);
-            if (!string.IsNullOrWhiteSpace(searchQuery))
+            if (string.IsNullOrWhiteSpace(searchQuery))
             {
-                string q = searchQuery.Trim();
-                filtered = filtered.Where(c => c.Title.Contains(q, StringComparison.OrdinalIgnoreCase));
-            }
-            List<ChatItem> matched = filtered.ToList();
-
-            if (folder.PinnedPeerIds.Count > 0 && string.IsNullOrWhiteSpace(searchQuery))
-            {
-                var pinnedOrder = new Dictionary<long, int>();
-                for (int i = 0; i < folder.PinnedPeerIds.Count; i++)
-                    pinnedOrder.TryAdd(folder.PinnedPeerIds[i], i);
-
-                var pinned = matched
-                    .Where(c => pinnedOrder.ContainsKey(c.Id))
-                    .OrderBy(c => pinnedOrder[c.Id])
-                    .ToList();
-                var unpinned = matched.Where(c => !pinnedOrder.ContainsKey(c.Id)).ToList();
-                chats.AddRange(pinned);
-                chats.AddRange(unpinned);
+                chats.AddRange(entry.Chats);
+                gridItems = entry.GridItems;
+                if (folderSelectedChatIds.TryGetValue(selectedFolderIndex, out long rememberedId) && rememberedId != 0)
+                {
+                    int found = chats.FindIndex(c => c.Id == rememberedId);
+                    if (found >= 0)
+                        targetSelectedIdx = found;
+                }
             }
             else
             {
-                chats.AddRange(matched);
+                string q = searchQuery.Trim();
+                gridItems = new List<object>();
+                for (int i = 0; i < entry.Chats.Count; i++)
+                {
+                    ChatItem c = entry.Chats[i];
+                    if (c.Title.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    {
+                        chats.Add(c);
+                        gridItems.Add(c);
+                    }
+                }
             }
+        }
+        else
+        {
+            gridItems = new List<object>();
         }
 
         searchBadge.IsVisible = !string.IsNullOrWhiteSpace(searchQuery);
-        searchBadgeText.Text = Loc.T($"Поиск: {searchQuery}", $"Search: {searchQuery}");
+        if (searchBadge.IsVisible)
+            searchBadgeText.Text = Loc.T($"Поиск: {searchQuery}", $"Search: {searchQuery}");
 
-        selectedChatIndex = 0;
-        RenderFoldersBar();
-        chatListGrid.Items = chats.Cast<object>().ToList();
+        selectedChatIndex = chats.Count > 0 ? Math.Clamp(targetSelectedIdx, 0, chats.Count - 1) : 0;
+        RenderFoldersBar(forceRebuild: false);
+        chatListGrid.Items = gridItems;
         if (chats.Count > 0)
-            chatListGrid.SelectedIndex = 0;
+            chatListGrid.SelectedIndex = selectedChatIndex;
 
         UpdateStatusBadge();
         UpdateFooterLegend();
-        QueueAvatarsForRange(0, 10, ct);
+        ScheduleAvatarsForRange(selectedChatIndex, 10);
 
         if (openFirstChat)
         {
@@ -2087,11 +2293,19 @@ sealed partial class MainView : UserControl
         }
     }
 
-    void RenderFoldersBar()
+    void RenderFoldersBar(bool forceRebuild = false)
     {
+        if (!forceRebuild && folderTabUis.Count == folders.Count)
+        {
+            UpdateFoldersBarSelection();
+            UpdateFolderUnreadBadges();
+            return;
+        }
+
         ThemePalette p = AppTheme.Current;
         foldersPanel.Children.Clear();
         folderTabs.Clear();
+        folderTabUis.Clear();
 
         for (int i = 0; i < folders.Count; i++)
         {
@@ -2099,38 +2313,40 @@ sealed partial class MainView : UserControl
             bool active = i == selectedFolderIndex;
             int unreadCount = folderUnreadCounts.GetValueOrDefault(i);
 
-            var pillContent = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 6,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            pillContent.Children.Add(new TextBlock
+            var titleBlock = new TextBlock
             {
                 Text = folder.Title,
                 FontSize = AppTheme.Fs(14),
                 FontWeight = active ? FontWeight.Bold : FontWeight.SemiBold,
                 Foreground = active ? Brushes.White : p.TextMuted,
                 VerticalAlignment = VerticalAlignment.Center,
-            });
+            };
 
-            if (unreadCount > 0)
+            var badgeText = new TextBlock
             {
-                pillContent.Children.Add(new Border
-                {
-                    Background = active ? p.Accent : MutedFolderBadgeBrush,
-                    CornerRadius = new CornerRadius(9),
-                    Padding = new Thickness(6, 1),
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Child = new TextBlock
-                    {
-                        Text = unreadCount > 99 ? "99+" : unreadCount.ToString(),
-                        FontSize = 11,
-                        FontWeight = FontWeight.Bold,
-                        Foreground = Brushes.White,
-                    },
-                });
-            }
+                Text = unreadCount > 99 ? "99+" : unreadCount.ToString(),
+                FontSize = 11,
+                FontWeight = FontWeight.Bold,
+                Foreground = Brushes.White,
+            };
+
+            var badge = new Border
+            {
+                Background = active ? p.Accent : MutedFolderBadgeBrush,
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(6, 1),
+                VerticalAlignment = VerticalAlignment.Center,
+                IsVisible = unreadCount > 0,
+                Child = badgeText,
+            };
+
+            var pillContent = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children = { titleBlock, badge },
+            };
 
             var underline = new Border
             {
@@ -2149,7 +2365,43 @@ sealed partial class MainView : UserControl
             };
 
             folderTabs.Add(tab);
+            folderTabUis.Add(new FolderTabUi
+            {
+                Tab = tab,
+                Title = titleBlock,
+                Badge = badge,
+                BadgeText = badgeText,
+                Underline = underline,
+            });
             foldersPanel.Children.Add(tab);
+        }
+
+        renderedActiveFolderIndex = selectedFolderIndex;
+        if (selectedFolderIndex >= 0 && selectedFolderIndex < folderTabs.Count)
+            foldersScroll.EnsureChildVisible(folderTabs[selectedFolderIndex], padding: 32);
+    }
+
+    void UpdateFoldersBarSelection()
+    {
+        ThemePalette p = AppTheme.Current;
+
+        void ApplyStyle(int idx, bool active)
+        {
+            if (idx < 0 || idx >= folderTabUis.Count)
+                return;
+            FolderTabUi ui = folderTabUis[idx];
+            ui.Tab.Background = active ? p.BgSelectedUnfocused : Brushes.Transparent;
+            ui.Title.FontWeight = active ? FontWeight.Bold : FontWeight.SemiBold;
+            ui.Title.Foreground = active ? Brushes.White : p.TextMuted;
+            ui.Badge.Background = active ? p.Accent : MutedFolderBadgeBrush;
+            ui.Underline.Background = active ? p.Accent : Brushes.Transparent;
+        }
+
+        if (renderedActiveFolderIndex != selectedFolderIndex)
+        {
+            ApplyStyle(renderedActiveFolderIndex, active: false);
+            ApplyStyle(selectedFolderIndex, active: true);
+            renderedActiveFolderIndex = selectedFolderIndex;
         }
 
         if (selectedFolderIndex >= 0 && selectedFolderIndex < folderTabs.Count)
@@ -2161,9 +2413,13 @@ sealed partial class MainView : UserControl
         if (folders.Count <= 1)
             return;
 
+        if (string.IsNullOrWhiteSpace(searchQuery) && selectedChatIndex >= 0 && selectedChatIndex < chats.Count)
+            folderSelectedChatIds[selectedFolderIndex] = chats[selectedChatIndex].Id;
+
         selectedFolderIndex = (selectedFolderIndex + delta + folders.Count) % folders.Count;
-        SetFocusOnMessages(false);
-        _ = ApplyActiveFolderAsync(openFirstChat: true);
+        if (focusOnMessages)
+            SetFocusOnMessages(false);
+        _ = ApplyActiveFolderAsync(openFirstChat: false);
     }
 
     void OpenSearchPrompt()
@@ -2231,7 +2487,7 @@ sealed partial class MainView : UserControl
                 chats.AddRange(globalSearchResults);
                 chatListGrid.Items = chats.Cast<object>().ToList();
                 if (avatarLoadCts is not null)
-                    QueueAvatarsForRange(Math.Max(0, chats.Count - globalSearchResults.Count), globalSearchResults.Count, avatarLoadCts.Token);
+                    ScheduleAvatarsForRange(Math.Max(0, chats.Count - globalSearchResults.Count), globalSearchResults.Count);
             });
         }
         catch (OperationCanceledException)
@@ -2308,6 +2564,7 @@ sealed partial class MainView : UserControl
         loadedMessages.AddRange(around);
         oldestLoadedMessageId = (int)loadedMessages[0].Id;
         hasMoreHistory = true;
+        SyncActiveChatToCache();
 
         int newIdx = FindLoadedMessageIndexById(targetMsgId);
         selectedMessageIndex = newIdx >= 0 ? newIdx : loadedMessages.Count - 1;
@@ -2440,7 +2697,7 @@ sealed partial class MainView : UserControl
                     chat.HasUnread = false;
                     chatTileTemplate.UpdateChatRow(chat);
                     RebuildFolderUnreadCounts();
-                    RenderFoldersBar();
+                    UpdateFolderUnreadBadges();
                     ShowToast("X360Gram", Loc.T("Отмечено прочитанным", "Marked as read"));
                 }
                 else
@@ -2488,6 +2745,7 @@ sealed partial class MainView : UserControl
                         f.PinnedPeerIds.Remove(chat.Id);
                     }
                 }
+                RebuildFolderCaches();
                 await ApplyActiveFolderAsync(openFirstChat: false);
                 ShowToast("X360Gram", nextPinned ? Loc.T("Чат закреплён", "Chat pinned") : Loc.T("Чат откреплён", "Chat unpinned"));
             }
@@ -2507,7 +2765,8 @@ sealed partial class MainView : UserControl
                 chat.IsArchived = nextArchived;
                 if (nextArchived && !folders.Any(f => f.IsArchive))
                     folders.Add(new ChatFolder { Id = -1, Title = Loc.T("Архив", "Archive"), IsArchive = true });
-                RebuildFolderUnreadCounts();
+                RebuildFolderCaches();
+                RenderFoldersBar(forceRebuild: true);
                 await ApplyActiveFolderAsync(openFirstChat: true);
                 ShowToast("X360Gram", nextArchived ? Loc.T("Перемещено в архив", "Moved to archive") : Loc.T("Возвращено из архива", "Unarchived"));
             }
@@ -2691,6 +2950,7 @@ sealed partial class MainView : UserControl
                     {
                         msg.Text = TextSanitizer.Clean(newText);
                         msg.IsEdited = true;
+                        SyncActiveChatToCache(persistToDisk: true);
                         RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
                         ShowToast("X360Gram", Loc.T("Сообщение изменено", "Message edited"));
                     }
@@ -2714,6 +2974,7 @@ sealed partial class MainView : UserControl
                     loadedMessages.Remove(msg);
                     if (selectedMessageIndex >= loadedMessages.Count)
                         selectedMessageIndex = loadedMessages.Count - 1;
+                    SyncActiveChatToCache(persistToDisk: true);
                     RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
                     UpdateFooterLegend();
                     ShowToast("X360Gram", Loc.T("Сообщение удалено", "Message deleted"));
@@ -2804,8 +3065,8 @@ sealed partial class MainView : UserControl
         UpdateFooterLegend();
         FocusHelper.Focus(this);
 
-        if (avatarBitmaps.TryGetValue(peerId, out Bitmap? cachedBmp))
-            ApplyBitmapToAvatar(peerAvatarBorder, peerAvatarInitials, cachedBmp);
+        if (avatarBrushes.TryGetValue(peerId, out ImageBrush? cachedBrush))
+            ApplyBrushToAvatar(peerAvatarBorder, peerAvatarInitials, cachedBrush);
 
         PeerProfileInfo? info = await service.GetPeerProfileAsync(peerId, existingChat?.IsMuted ?? false);
         if (!profileOverlay.IsVisible)
@@ -2901,9 +3162,9 @@ sealed partial class MainView : UserControl
             Bitmap bmp = Bitmap.DecodeToWidth(ms, 84, BitmapInterpolationMode.MediumQuality);
             Dispatcher.UIThread.Post(() =>
             {
-                CacheAvatarBitmap(peerId, bmp);
+                ImageBrush brush = CacheAvatarBitmap(peerId, bmp);
                 if (profileOverlay.IsVisible)
-                    ApplyBitmapToAvatar(peerAvatarBorder, peerAvatarInitials, bmp);
+                    ApplyBrushToAvatar(peerAvatarBorder, peerAvatarInitials, brush);
             });
         }
         catch
@@ -2933,6 +3194,7 @@ sealed partial class MainView : UserControl
 
         selectedFolderIndex = 0;
         searchQuery = "";
+        RebuildFolderCaches();
         await ApplyActiveFolderAsync(openFirstChat: false);
 
         int idx = chats.IndexOf(existing);
@@ -2952,9 +3214,14 @@ sealed partial class MainView : UserControl
         RestoreFocus();
     }
 
-    async Task LoadPinnedBannerAsync(long chatId)
+    async Task LoadPinnedBannerAsync(long chatId, bool forceRefresh = false)
     {
-        var (pinnedId, text) = await service.GetPinnedMessageAsync(chatId);
+        var (pinnedId, text) = await service.GetPinnedMessageAsync(chatId, forceRefresh);
+        if (chatCache.TryGetValue(chatId, out CachedChatState? cached))
+        {
+            cached.PinnedMessageId = pinnedId;
+            cached.PinnedText = text;
+        }
         if (activeChatId != chatId)
             return;
 
@@ -2972,12 +3239,160 @@ sealed partial class MainView : UserControl
             {
                 pinnedBar.IsVisible = false;
             }
+            if (loadedMessages.Count > 0)
+                service.SaveCachedChatMessagesBackground(chatId, loadedMessages, pinnedId, text, loadedMessages[^1].Id);
         });
+    }
+
+    // ==================== CHAT HISTORY CACHE ====================
+
+    void TouchChatCacheOrder(long chatId)
+    {
+        chatCacheOrder.Remove(chatId);
+        chatCacheOrder.AddLast(chatId);
+    }
+
+    CachedChatState StoreChatCache(long chatId, List<MessageItem> messages, int oldestId, bool hasMore, int pinnedId, string pinnedText, bool isFromDiskOnly, DateTime fetchedUtc)
+    {
+        long topId = messages.Count > 0 ? messages[^1].Id : 0;
+        if (!chatCache.TryGetValue(chatId, out CachedChatState? state))
+        {
+            state = new CachedChatState { ChatId = chatId };
+            chatCache[chatId] = state;
+        }
+        state.Messages = new List<MessageItem>(messages);
+        state.OldestLoadedMessageId = oldestId;
+        state.HasMoreHistory = hasMore;
+        if (pinnedId != 0 || !string.IsNullOrWhiteSpace(pinnedText) || !isFromDiskOnly)
+        {
+            state.PinnedMessageId = pinnedId;
+            state.PinnedText = pinnedText;
+        }
+        state.LastSyncedTopMsgId = topId;
+        state.LastFetchedUtc = fetchedUtc;
+        state.IsFromDiskOnly = isFromDiskOnly;
+
+        TouchChatCacheOrder(chatId);
+        TrimChatHistoryCache(MaxCachedChatHistories);
+        return state;
+    }
+
+    void SyncActiveChatToCache(bool persistToDisk = false)
+    {
+        if (activeChatId == 0 || loadedMessages.Count == 0)
+            return;
+
+        string pinnedText = pinnedBar.IsVisible ? pinnedBarText.Text ?? "" : "";
+        if (!chatCache.TryGetValue(activeChatId, out CachedChatState? state))
+        {
+            state = new CachedChatState { ChatId = activeChatId };
+            chatCache[activeChatId] = state;
+        }
+        state.Messages = new List<MessageItem>(loadedMessages);
+        state.OldestLoadedMessageId = oldestLoadedMessageId;
+        state.HasMoreHistory = hasMoreHistory;
+        state.PinnedMessageId = activePinnedMessageId;
+        state.PinnedText = pinnedText;
+        state.LastSyncedTopMsgId = loadedMessages[^1].Id;
+        TouchChatCacheOrder(activeChatId);
+        TrimChatHistoryCache(MaxCachedChatHistories);
+
+        if (persistToDisk)
+            service.SaveCachedChatMessagesBackground(activeChatId, loadedMessages, activePinnedMessageId, pinnedText, state.LastSyncedTopMsgId);
+    }
+
+    void TrimChatHistoryCache(int maxEntries)
+    {
+        LinkedListNode<long>? node = chatCacheOrder.First;
+        while (node is not null && chatCacheOrder.Count > maxEntries)
+        {
+            LinkedListNode<long>? next = node.Next;
+            if (node.Value != activeChatId)
+            {
+                chatCacheOrder.Remove(node);
+                chatCache.Remove(node.Value);
+            }
+            node = next;
+        }
+    }
+
+    void ClearChatHistoryCache()
+    {
+        chatCache.Clear();
+        chatCacheOrder.Clear();
+    }
+
+    static bool AreMessageItemsEquivalent(MessageItem a, MessageItem b) =>
+        a.Id == b.Id
+        && a.Text == b.Text
+        && a.IsEdited == b.IsEdited
+        && a.IsRead == b.IsRead
+        && a.Views == b.Views
+        && a.RepliesCount == b.RepliesCount
+        && (a.Reactions?.Count ?? 0) == (b.Reactions?.Count ?? 0)
+        && (a.Poll?.TotalVoters ?? 0) == (b.Poll?.TotalVoters ?? 0)
+        && (a.AlbumItems?.Count ?? 0) == (b.AlbumItems?.Count ?? 0);
+
+    static bool AreMessageTailsEquivalent(List<MessageItem> current, List<MessageItem> fresh)
+    {
+        if (fresh.Count == 0)
+            return current.Count == 0;
+        if (current.Count < fresh.Count)
+            return false;
+
+        int offset = current.Count - fresh.Count;
+        for (int i = 0; i < fresh.Count; i++)
+        {
+            if (!AreMessageItemsEquivalent(current[offset + i], fresh[i]))
+                return false;
+        }
+        return true;
+    }
+
+    static List<MessageItem>? GetPurelyAppendedMessages(List<MessageItem> current, List<MessageItem> fresh)
+    {
+        if (current.Count == 0 || fresh.Count == 0)
+            return null;
+
+        long currentLastId = current[^1].Id;
+        int matchInFresh = fresh.FindIndex(m => m.Id == currentLastId);
+        if (matchInFresh < 0 || matchInFresh >= fresh.Count - 1)
+            return null;
+
+        int overlapCount = matchInFresh + 1;
+        if (overlapCount > current.Count)
+            return null;
+
+        int currentStart = current.Count - overlapCount;
+        for (int i = 0; i < overlapCount; i++)
+        {
+            if (!AreMessageItemsEquivalent(current[currentStart + i], fresh[i]))
+                return null;
+        }
+
+        var appended = new List<MessageItem>(fresh.Count - overlapCount);
+        for (int i = overlapCount; i < fresh.Count; i++)
+            appended.Add(fresh[i]);
+        return appended;
+    }
+
+    void ApplyPinnedBarState(int pinnedId, string pinnedText)
+    {
+        activePinnedMessageId = pinnedId;
+        if (!string.IsNullOrWhiteSpace(pinnedText))
+        {
+            pinnedBarText.Text = pinnedText;
+            pinnedBar.IsVisible = true;
+        }
+        else
+        {
+            pinnedBar.IsVisible = false;
+        }
     }
 
     // ==================== MESSAGES & MEDIA ====================
 
-    async Task OpenSelectedChatAsync()
+    async Task OpenSelectedChatAsync(bool forceRefresh = false)
     {
         int idx = chatListGrid.SelectedIndex;
         if (idx < 0 || idx >= chats.Count)
@@ -2985,6 +3400,23 @@ sealed partial class MainView : UserControl
 
         selectedChatIndex = idx;
         ChatItem chat = chats[idx];
+
+        if (!forceRefresh && activeChatId == chat.Id && loadedMessages.Count > 0)
+        {
+            if (service.State == LoginState.Connected && chatCache.TryGetValue(chat.Id, out CachedChatState? sameCached))
+            {
+                bool stale = sameCached.IsFromDiskOnly
+                    || (DateTime.UtcNow - sameCached.LastFetchedUtc).TotalSeconds > 20
+                    || (chat.LastMessageId > 0 && chat.LastMessageId > sameCached.LastSyncedTopMsgId);
+                if (stale)
+                    _ = RefreshChatInBackgroundAsync(chat, ++chatOpenRequestSeq);
+            }
+            return;
+        }
+
+        SyncActiveChatToCache();
+        int reqSeq = ++chatOpenRequestSeq;
+
         activeChatId = chat.Id;
         activeChatIsGroup = chat.IsGroup;
         activeChatIsChannel = chat.IsChannel;
@@ -3002,6 +3434,7 @@ sealed partial class MainView : UserControl
 
         ResetPhotoState();
         photoLoadCts = new CancellationTokenSource();
+        service.TrimChatMediaHandles();
 
         chatHeaderTitle.Text = chat.Title;
         chatHeaderSubtitle.Text = chat.Subtitle;
@@ -3013,6 +3446,72 @@ sealed partial class MainView : UserControl
 
         loadedMessages.Clear();
         loadingOlderBanner.IsVisible = false;
+
+        // 1. RAM cache hit: render instantaneously (0 ms, no flicker).
+        if (chatCache.TryGetValue(chat.Id, out CachedChatState? cached) && cached.Messages.Count > 0)
+        {
+            TouchChatCacheOrder(chat.Id);
+            loadedMessages.AddRange(cached.Messages);
+            selectedMessageIndex = loadedMessages.Count - 1;
+            oldestLoadedMessageId = cached.OldestLoadedMessageId;
+            hasMoreHistory = cached.HasMoreHistory;
+            ApplyPinnedBarState(cached.PinnedMessageId, cached.PinnedText);
+
+            RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
+            UpdateFooterLegend();
+
+            if (chat.HasUnread)
+                _ = MarkChatReadAsync(chat, (int)loadedMessages[^1].Id);
+
+            bool isStale = forceRefresh
+                || cached.IsFromDiskOnly
+                || (DateTime.UtcNow - cached.LastFetchedUtc).TotalSeconds > 20
+                || (chat.LastMessageId > 0 && chat.LastMessageId > cached.LastSyncedTopMsgId);
+            if (service.State == LoginState.Connected && isStale)
+                _ = RefreshChatInBackgroundAsync(chat, reqSeq);
+
+            bool pinnedStale = forceRefresh
+                || cached.IsFromDiskOnly
+                || (DateTime.UtcNow - cached.LastFetchedUtc).TotalSeconds > 120;
+            if (pinnedStale)
+                _ = LoadPinnedBannerAsync(chat.Id, forceRefresh);
+
+            if ((chat.IsGroup || chat.IsChannel) && chat.ParticipantsCount == 0)
+                _ = LoadChatMemberCountAsync(chat);
+            return;
+        }
+
+        // 2. Disk cache hit: show saved snapshot immediately, refresh in background.
+        ChatHistoryCacheSnapshot? diskSnap = await service.LoadCachedChatMessagesAsync(chat.Id);
+        if (reqSeq != chatOpenRequestSeq || activeChatId != chat.Id)
+            return;
+
+        if (diskSnap is { Messages.Count: > 0 })
+        {
+            int diskOldest = (int)diskSnap.Messages[0].Id;
+            bool diskHasMore = diskSnap.Messages.Count >= HistoryPageSize;
+            StoreChatCache(chat.Id, diskSnap.Messages, diskOldest, diskHasMore, diskSnap.PinnedMessageId, diskSnap.PinnedText, isFromDiskOnly: true, fetchedUtc: DateTime.MinValue);
+
+            loadedMessages.AddRange(diskSnap.Messages);
+            selectedMessageIndex = loadedMessages.Count - 1;
+            oldestLoadedMessageId = diskOldest;
+            hasMoreHistory = diskHasMore;
+            ApplyPinnedBarState(diskSnap.PinnedMessageId, diskSnap.PinnedText);
+
+            RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
+            UpdateFooterLegend();
+
+            if (service.State == LoginState.Connected)
+            {
+                _ = RefreshChatInBackgroundAsync(chat, reqSeq);
+                _ = LoadPinnedBannerAsync(chat.Id, forceRefresh);
+            }
+            if ((chat.IsGroup || chat.IsChannel) && chat.ParticipantsCount == 0)
+                _ = LoadChatMemberCountAsync(chat);
+            return;
+        }
+
+        // 3. Full miss: show loading placeholder and fetch from Telegram.
         messagesPanel.Children.Clear();
         messagesPanel.Children.Add(loadingOlderBanner);
         messagesPanel.Children.Add(new TextBlock
@@ -3025,11 +3524,8 @@ sealed partial class MainView : UserControl
         });
         messagesScroll.ScrollToBottom();
 
-        DisposeAllPhotoBitmaps();
-        service.ClearChatMediaHandles();
-
         List<MessageItem> messages = await service.GetMessagesAsync(chat.Id, offsetId: 0, limit: HistoryPageSize);
-        if (activeChatId != chat.Id)
+        if (reqSeq != chatOpenRequestSeq || activeChatId != chat.Id)
             return;
 
         loadedMessages.AddRange(messages);
@@ -3038,6 +3534,8 @@ sealed partial class MainView : UserControl
             selectedMessageIndex = loadedMessages.Count - 1;
             oldestLoadedMessageId = (int)messages[0].Id;
             hasMoreHistory = messages.Count >= HistoryPageSize;
+            StoreChatCache(chat.Id, messages, oldestLoadedMessageId, hasMoreHistory, activePinnedMessageId, "", isFromDiskOnly: false, fetchedUtc: DateTime.UtcNow);
+            service.SaveCachedChatMessagesBackground(chat.Id, messages, activePinnedMessageId, "", messages[^1].Id);
 
             if (chat.HasUnread)
             {
@@ -3048,9 +3546,64 @@ sealed partial class MainView : UserControl
 
         RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
         UpdateFooterLegend();
-        _ = LoadPinnedBannerAsync(chat.Id);
+        _ = LoadPinnedBannerAsync(chat.Id, forceRefresh);
         if (chat.IsGroup || chat.IsChannel)
             _ = LoadChatMemberCountAsync(chat);
+    }
+
+    async Task RefreshChatInBackgroundAsync(ChatItem chat, int reqSeq)
+    {
+        List<MessageItem> fresh = await service.GetMessagesAsync(chat.Id, offsetId: 0, limit: HistoryPageSize);
+        if (fresh.Count == 0)
+            return;
+
+        int existingPinnedId = 0;
+        string existingPinnedText = "";
+        if (chatCache.TryGetValue(chat.Id, out CachedChatState? existing))
+        {
+            existingPinnedId = existing.PinnedMessageId;
+            existingPinnedText = existing.PinnedText;
+        }
+
+        int freshOldest = (int)fresh[0].Id;
+        bool freshHasMore = fresh.Count >= HistoryPageSize;
+        StoreChatCache(chat.Id, fresh, freshOldest, freshHasMore, existingPinnedId, existingPinnedText, isFromDiskOnly: false, fetchedUtc: DateTime.UtcNow);
+        service.SaveCachedChatMessagesBackground(chat.Id, fresh, existingPinnedId, existingPinnedText, fresh[^1].Id);
+
+        if (activeChatId != chat.Id || reqSeq != chatOpenRequestSeq)
+            return;
+
+        if (chat.HasUnread)
+            _ = MarkChatReadAsync(chat, (int)fresh[^1].Id);
+
+        if (AreMessageTailsEquivalent(loadedMessages, fresh))
+            return;
+
+        bool wasAtBottom = selectedMessageIndex >= loadedMessages.Count - 1;
+        List<MessageItem>? appended = GetPurelyAppendedMessages(loadedMessages, fresh);
+        if (appended is { Count: > 0 })
+        {
+            for (int i = 0; i < appended.Count; i++)
+            {
+                loadedMessages.Add(appended[i]);
+                if (wasAtBottom)
+                    selectedMessageIndex = loadedMessages.Count - 1;
+                AppendSingleMessage(appended[i], scrollToBottom: wasAtBottom);
+            }
+            SyncActiveChatToCache();
+            UpdateFooterLegend();
+            return;
+        }
+
+        loadedMessages.Clear();
+        loadedMessages.AddRange(fresh);
+        oldestLoadedMessageId = freshOldest;
+        hasMoreHistory = freshHasMore;
+        selectedMessageIndex = wasAtBottom
+            ? loadedMessages.Count - 1
+            : Math.Clamp(selectedMessageIndex, 0, Math.Max(0, loadedMessages.Count - 1));
+        RebuildMessageViews(preserveScroll: !wasAtBottom, scrollToBottom: wasAtBottom);
+        UpdateFooterLegend();
     }
 
     async Task LoadChatMemberCountAsync(ChatItem chat)
@@ -3086,7 +3639,7 @@ sealed partial class MainView : UserControl
         {
             chatTileTemplate.UpdateChatRow(chat);
             RebuildFolderUnreadCounts();
-            RenderFoldersBar();
+            UpdateFolderUnreadBadges();
         });
     }
 
@@ -3127,6 +3680,7 @@ sealed partial class MainView : UserControl
                 selectedMessageIndex += older.Count;
             oldestLoadedMessageId = (int)older[0].Id;
             hasMoreHistory = older.Count >= HistoryPageSize;
+            SyncActiveChatToCache();
             RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
             UpdateFooterLegend();
         }
@@ -3505,9 +4059,9 @@ sealed partial class MainView : UserControl
                 Child = initials,
             };
 
-            if (avatarBitmaps.TryGetValue(msg.SenderId, out Bitmap? cachedBmp))
+            if (avatarBrushes.TryGetValue(msg.SenderId, out ImageBrush? cachedBrush))
             {
-                ApplyBitmapToAvatar(avatar, initials, cachedBmp);
+                ApplyBrushToAvatar(avatar, initials, cachedBrush);
             }
             else if (msg.SenderHasPhoto && msg.SenderId != 0 && avatarLoadCts is not null)
             {
@@ -3916,18 +4470,35 @@ sealed partial class MainView : UserControl
     void TrimMemoryBeforeMediaPlayback()
     {
         LinkedListNode<long>? node = avatarBitmapOrder.First;
-        while (node is not null && avatarBitmapOrder.Count > 18)
+        while (node is not null && avatarBitmapOrder.Count > 24)
         {
             LinkedListNode<long>? next = node.Next;
             long id = node.Value;
             if (!chatTileTemplate.IsPeerRealized(id) && !senderAvatarTargets.ContainsKey(id) && id != activeChatId)
             {
                 avatarBitmapOrder.Remove(node);
+                avatarBrushes.Remove(id);
                 if (avatarBitmaps.Remove(id, out Bitmap? bmp))
                     bmp.Dispose();
             }
             node = next;
         }
+
+        LinkedListNode<long>? photoNode = photoThumbOrder.First;
+        while (photoNode is not null && photoThumbOrder.Count > 6)
+        {
+            LinkedListNode<long>? next = photoNode.Next;
+            long oldId = photoNode.Value;
+            if (!((oldId > 0 && photoTargets.ContainsKey(oldId)) || (oldId < 0 && docThumbTargets.ContainsKey(-oldId))))
+            {
+                photoThumbOrder.Remove(photoNode);
+                if (photoThumbBitmaps.Remove(oldId, out Bitmap? oldBmp))
+                    oldBmp.Dispose();
+            }
+            photoNode = next;
+        }
+
+        TrimChatHistoryCache(8);
         GC.Collect(1, GCCollectionMode.Optimized, false);
     }
 
@@ -4198,17 +4769,17 @@ sealed partial class MainView : UserControl
                     return;
                 }
 
-                CacheAvatarBitmap(senderId, bitmap);
-                chatTileTemplate.ApplyAvatar(senderId, bitmap);
+                ImageBrush brush = CacheAvatarBitmap(senderId, bitmap);
+                chatTileTemplate.ApplyAvatar(senderId, brush);
 
                 if (senderAvatarTargets.TryGetValue(senderId, out var targets))
                 {
                     for (int i = 0; i < targets.Count; i++)
-                        ApplyBitmapToAvatar(targets[i].Avatar, targets[i].Initials, bitmap);
+                        ApplyBrushToAvatar(targets[i].Avatar, targets[i].Initials, brush);
                 }
 
                 if (activeChatId == senderId)
-                    ApplyBitmapToAvatar(chatHeaderAvatar, chatHeaderInitials, bitmap);
+                    ApplyBrushToAvatar(chatHeaderAvatar, chatHeaderInitials, brush);
             });
         }
         catch (OperationCanceledException)
@@ -4510,7 +5081,7 @@ sealed partial class MainView : UserControl
                 if (unreadFlipped)
                 {
                     RebuildFolderUnreadCounts();
-                    RenderFoldersBar();
+                    UpdateFolderUnreadBadges();
                 }
 
                 if (service.Config.NotificationsEnabled
@@ -4561,11 +5132,53 @@ sealed partial class MainView : UserControl
                             selectedMessageIndex = loadedMessages.Count - 1;
                         AppendSingleMessage(item, scrollToBottom: wasAtBottom);
                     }
+                    SyncActiveChatToCache();
                     UpdateFooterLegend();
                 }
 
                 if (!item.IsOutgoing && chat is not null)
                     _ = MarkChatReadAsync(chat, (int)item.Id);
+            }
+            else if (chatCache.TryGetValue(chatId, out CachedChatState? bgCached))
+            {
+                bool existsInBg = false;
+                for (int i = bgCached.Messages.Count - 1; i >= 0; i--)
+                {
+                    if (bgCached.Messages[i].Id == item.Id)
+                    {
+                        existsInBg = true;
+                        break;
+                    }
+                }
+
+                if (!existsInBg)
+                {
+                    if (item.GroupedId != 0
+                        && item.HasPhotoMedia
+                        && item.PhotoMediaId != 0
+                        && bgCached.Messages.Count > 0
+                        && bgCached.Messages[^1].GroupedId == item.GroupedId
+                        && bgCached.Messages[^1].HasPhotoMedia)
+                    {
+                        MessageItem last = bgCached.Messages[^1];
+                        last.AlbumItems ??= new List<MessageItem> { last };
+                        last.AlbumItems.Add(item);
+                        if (string.IsNullOrWhiteSpace(last.Text) && !string.IsNullOrWhiteSpace(item.Text))
+                            last.Text = item.Text;
+                        last.MediaBadge = Loc.T($"Альбом ({last.AlbumItems.Count} фото)", $"Album ({last.AlbumItems.Count} photos)");
+                    }
+                    else
+                    {
+                        bgCached.Messages.Add(item);
+                        if (bgCached.Messages.Count > MaxLoadedMessages)
+                        {
+                            bgCached.Messages.RemoveAt(0);
+                            bgCached.OldestLoadedMessageId = (int)bgCached.Messages[0].Id;
+                            bgCached.HasMoreHistory = true;
+                        }
+                    }
+                    bgCached.LastSyncedTopMsgId = item.Id;
+                }
             }
         });
     }
@@ -4648,6 +5261,16 @@ sealed partial class MainView : UserControl
                     }
                 }
             }
+
+            if (chatCache.TryGetValue(chatId, out CachedChatState? cached))
+            {
+                for (int i = 0; i < cached.Messages.Count; i++)
+                {
+                    MessageItem m = cached.Messages[i];
+                    if (m.IsOutgoing && !m.IsRead && m.Id <= maxId)
+                        m.IsRead = true;
+                }
+            }
         });
     }
 
@@ -4660,17 +5283,54 @@ sealed partial class MainView : UserControl
             allChats.Insert(0, chat);
         }
 
-        int currentIdx = chats.IndexOf(chat);
-        if (currentIdx <= 0 || folders.Count == 0)
+        if (folders.Count == 0)
             return;
 
-        HashSet<long> pinnedSet = new(folders[selectedFolderIndex].PinnedPeerIds);
-        if (pinnedSet.Contains(chat.Id))
+        // Keep every cached folder list ordered without rebuilding all folders.
+        foreach (var kv in folderChatCache)
+        {
+            int fIdx = kv.Key;
+            if (fIdx < 0 || fIdx >= folders.Count)
+                continue;
+            FolderCacheEntry entry = kv.Value;
+            int idxInFolder = entry.Chats.IndexOf(chat);
+            if (idxInFolder <= 0)
+                continue;
+
+            List<long> pinnedIds = folders[fIdx].PinnedPeerIds;
+            if (pinnedIds.Contains(chat.Id))
+                continue;
+
+            int insertAt = 0;
+            if (pinnedIds.Count > 0)
+            {
+                while (insertAt < entry.Chats.Count && pinnedIds.Contains(entry.Chats[insertAt].Id))
+                    insertAt++;
+            }
+
+            if (idxInFolder > insertAt)
+            {
+                entry.Chats.RemoveAt(idxInFolder);
+                entry.Chats.Insert(insertAt, chat);
+                entry.GridItems.RemoveAt(idxInFolder);
+                entry.GridItems.Insert(insertAt, chat);
+            }
+        }
+
+        int currentIdx = chats.IndexOf(chat);
+        if (currentIdx <= 0)
+            return;
+
+        List<long> activePinned = folders[selectedFolderIndex].PinnedPeerIds;
+        if (activePinned.Contains(chat.Id))
             return;
 
         int targetIdx = 0;
-        while (targetIdx < chats.Count && pinnedSet.Contains(chats[targetIdx].Id))
-            targetIdx++;
+        if (activePinned.Count > 0)
+        {
+            while (targetIdx < chats.Count && activePinned.Contains(chats[targetIdx].Id))
+                targetIdx++;
+        }
 
         if (currentIdx <= targetIdx)
             return;
@@ -4687,7 +5347,11 @@ sealed partial class MainView : UserControl
             newSelectedIdx = 0;
 
         selectedChatIndex = newSelectedIdx;
-        chatListGrid.ShowItems(chats.Cast<object>().ToList(), newSelectedIdx, 0, o => ((ChatItem)o).Id);
+        List<object> showList = string.IsNullOrWhiteSpace(searchQuery)
+            && folderChatCache.TryGetValue(selectedFolderIndex, out FolderCacheEntry? activeEntry)
+            ? new List<object>(activeEntry.GridItems)
+            : chats.Cast<object>().ToList();
+        chatListGrid.ShowItems(showList, newSelectedIdx, 0, o => ((ChatItem)o).Id);
     }
 
     void QueueAvatarsForRange(int startIndex, int count, CancellationToken ct)
@@ -4743,11 +5407,11 @@ sealed partial class MainView : UserControl
                     return;
                 }
 
-                CacheAvatarBitmap(chat.Id, bitmap);
-                chatTileTemplate.ApplyAvatar(chat.Id, bitmap);
+                ImageBrush brush = CacheAvatarBitmap(chat.Id, bitmap);
+                chatTileTemplate.ApplyAvatar(chat.Id, brush);
 
                 if (activeChatId == chat.Id)
-                    ApplyBitmapToAvatar(chatHeaderAvatar, chatHeaderInitials, bitmap);
+                    ApplyBrushToAvatar(chatHeaderAvatar, chatHeaderInitials, brush);
             });
         }
         catch (OperationCanceledException)
@@ -4759,24 +5423,27 @@ sealed partial class MainView : UserControl
         }
     }
 
-    void CacheAvatarBitmap(long peerId, Bitmap bitmap)
+    ImageBrush CacheAvatarBitmap(long peerId, Bitmap bitmap)
     {
+        var brush = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
         if (avatarBitmaps.TryGetValue(peerId, out Bitmap? existing))
         {
-            if (ReferenceEquals(existing, bitmap))
-                return;
+            if (ReferenceEquals(existing, bitmap) && avatarBrushes.TryGetValue(peerId, out ImageBrush? existingBrush))
+                return existingBrush;
 
             avatarBitmapOrder.Remove(peerId);
             avatarBitmaps[peerId] = bitmap;
+            avatarBrushes[peerId] = brush;
             avatarBitmapOrder.AddLast(peerId);
-            return;
+            return brush;
         }
 
         avatarBitmaps[peerId] = bitmap;
+        avatarBrushes[peerId] = brush;
         avatarBitmapOrder.AddLast(peerId);
 
         if (avatarBitmapOrder.Count <= MaxCachedAvatarBitmaps)
-            return;
+            return brush;
 
         LinkedListNode<long>? node = avatarBitmapOrder.First;
         while (node is not null && avatarBitmapOrder.Count > MaxCachedAvatarBitmaps)
@@ -4789,11 +5456,13 @@ sealed partial class MainView : UserControl
                 && candidateId != service.AccountUserId)
             {
                 avatarBitmapOrder.Remove(node);
+                avatarBrushes.Remove(candidateId);
                 if (avatarBitmaps.Remove(candidateId, out Bitmap? oldBmp))
                     oldBmp.Dispose();
             }
             node = next;
         }
+        return brush;
     }
 
     void ResetAvatarBitmaps()
@@ -4803,13 +5472,15 @@ sealed partial class MainView : UserControl
         foreach (Bitmap bmp in avatarBitmaps.Values)
             bmp.Dispose();
         avatarBitmaps.Clear();
+        avatarBrushes.Clear();
         avatarBitmapOrder.Clear();
     }
 
-    static void ApplyBitmapToAvatar(Border avatarBorder, TextBlock initialsBlock, Bitmap bitmap)
+    static void ApplyBrushToAvatar(Border avatarBorder, TextBlock initialsBlock, ImageBrush brush)
     {
-        avatarBorder.Background = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
-        initialsBlock.IsVisible = false;
+        avatarBorder.Background = brush;
+        if (initialsBlock.IsVisible)
+            initialsBlock.IsVisible = false;
     }
 
     void SetHeaderAvatarFallback(string initials, string accentHex)
@@ -4821,8 +5492,8 @@ sealed partial class MainView : UserControl
 
     void ApplyHeaderAvatar(ChatItem chat)
     {
-        if (avatarBitmaps.TryGetValue(chat.Id, out Bitmap? bmp))
-            ApplyBitmapToAvatar(chatHeaderAvatar, chatHeaderInitials, bmp);
+        if (avatarBrushes.TryGetValue(chat.Id, out ImageBrush? brush))
+            ApplyBrushToAvatar(chatHeaderAvatar, chatHeaderInitials, brush);
         else
             SetHeaderAvatarFallback(chat.Initials, chat.AccentHex);
     }
@@ -4892,6 +5563,7 @@ sealed partial class MainView : UserControl
                 loadedMessages.Add(sent);
                 selectedMessageIndex = loadedMessages.Count - 1;
                 AppendSingleMessage(sent, scrollToBottom: true);
+                SyncActiveChatToCache(persistToDisk: true);
             }
 
             chat.LastMessage = text.Replace('\n', ' ');
@@ -5396,8 +6068,14 @@ sealed partial class MainView : UserControl
 
     static IBrush ParseBrush(string hex, string fallback)
     {
-        if (Color.TryParse(hex, out Color color))
-            return new SolidColorBrush(color);
-        return new SolidColorBrush(Color.Parse(fallback));
+        string key = string.IsNullOrWhiteSpace(hex) ? fallback : hex;
+        if (ParsedBrushCache.TryGetValue(key, out IBrush? cached))
+            return cached;
+
+        IBrush brush = Color.TryParse(hex, out Color color)
+            ? new SolidColorBrush(color)
+            : new SolidColorBrush(Color.Parse(fallback));
+        ParsedBrushCache[key] = brush;
+        return brush;
     }
 }

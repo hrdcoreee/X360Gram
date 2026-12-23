@@ -73,6 +73,13 @@ sealed class TelegramConfig
 sealed class ChatItem
 {
     public long Id { get; set; }
+
+    [JsonIgnore]
+    string? idKey;
+
+    [JsonIgnore]
+    public string IdKey => idKey ??= Id.ToString();
+
     public string Title { get; set; } = "";
     public string Subtitle { get; set; } = "";
     public string LastMessage { get; set; } = "";
@@ -265,4 +272,13 @@ sealed class DialogsCacheSnapshot
     public string AccountPhone { get; set; } = "";
     public List<ChatItem> Chats { get; set; } = new();
     public List<ChatFolder> Folders { get; set; } = new();
+}
+
+sealed class ChatHistoryCacheSnapshot
+{
+    public long ChatId { get; set; }
+    public int PinnedMessageId { get; set; }
+    public string PinnedText { get; set; } = "";
+    public long LastSyncedTopMsgId { get; set; }
+    public List<MessageItem> Messages { get; set; } = new();
 }
