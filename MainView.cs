@@ -465,21 +465,36 @@ sealed partial class MainView : UserControl
         {
             MessageItem sel = loadedMessages[selectedMessageIndex];
             showStartComments = activeChatIsChannel && !activeChatCanSend && (sel.HasComments || sel.RepliesCount > 0) && HasDirectMediaOrButtonAction(sel);
-            aAction = sel.MediaKind switch
+            if (sel.AlbumItems is { Count: >= 2 } selAlbum)
             {
-                MediaKind.Photo => Loc.T("Открыть фото", "Open photo"),
-                MediaKind.Voice or MediaKind.Audio =>
-                    activeVoiceDocId == sel.DocumentId && inlineVoicePlayer?.State == MediaState.Playing
-                        ? Loc.T("Пауза", "Pause")
-                        : Loc.T("Слушать", "Play"),
-                MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => Loc.T("Смотреть", "Watch"),
-                MediaKind.Poll => sel.Poll is { IsClosed: false } ? Loc.T("Голосовать", "Vote") : "",
-                _ => sel.InlineButtons is { Count: > 0 }
-                    ? Loc.T("Кнопки", "Buttons")
-                    : (activeChatIsChannel && !activeChatCanSend && (sel.HasComments || sel.RepliesCount > 0)
-                        ? Loc.T("Комментарии", "Comments")
-                        : (activeChatCanSend ? Loc.T("Ответить", "Reply") : "")),
-            };
+                if (AlbumHasVideo(selAlbum))
+                {
+                    bool hasPhoto = selAlbum.Any(a => a.MediaKind == MediaKind.Photo);
+                    aAction = hasPhoto ? Loc.T("Выбрать медиа", "Choose media") : Loc.T("Выбрать видео", "Choose video");
+                }
+                else
+                {
+                    aAction = Loc.T("Открыть фото", "Open photo");
+                }
+            }
+            else
+            {
+                aAction = sel.MediaKind switch
+                {
+                    MediaKind.Photo => Loc.T("Открыть фото", "Open photo"),
+                    MediaKind.Voice or MediaKind.Audio =>
+                        activeVoiceDocId == sel.DocumentId && inlineVoicePlayer?.State == MediaState.Playing
+                            ? Loc.T("Пауза", "Pause")
+                            : Loc.T("Слушать", "Play"),
+                    MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => Loc.T("Смотреть", "Watch"),
+                    MediaKind.Poll => sel.Poll is { IsClosed: false } ? Loc.T("Голосовать", "Vote") : "",
+                    _ => sel.InlineButtons is { Count: > 0 }
+                        ? Loc.T("Кнопки", "Buttons")
+                        : (activeChatIsChannel && !activeChatCanSend && (sel.HasComments || sel.RepliesCount > 0)
+                            ? Loc.T("Комментарии", "Comments")
+                            : (activeChatCanSend ? Loc.T("Ответить", "Reply") : "")),
+                };
+            }
         }
 
         var parts = new List<string>(5);
@@ -4354,114 +4369,184 @@ sealed partial class MainView : UserControl
         return rowGrid;
     }
 
+    static bool AlbumHasVideo(List<MessageItem> album)
+    {
+        for (int i = 0; i < album.Count; i++)
+        {
+            if (album[i].MediaKind == MediaKind.Video || album[i].MediaKind == MediaKind.Gif)
+                return true;
+        }
+        return false;
+    }
+
     Control? BuildMediaControl(MessageItem msg)
     {
         ThemePalette p = AppTheme.Current;
 
-        switch (msg.MediaKind)
+        if (msg.AlbumItems is { Count: >= 2 } album)
         {
-            case MediaKind.Photo when msg.AlbumItems is { Count: >= 2 } album:
+            bool hasVideo = AlbumHasVideo(album);
+            int previewCount = Math.Min(4, album.Count);
+            bool anyCached = false;
+            for (int ai = 0; ai < previewCount; ai++)
+            {
+                MessageItem a = album[ai];
+                if (a.MediaKind == MediaKind.Photo && photoThumbBitmaps.ContainsKey(a.PhotoMediaId))
                 {
-                    int previewCount = Math.Min(4, album.Count);
-                    bool anyCached = false;
-                    for (int ai = 0; ai < previewCount; ai++)
+                    anyCached = true;
+                    break;
+                }
+                if ((a.MediaKind == MediaKind.Video || a.MediaKind == MediaKind.Gif) && photoThumbBitmaps.ContainsKey(-a.DocumentId))
+                {
+                    anyCached = true;
+                    break;
+                }
+            }
+
+            if (!hasVideo && !service.Config.AutoLoadPhotos && !anyCached)
+            {
+                return new Border
+                {
+                    Background = p.ReplyBg,
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(14, 10),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Child = new TextBlock
                     {
-                        if (photoThumbBitmaps.ContainsKey(album[ai].PhotoMediaId))
+                        Text = Loc.T($"Альбом ({album.Count} фото)  ·  A — открыть", $"Album ({album.Count} photos)  ·  A — open"),
+                        FontSize = AppTheme.Fs(14),
+                        FontWeight = FontWeight.SemiBold,
+                        Foreground = p.Accent,
+                    },
+                };
+            }
+
+            int rows = previewCount > 2 ? 2 : 1;
+            var grid = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("194,194"),
+                RowDefinitions = new RowDefinitions(rows == 2 ? "132,132" : "132"),
+            };
+
+            for (int ai = 0; ai < previewCount; ai++)
+            {
+                MessageItem item = album[ai];
+                int col = ai % 2;
+                int row = ai / 2;
+                bool isVid = item.MediaKind == MediaKind.Video || item.MediaKind == MediaKind.Gif;
+
+                var tileImg = new Image { Stretch = Stretch.UniformToFill };
+                var tileStatus = new TextBlock
+                {
+                    Text = isVid
+                        ? (item.HasDocumentThumb ? "..." : (item.MediaKind == MediaKind.Gif ? "GIF" : Loc.T("Видео", "Video")))
+                        : "...",
+                    FontSize = AppTheme.Fs(13),
+                    Foreground = p.TextMuted,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                var tileInner = new Grid();
+                tileInner.Children.Add(tileStatus);
+                tileInner.Children.Add(tileImg);
+
+                if (isVid)
+                {
+                    var playIcon = CreatePlayTriangle(14, Brushes.White);
+                    playIcon.Margin = new Thickness(2, 0, 0, 0);
+                    tileInner.Children.Add(new Border
+                    {
+                        Width = 36,
+                        Height = 36,
+                        CornerRadius = new CornerRadius(18),
+                        Background = OverlayScrimBrush,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Child = playIcon,
+                    });
+                    tileInner.Children.Add(new Border
+                    {
+                        Background = DurationPillBrush,
+                        CornerRadius = new CornerRadius(6),
+                        Padding = new Thickness(6, 1),
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                        Margin = new Thickness(6, 0, 0, 6),
+                        Child = new TextBlock
                         {
-                            anyCached = true;
-                            break;
-                        }
+                            Text = item.MediaKind == MediaKind.Gif ? "GIF" : FormatDuration(item.MediaDuration),
+                            FontSize = 11,
+                            FontWeight = FontWeight.SemiBold,
+                            Foreground = Brushes.White,
+                        },
+                    });
+
+                    long docCacheKey = -item.DocumentId;
+                    if (photoThumbBitmaps.TryGetValue(docCacheKey, out Bitmap? cachedVidThumb))
+                    {
+                        tileImg.Source = cachedVidThumb;
+                        tileStatus.IsVisible = false;
                     }
-
-                    if (!service.Config.AutoLoadPhotos && !anyCached)
+                    else if (item.HasDocumentThumb && photoLoadCts is not null)
                     {
-                        return new Border
-                        {
-                            Background = p.ReplyBg,
-                            CornerRadius = new CornerRadius(8),
-                            Padding = new Thickness(14, 10),
-                            HorizontalAlignment = HorizontalAlignment.Left,
-                            Child = new TextBlock
-                            {
-                                Text = Loc.T($"Альбом ({album.Count} фото)  ·  A — открыть", $"Album ({album.Count} photos)  ·  A — open"),
-                                FontSize = AppTheme.Fs(14),
-                                FontWeight = FontWeight.SemiBold,
-                                Foreground = p.Accent,
-                            },
-                        };
+                        docThumbTargets[item.DocumentId] = (tileImg, tileStatus);
+                        _ = LoadDocumentThumbAsync(item.DocumentId, 240, photoLoadCts.Token);
                     }
-
-                    int rows = previewCount > 2 ? 2 : 1;
-                    var grid = new Grid
+                }
+                else
+                {
+                    if (!service.Config.AutoLoadPhotos && !photoThumbBitmaps.ContainsKey(item.PhotoMediaId))
                     {
-                        ColumnDefinitions = new ColumnDefinitions("194,194"),
-                        RowDefinitions = new RowDefinitions(rows == 2 ? "132,132" : "132"),
-                    };
-
-                    for (int ai = 0; ai < previewCount; ai++)
-                    {
-                        MessageItem photoItem = album[ai];
-                        int col = ai % 2;
-                        int row = ai / 2;
-
-                        var tileImg = new Image { Stretch = Stretch.UniformToFill };
-                        var tileStatus = new TextBlock
-                        {
-                            Text = "...",
-                            FontSize = AppTheme.Fs(13),
-                            Foreground = p.TextMuted,
-                            HorizontalAlignment = HorizontalAlignment.Center,
-                            VerticalAlignment = VerticalAlignment.Center,
-                        };
-                        var tileInner = new Grid();
-                        tileInner.Children.Add(tileStatus);
-                        tileInner.Children.Add(tileImg);
-
-                        if (ai == 3 && album.Count > 4)
-                        {
-                            tileInner.Children.Add(new Border
-                            {
-                                Background = OverlayScrimBrush,
-                                Child = new TextBlock
-                                {
-                                    Text = $"+{album.Count - 4}",
-                                    FontSize = AppTheme.Fs(20),
-                                    FontWeight = FontWeight.Bold,
-                                    Foreground = Brushes.White,
-                                    HorizontalAlignment = HorizontalAlignment.Center,
-                                    VerticalAlignment = VerticalAlignment.Center,
-                                },
-                            });
-                        }
-
-                        var tileBorder = new Border
-                        {
-                            Background = p.ReplyBg,
-                            CornerRadius = new CornerRadius(6),
-                            ClipToBounds = true,
-                            Margin = new Thickness(col == 1 ? 4 : 0, row == 1 ? 4 : 0, 0, 0),
-                            Child = tileInner,
-                        };
-
-                        if (photoThumbBitmaps.TryGetValue(photoItem.PhotoMediaId, out Bitmap? cachedThumb))
-                        {
-                            tileImg.Source = cachedThumb;
-                            tileStatus.IsVisible = false;
-                        }
-                        else if (photoLoadCts is not null)
-                        {
-                            photoTargets[photoItem.PhotoMediaId] = (tileImg, tileStatus);
-                            _ = LoadMessagePhotoThumbAsync(photoItem.PhotoMediaId, photoLoadCts.Token);
-                        }
-
-                        Grid.SetColumn(tileBorder, col);
-                        Grid.SetRow(tileBorder, row);
-                        grid.Children.Add(tileBorder);
+                        tileStatus.Text = Loc.T("Фото", "Photo");
                     }
-
-                    return grid;
+                    else if (photoThumbBitmaps.TryGetValue(item.PhotoMediaId, out Bitmap? cachedThumb))
+                    {
+                        tileImg.Source = cachedThumb;
+                        tileStatus.IsVisible = false;
+                    }
+                    else if (photoLoadCts is not null)
+                    {
+                        photoTargets[item.PhotoMediaId] = (tileImg, tileStatus);
+                        _ = LoadMessagePhotoThumbAsync(item.PhotoMediaId, photoLoadCts.Token);
+                    }
                 }
 
+                if (ai == 3 && album.Count > 4)
+                {
+                    tileInner.Children.Add(new Border
+                    {
+                        Background = OverlayScrimBrush,
+                        Child = new TextBlock
+                        {
+                            Text = $"+{album.Count - 4}",
+                            FontSize = AppTheme.Fs(20),
+                            FontWeight = FontWeight.Bold,
+                            Foreground = Brushes.White,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        },
+                    });
+                }
+
+                var tileBorder = new Border
+                {
+                    Background = p.ReplyBg,
+                    CornerRadius = new CornerRadius(6),
+                    ClipToBounds = true,
+                    Margin = new Thickness(col == 1 ? 4 : 0, row == 1 ? 4 : 0, 0, 0),
+                    Child = tileInner,
+                };
+
+                Grid.SetColumn(tileBorder, col);
+                Grid.SetRow(tileBorder, row);
+                grid.Children.Add(tileBorder);
+            }
+
+            return grid;
+        }
+
+        switch (msg.MediaKind)
+        {
             case MediaKind.Photo when msg.PhotoMediaId != 0:
                 {
                     if (!service.Config.AutoLoadPhotos && !photoThumbBitmaps.ContainsKey(msg.PhotoMediaId))
@@ -4774,11 +4859,72 @@ sealed partial class MainView : UserControl
     }
 
     static bool HasDirectMediaOrButtonAction(MessageItem msg) =>
-        (msg.MediaKind == MediaKind.Photo && msg.PhotoMediaId != 0)
+        msg.AlbumItems is { Count: >= 2 }
+        || (msg.MediaKind == MediaKind.Photo && msg.PhotoMediaId != 0)
         || ((msg.MediaKind == MediaKind.Voice || msg.MediaKind == MediaKind.Audio) && msg.DocumentId != 0)
         || ((msg.MediaKind == MediaKind.VideoNote || msg.MediaKind == MediaKind.Video || msg.MediaKind == MediaKind.Gif) && msg.DocumentId != 0)
         || (msg.MediaKind == MediaKind.Poll && msg.Poll is { IsClosed: false })
         || msg.InlineButtons is { Count: > 0 };
+
+    void OpenAlbumPickerModal(MessageItem msg)
+    {
+        if (msg.AlbumItems is not { Count: >= 2 } album)
+            return;
+
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = string.IsNullOrWhiteSpace(msg.MediaBadge)
+            ? Loc.T("Медиа в посте", "Post media")
+            : msg.MediaBadge;
+        actionModalSubtitle.Text = !string.IsNullOrWhiteSpace(msg.Text)
+            ? msg.Text.Replace('\n', ' ')
+            : Loc.T("Выберите видео или фото", "Choose a video or photo");
+
+        for (int i = 0; i < album.Count; i++)
+        {
+            MessageItem item = album[i];
+            if (item.MediaKind == MediaKind.Video || item.MediaKind == MediaKind.Gif)
+            {
+                string label = item.MediaKind == MediaKind.Gif
+                    ? $"GIF {i + 1}"
+                    : Loc.T($"Видео {i + 1}", $"Video {i + 1}");
+                string meta = item.MediaKind == MediaKind.Gif
+                    ? (item.DocumentSize > 0 ? FormatBytes(item.DocumentSize) : "GIF")
+                    : (item.DocumentSize > 0 ? $"{FormatDuration(item.MediaDuration)} · {FormatBytes(item.DocumentSize)}" : FormatDuration(item.MediaDuration));
+                string captionFallback = msg.Text;
+                actionEntries.Add(new MenuRowEntry(label, () => meta, () =>
+                {
+                    CloseActionModal();
+                    _ = OpenVideoOverlayAsync(item, captionFallback);
+                    return Task.CompletedTask;
+                }));
+            }
+            else if (item.HasPhotoMedia && item.PhotoMediaId != 0)
+            {
+                string label = Loc.T($"Фото {i + 1}", $"Photo {i + 1}");
+                string meta = Loc.T("Открыть", "Open");
+                long targetPhotoId = item.PhotoMediaId;
+                actionEntries.Add(new MenuRowEntry(label, () => meta, () =>
+                {
+                    CloseActionModal();
+                    OpenPhotoViewer(targetPhotoId);
+                    return Task.CompletedTask;
+                }));
+            }
+        }
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Закрыть", "Close"), false, () =>
+        {
+            CloseActionModal();
+            return Task.CompletedTask;
+        }));
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionModalScroll.ScrollToTop();
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
 
     string GetPostCommentsButtonHint(MessageItem msg)
     {
@@ -4797,6 +4943,15 @@ sealed partial class MainView : UserControl
         }
 
         MessageItem msg = loadedMessages[selectedMessageIndex];
+        if (msg.AlbumItems is { Count: >= 2 } album)
+        {
+            if (AlbumHasVideo(album))
+                OpenAlbumPickerModal(msg);
+            else
+                OpenPhotoViewer(msg.PhotoMediaId);
+            return;
+        }
+
         switch (msg.MediaKind)
         {
             case MediaKind.Photo when msg.PhotoMediaId != 0:
@@ -4995,13 +5150,14 @@ sealed partial class MainView : UserControl
         }
     }
 
-    async Task OpenVideoOverlayAsync(MessageItem msg)
+    async Task OpenVideoOverlayAsync(MessageItem msg, string? captionFallback = null)
     {
         StopVoicePlayback();
 
         bool isRound = msg.MediaKind == MediaKind.VideoNote;
         string title = string.IsNullOrWhiteSpace(msg.Sender) ? msg.MediaBadge : $"{msg.Sender} · {msg.MediaBadge}";
-        mediaPlayerOverlay.ShowLoading(title, msg.Text, isRound);
+        string caption = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : (captionFallback ?? "");
+        mediaPlayerOverlay.ShowLoading(title, caption, isRound);
         FocusHelper.Focus(this);
 
         string? filePath = await service.DownloadDocumentToFileAsync(msg.DocumentId, "mp4");
@@ -5432,11 +5588,10 @@ sealed partial class MainView : UserControl
                 {
                     bool wasAtBottom = selectedMessageIndex >= loadedMessages.Count - 1;
                     if (item.GroupedId != 0
-                        && item.HasPhotoMedia
-                        && item.PhotoMediaId != 0
+                        && TelegramService.IsAlbumMedia(item)
                         && loadedMessages.Count > 0
                         && loadedMessages[^1].GroupedId == item.GroupedId
-                        && loadedMessages[^1].HasPhotoMedia)
+                        && TelegramService.IsAlbumMedia(loadedMessages[^1]))
                     {
                         MessageItem last = loadedMessages[^1];
                         if (last.AlbumItems is null)
@@ -5444,7 +5599,7 @@ sealed partial class MainView : UserControl
                         last.AlbumItems.Add(item);
                         if (string.IsNullOrWhiteSpace(last.Text) && !string.IsNullOrWhiteSpace(item.Text))
                             last.Text = item.Text;
-                        last.MediaBadge = Loc.T($"Альбом ({last.AlbumItems.Count} фото)", $"Album ({last.AlbumItems.Count} photos)");
+                        last.MediaBadge = TelegramService.FormatAlbumBadge(last.AlbumItems);
                         RebuildMessageViews(preserveScroll: false, scrollToBottom: wasAtBottom);
                     }
                     else
@@ -5476,18 +5631,17 @@ sealed partial class MainView : UserControl
                 if (!existsInBg)
                 {
                     if (item.GroupedId != 0
-                        && item.HasPhotoMedia
-                        && item.PhotoMediaId != 0
+                        && TelegramService.IsAlbumMedia(item)
                         && bgCached.Messages.Count > 0
                         && bgCached.Messages[^1].GroupedId == item.GroupedId
-                        && bgCached.Messages[^1].HasPhotoMedia)
+                        && TelegramService.IsAlbumMedia(bgCached.Messages[^1]))
                     {
                         MessageItem last = bgCached.Messages[^1];
                         last.AlbumItems ??= new List<MessageItem> { last };
                         last.AlbumItems.Add(item);
                         if (string.IsNullOrWhiteSpace(last.Text) && !string.IsNullOrWhiteSpace(item.Text))
                             last.Text = item.Text;
-                        last.MediaBadge = Loc.T($"Альбом ({last.AlbumItems.Count} фото)", $"Album ({last.AlbumItems.Count} photos)");
+                        last.MediaBadge = TelegramService.FormatAlbumBadge(last.AlbumItems);
                     }
                     else
                     {

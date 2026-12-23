@@ -2034,6 +2034,29 @@ sealed class TelegramService : IDisposable
         return CollapsePhotoAlbums(items);
     }
 
+    public static bool IsAlbumMedia(MessageItem m) =>
+        (m.HasPhotoMedia && m.PhotoMediaId != 0)
+        || ((m.MediaKind == MediaKind.Video || m.MediaKind == MediaKind.Gif) && m.DocumentId != 0);
+
+    public static string FormatAlbumBadge(IReadOnlyList<MessageItem> album)
+    {
+        int photos = 0;
+        int videos = 0;
+        for (int i = 0; i < album.Count; i++)
+        {
+            if (album[i].MediaKind == MediaKind.Photo)
+                photos++;
+            else if (album[i].MediaKind == MediaKind.Video || album[i].MediaKind == MediaKind.Gif)
+                videos++;
+        }
+
+        if (videos > 0 && photos == 0)
+            return Loc.T($"Альбом ({videos} видео)", $"Album ({videos} videos)");
+        if (photos > 0 && videos == 0)
+            return Loc.T($"Альбом ({photos} фото)", $"Album ({photos} photos)");
+        return Loc.T($"Альбом ({album.Count} медиа)", $"Album ({album.Count} media)");
+    }
+
     public static List<MessageItem> CollapsePhotoAlbums(List<MessageItem> raw)
     {
         if (raw.Count < 2)
@@ -2044,7 +2067,7 @@ sealed class TelegramService : IDisposable
         while (i < raw.Count)
         {
             MessageItem cur = raw[i];
-            if (cur.GroupedId == 0 || !cur.HasPhotoMedia || cur.PhotoMediaId == 0)
+            if (cur.GroupedId == 0 || !IsAlbumMedia(cur))
             {
                 result.Add(cur);
                 i++;
@@ -2054,8 +2077,7 @@ sealed class TelegramService : IDisposable
             int j = i + 1;
             while (j < raw.Count
                 && raw[j].GroupedId == cur.GroupedId
-                && raw[j].HasPhotoMedia
-                && raw[j].PhotoMediaId != 0)
+                && IsAlbumMedia(raw[j]))
             {
                 j++;
             }
@@ -2073,10 +2095,18 @@ sealed class TelegramService : IDisposable
                         cur.HasComments = true;
                     if (raw[k].RepliesCount > cur.RepliesCount)
                         cur.RepliesCount = raw[k].RepliesCount;
+                    if (raw[k].Views > cur.Views)
+                        cur.Views = raw[k].Views;
+                    if (cur.Reactions is null && raw[k].Reactions is not null)
+                        cur.Reactions = raw[k].Reactions;
+                    if (cur.InlineButtons is null && raw[k].InlineButtons is not null)
+                        cur.InlineButtons = raw[k].InlineButtons;
+                    if (string.IsNullOrWhiteSpace(cur.ForwardedFrom) && !string.IsNullOrWhiteSpace(raw[k].ForwardedFrom))
+                        cur.ForwardedFrom = raw[k].ForwardedFrom;
                 }
                 cur.AlbumItems = group;
                 cur.Text = caption;
-                cur.MediaBadge = Loc.T($"Альбом ({group.Count} фото)", $"Album ({group.Count} photos)");
+                cur.MediaBadge = FormatAlbumBadge(group);
             }
 
             result.Add(cur);
