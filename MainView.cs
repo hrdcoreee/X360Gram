@@ -319,6 +319,7 @@ sealed partial class MainView : UserControl
         service.ConnectionLost += OnServiceConnectionLost;
         service.PollUpdated += OnServicePollUpdated;
         service.MessageReactionsUpdated += OnServiceMessageReactionsUpdated;
+        service.ChatMuteChanged += OnServiceChatMuteChanged;
 
         AttachedToVisualTree += OnAttached;
         DetachedFromVisualTree += OnDetached;
@@ -1454,6 +1455,34 @@ sealed partial class MainView : UserControl
     void OnServiceSyncStateChanged(SyncPhase phase)
     {
         Dispatcher.UIThread.Post(UpdateStatusBadge);
+    }
+
+    void OnServiceChatMuteChanged(long chatId, bool isMuted)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            ChatItem? chat = null;
+            for (int i = 0; i < allChats.Count; i++)
+            {
+                if (allChats[i].Id == chatId)
+                {
+                    chat = allChats[i];
+                    break;
+                }
+            }
+
+            if (chat is null || chat.IsMuted == isMuted)
+                return;
+
+            chat.IsMuted = isMuted;
+            chatTileTemplate.UpdateChatRow(chat);
+            if (folders.Any(f => f.ExcludeMuted))
+            {
+                RebuildFolderCaches();
+                UpdateFolderUnreadBadges();
+            }
+            service.SaveCachedDialogs(allChats, folders);
+        });
     }
 
     static string FormatCommentsHeaderSubtitle(string channelTitle, int count) =>
@@ -2934,6 +2963,12 @@ sealed partial class MainView : UserControl
             {
                 chat.IsMuted = nextMuted;
                 chatTileTemplate.UpdateChatRow(chat);
+                if (folders.Any(f => f.ExcludeMuted))
+                {
+                    RebuildFolderCaches();
+                    UpdateFolderUnreadBadges();
+                }
+                service.SaveCachedDialogs(allChats, folders);
                 ShowToast("X360Gram", nextMuted ? Loc.T("Уведомления отключены", "Notifications muted") : Loc.T("Уведомления включены", "Notifications unmuted"));
             }
             else
@@ -3353,6 +3388,12 @@ sealed partial class MainView : UserControl
                 {
                     existingChat.IsMuted = nextMuted;
                     chatTileTemplate.UpdateChatRow(existingChat);
+                    if (folders.Any(f => f.ExcludeMuted))
+                    {
+                        RebuildFolderCaches();
+                        UpdateFolderUnreadBadges();
+                    }
+                    service.SaveCachedDialogs(allChats, folders);
                 }
                 RenderMenuList(peerActionsPanel, profileEntries, selectedProfileIndex);
                 ShowToast("X360Gram", nextMuted ? Loc.T("Уведомления отключены", "Notifications muted") : Loc.T("Уведомления включены", "Notifications unmuted"));

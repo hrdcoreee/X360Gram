@@ -69,6 +69,7 @@ sealed class TelegramService : IDisposable
     public event Action<string>? ConnectionLost;
     public event Action<long, PollData>? PollUpdated;
     public event Action<long, int, List<ReactionItem>>? MessageReactionsUpdated;
+    public event Action<long, bool>? ChatMuteChanged;
 
     public static (string Emoticon, string DisplayName)[] GetQuickReactions() => new[]
     {
@@ -144,6 +145,9 @@ sealed class TelegramService : IDisposable
 
     Client? client;
     bool resumeOnlyMode;
+    bool defaultUsersMuted;
+    bool defaultChatsMuted;
+    bool defaultBroadcastsMuted;
     readonly ConcurrentDictionary<long, InputPeer> peersById = new();
     readonly ConcurrentDictionary<long, IPeerInfo> peerInfosById = new();
     readonly ConcurrentDictionary<long, User> usersById = new();
@@ -508,6 +512,9 @@ sealed class TelegramService : IDisposable
         readOutboxMaxByChat.Clear();
         chatMemberCounts.Clear();
         pinnedByChat.Clear();
+        defaultUsersMuted = false;
+        defaultChatsMuted = false;
+        defaultBroadcastsMuted = false;
     }
 
     Client CreateClient()
@@ -850,6 +857,33 @@ sealed class TelegramService : IDisposable
                             {
                                 List<ReactionItem> mapped = MapReactions(umr.reactions) ?? new List<ReactionItem>();
                                 MessageReactionsUpdated?.Invoke(peerId, umr.msg_id, mapped);
+                            }
+                            break;
+                        }
+
+                    case UpdateNotifySettings uns:
+                        {
+                            DateTime nowUtc = GetReferenceUtcNow();
+                            switch (uns.peer)
+                            {
+                                case NotifyUsers:
+                                    defaultUsersMuted = ResolveIsMuted(uns.notify_settings, false, nowUtc);
+                                    break;
+                                case NotifyChats:
+                                    defaultChatsMuted = ResolveIsMuted(uns.notify_settings, false, nowUtc);
+                                    break;
+                                case NotifyBroadcasts:
+                                    defaultBroadcastsMuted = ResolveIsMuted(uns.notify_settings, false, nowUtc);
+                                    break;
+                                case NotifyPeer { peer: Peer p }:
+                                    {
+                                        long peerId = p.ID;
+                                        bool isUser = usersById.ContainsKey(peerId);
+                                        bool isChannel = chatsById.TryGetValue(peerId, out ChatBase? cb) && cb is Channel ch && ch.IsChannel;
+                                        bool muted = ResolveIsMuted(uns.notify_settings, GetDefaultMutedForPeer(isUser, isChannel), nowUtc);
+                                        ChatMuteChanged?.Invoke(peerId, muted);
+                                        break;
+                                    }
                             }
                             break;
                         }
@@ -1239,6 +1273,66 @@ sealed class TelegramService : IDisposable
         }
     }
 
+    DateTime GetReferenceUtcNow()
+    {
+        DateTime nowUtc = DateTime.UtcNow;
+        if (client?.TLConfig is { date: DateTime serverDate }
+            && serverDate > new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+            && Math.Abs((nowUtc - serverDate).TotalDays) > 1)
+        {
+            return serverDate;
+        }
+        return nowUtc;
+    }
+
+    static bool ResolveIsMuted(PeerNotifySettings? settings, bool fallbackDefault, DateTime nowUtc)
+    {
+        if (settings is null)
+            return fallbackDefault;
+
+        if (settings.flags.HasFlag(PeerNotifySettings.Flags.has_silent) && settings.silent)
+            return true;
+
+        if (settings.flags.HasFlag(PeerNotifySettings.Flags.has_mute_until))
+        {
+            if (settings.mute_until != default && (settings.mute_until.Year >= 2038 || settings.mute_until > nowUtc))
+                return true;
+            return false;
+        }
+
+        if (settings.flags.HasFlag(PeerNotifySettings.Flags.has_silent))
+            return false;
+
+        return fallbackDefault;
+    }
+
+    bool GetDefaultMutedForPeer(bool isUser, bool isChannel) =>
+        isUser ? defaultUsersMuted : (isChannel ? defaultBroadcastsMuted : defaultChatsMuted);
+
+    async Task RefreshDefaultNotifySettingsAsync(DateTime nowUtc, CancellationToken ct)
+    {
+        if (client is null)
+            return;
+
+        async Task<bool> FetchDefaultMutedAsync(InputNotifyPeerBase target)
+        {
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                PeerNotifySettings ns = await client.Account_GetNotifySettings(target).ConfigureAwait(false);
+                return ResolveIsMuted(ns, fallbackDefault: false, nowUtc);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        defaultUsersMuted = await FetchDefaultMutedAsync(new InputNotifyUsers()).ConfigureAwait(false);
+        defaultChatsMuted = await FetchDefaultMutedAsync(new InputNotifyChats()).ConfigureAwait(false);
+        defaultBroadcastsMuted = await FetchDefaultMutedAsync(new InputNotifyBroadcasts()).ConfigureAwait(false);
+    }
+
     public async Task<List<ChatItem>> GetChatsAsync(CancellationToken ct = default)
     {
         LoginState state = await ConnectAsync(ct).ConfigureAwait(false);
@@ -1255,7 +1349,8 @@ sealed class TelegramService : IDisposable
 
             IngestUsersAndChats(dialogs.users, dialogs.chats);
 
-            DateTime nowUtc = DateTime.UtcNow;
+            DateTime nowUtc = GetReferenceUtcNow();
+            await RefreshDefaultNotifySettingsAsync(nowUtc, ct).ConfigureAwait(false);
             var result = new List<ChatItem>();
             foreach (DialogBase dialogBase in dialogs.dialogs)
             {
@@ -1326,9 +1421,8 @@ sealed class TelegramService : IDisposable
                 if (participantsCount > 0)
                     subtitle = FormatMembersSubtitle(participantsCount, 0, isChannel);
 
-                bool isMuted = dialog.notify_settings is not null &&
-                    dialog.notify_settings.mute_until != default &&
-                    dialog.notify_settings.mute_until > nowUtc;
+                bool defaultMuted = GetDefaultMutedForPeer(isUser, isChannel);
+                bool isMuted = ResolveIsMuted(dialog.notify_settings, defaultMuted, nowUtc);
 
                 MessageBase? topMsg = dialogs.messages.FirstOrDefault(m => m.ID == dialog.top_message && m.Peer?.ID == peerId);
                 readOutboxMaxByChat[peerId] = dialog.read_outbox_max_id;
@@ -3048,8 +3142,9 @@ sealed class TelegramService : IDisposable
         {
             var settings = new InputPeerNotifySettings
             {
-                flags = InputPeerNotifySettings.Flags.has_mute_until,
-                mute_until = mute ? DateTime.UtcNow.AddYears(10) : DateTime.MinValue,
+                flags = InputPeerNotifySettings.Flags.has_mute_until | InputPeerNotifySettings.Flags.has_silent,
+                mute_until = mute ? new DateTime(2038, 1, 19, 0, 0, 0, DateTimeKind.Utc) : DateTime.MinValue,
+                silent = mute,
             };
             await client.Account_UpdateNotifySettings(new InputNotifyPeer { peer = peer }, settings).ConfigureAwait(false);
             return true;
