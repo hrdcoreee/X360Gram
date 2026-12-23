@@ -445,9 +445,11 @@ sealed partial class MainView : UserControl
         }
 
         string aAction = activeChatCanSend ? Loc.T("Ответить", "Reply") : "";
+        bool showStartComments = false;
         if (selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count)
         {
             MessageItem sel = loadedMessages[selectedMessageIndex];
+            showStartComments = activeChatIsChannel && !activeChatCanSend && (sel.HasComments || sel.RepliesCount > 0) && HasDirectMediaOrButtonAction(sel);
             aAction = sel.MediaKind switch
             {
                 MediaKind.Photo => Loc.T("Открыть фото", "Open photo"),
@@ -471,6 +473,8 @@ sealed partial class MainView : UserControl
         parts.Add(Loc.T("Y Действия", "Y Actions"));
         if (activeChatCanSend)
             parts.Add(Loc.T("START Написать", "START Write"));
+        else if (showStartComments)
+            parts.Add(Loc.T("START Комментарии", "START Comments"));
         parts.Add(Loc.T("B К чатам", "B Chats"));
         parts.Add(Loc.T("X Настройки", "X Settings"));
         footerLegend.Text = string.Join("   ", parts);
@@ -3994,9 +3998,10 @@ sealed partial class MainView : UserControl
 
         if (activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
         {
+            string btnHint = GetPostCommentsButtonHint(msg);
             string cText = msg.RepliesCount > 0
-                ? Loc.T($"Комментарии ({TelegramService.FormatCompactCount(msg.RepliesCount)})  ·  A", $"Comments ({TelegramService.FormatCompactCount(msg.RepliesCount)})  ·  A")
-                : Loc.T("Комментарии  ·  A", "Comments  ·  A");
+                ? Loc.T($"Комментарии ({TelegramService.FormatCompactCount(msg.RepliesCount)})  ·  {btnHint}", $"Comments ({TelegramService.FormatCompactCount(msg.RepliesCount)})  ·  {btnHint}")
+                : Loc.T($"Комментарии  ·  {btnHint}", $"Comments  ·  {btnHint}");
             content.Children.Add(new Border
             {
                 BorderBrush = p.BorderSubtle,
@@ -4500,6 +4505,20 @@ sealed partial class MainView : UserControl
 
         TrimChatHistoryCache(8);
         GC.Collect(1, GCCollectionMode.Optimized, false);
+    }
+
+    static bool HasDirectMediaOrButtonAction(MessageItem msg) =>
+        (msg.MediaKind == MediaKind.Photo && msg.PhotoMediaId != 0)
+        || ((msg.MediaKind == MediaKind.Voice || msg.MediaKind == MediaKind.Audio) && msg.DocumentId != 0)
+        || ((msg.MediaKind == MediaKind.VideoNote || msg.MediaKind == MediaKind.Video || msg.MediaKind == MediaKind.Gif) && msg.DocumentId != 0)
+        || (msg.MediaKind == MediaKind.Poll && msg.Poll is { IsClosed: false })
+        || msg.InlineButtons is { Count: > 0 };
+
+    string GetPostCommentsButtonHint(MessageItem msg)
+    {
+        if (activeChatCanSend)
+            return "Y";
+        return HasDirectMediaOrButtonAction(msg) ? "START" : "A";
     }
 
     void ActivateSelectedMessage()
@@ -5988,7 +6007,15 @@ sealed partial class MainView : UserControl
 
             case GamePadButton.Start:
                 if (activeChatCanSend)
+                {
                     OpenComposer(replyTo: null);
+                }
+                else if (focusOnMessages && activeChatIsChannel && selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count)
+                {
+                    MessageItem sel = loadedMessages[selectedMessageIndex];
+                    if (sel.HasComments || sel.RepliesCount > 0)
+                        _ = OpenCommentsModalAsync(sel);
+                }
                 e.Handled = true;
                 break;
 

@@ -1975,6 +1975,10 @@ sealed class TelegramService : IDisposable
                     group.Add(raw[k]);
                     if (string.IsNullOrWhiteSpace(caption) && !string.IsNullOrWhiteSpace(raw[k].Text))
                         caption = raw[k].Text;
+                    if (raw[k].HasComments)
+                        cur.HasComments = true;
+                    if (raw[k].RepliesCount > cur.RepliesCount)
+                        cur.RepliesCount = raw[k].RepliesCount;
                 }
                 cur.AlbumItems = group;
                 cur.Text = caption;
