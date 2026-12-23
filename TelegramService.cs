@@ -289,7 +289,7 @@ sealed class TelegramService : IDisposable
     Client CreateClient()
     {
         var c = new Client(GetWTelegramConfig);
-        if (IsUsingProxy && Uri.TryCreate(Config.ProxyUrl.Trim(), UriKind.Absolute, out Uri? proxyUri))
+        if (IsUsingProxy && TryNormalizeProxyUri(Config.ProxyUrl, out Uri? proxyUri, out _) && proxyUri is not null)
         {
             string user = Config.ProxyUser;
             string pass = Config.ProxyPass;
@@ -318,12 +318,42 @@ sealed class TelegramService : IDisposable
         return state == LoginState.Connected;
     }
 
+    public static bool TryNormalizeProxyUri(string? raw, out Uri? uri, out string normalized)
+    {
+        uri = null;
+        normalized = "";
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        string trimmed = raw.Trim();
+        if (!trimmed.Contains("://", StringComparison.Ordinal))
+            trimmed = "socks5://" + trimmed;
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? parsed)
+            || string.IsNullOrWhiteSpace(parsed.Host)
+            || parsed.Port <= 0)
+        {
+            return false;
+        }
+
+        if (!parsed.Scheme.Equals("socks5", StringComparison.OrdinalIgnoreCase)
+            && !parsed.Scheme.Equals("socks5h", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        uri = parsed;
+        normalized = $"{parsed.Scheme.ToLowerInvariant()}://{parsed.Host}:{parsed.Port}";
+        return true;
+    }
+
     void UpdateProxyState()
     {
-        if (!string.IsNullOrWhiteSpace(Config.ProxyUrl) && Uri.TryCreate(Config.ProxyUrl.Trim(), UriKind.Absolute, out Uri? uri))
+        bool enabled = Config.ProxyEnabled ?? !string.IsNullOrWhiteSpace(Config.ProxyUrl);
+        if (enabled && TryNormalizeProxyUri(Config.ProxyUrl, out Uri? uri, out _) && uri is not null)
         {
             IsUsingProxy = true;
-            ProxyLabel = $"{uri.Scheme.ToUpperInvariant()} {uri.Host}:{uri.Port}";
+            ProxyLabel = $"SOCKS5 {uri.Host}:{uri.Port}";
         }
         else
         {

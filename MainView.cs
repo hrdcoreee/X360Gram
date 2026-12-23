@@ -158,6 +158,7 @@ sealed partial class MainView : UserControl
     string draftProxyUrl = "";
     string draftProxyUser = "";
     string draftProxyPass = "";
+    bool draftProxyEnabled;
 
     long activeChatId;
     bool activeChatIsGroup;
@@ -781,14 +782,38 @@ sealed partial class MainView : UserControl
         draftProxyUrl = service.Config.ProxyUrl;
         draftProxyUser = service.Config.ProxyUser;
         draftProxyPass = service.Config.ProxyPass;
+        draftProxyEnabled = service.Config.ProxyEnabled ?? !string.IsNullOrWhiteSpace(service.Config.ProxyUrl);
         selectedProxyIndex = 0;
 
         proxyEntries.Clear();
-        proxyEntries.Add(new MenuRowEntry(Loc.T("Адрес SOCKS5", "SOCKS5 Address"), "socks5://192.168.1.5:7897", false, () => draftProxyUrl, v => draftProxyUrl = v));
+        proxyEntries.Add(new MenuRowEntry(
+            Loc.T("Прокси", "Proxy"),
+            () => draftProxyEnabled ? Loc.T("Включён", "Enabled") : Loc.T("Выключен", "Disabled"),
+            () =>
+            {
+                draftProxyEnabled = !draftProxyEnabled;
+                RenderMenuList(proxyItemsPanel, proxyEntries, selectedProxyIndex);
+                return Task.CompletedTask;
+            }));
+        proxyEntries.Add(new MenuRowEntry(
+            Loc.T("Адрес SOCKS5", "SOCKS5 Address"),
+            "192.168.1.5:7897",
+            false,
+            () => draftProxyUrl,
+            v =>
+            {
+                draftProxyUrl = v;
+                if (!string.IsNullOrWhiteSpace(v))
+                    draftProxyEnabled = true;
+            }));
         proxyEntries.Add(new MenuRowEntry(Loc.T("Логин", "Username"), Loc.T("необязательно", "optional"), false, () => draftProxyUser, v => draftProxyUser = v));
         proxyEntries.Add(new MenuRowEntry(Loc.T("Пароль", "Password"), Loc.T("необязательно", "optional"), true, () => draftProxyPass, v => draftProxyPass = v));
-        proxyEntries.Add(new MenuRowEntry(Loc.T("Сохранить прокси", "Save proxy"), true, SaveProxyModalAsync));
-        proxyEntries.Add(new MenuRowEntry(Loc.T("Отключить прокси", "Disable proxy"), false, DisableProxyModalAsync));
+        proxyEntries.Add(new MenuRowEntry(Loc.T("Сохранить и применить", "Save & apply"), true, SaveProxyModalAsync));
+
+        if (service.IsUsingProxy)
+            proxyEntries.Add(new MenuRowEntry(Loc.T("Выключить прокси", "Disable proxy"), false, DisableProxyModalAsync));
+        else if (!string.IsNullOrWhiteSpace(service.Config.ProxyUrl))
+            proxyEntries.Add(new MenuRowEntry(Loc.T("Включить сохранённый прокси", "Enable saved proxy"), false, EnableSavedProxyModalAsync));
 
         proxyStatusText.Text = Loc.T("Изменения сохраняются в telegram.json.", "Changes are saved to telegram.json.");
         RenderMenuList(proxyItemsPanel, proxyEntries, selectedProxyIndex);
@@ -799,32 +824,100 @@ sealed partial class MainView : UserControl
 
     Task SaveProxyModalAsync()
     {
-        bool changed = !string.Equals(service.Config.ProxyUrl, draftProxyUrl, StringComparison.Ordinal)
-            || !string.Equals(service.Config.ProxyUser, draftProxyUser, StringComparison.Ordinal)
-            || !string.Equals(service.Config.ProxyPass, draftProxyPass, StringComparison.Ordinal);
+        bool prevEnabled = service.Config.ProxyEnabled ?? !string.IsNullOrWhiteSpace(service.Config.ProxyUrl);
+        string prevUrl = service.Config.ProxyUrl;
+        string prevUser = service.Config.ProxyUser;
+        string prevPass = service.Config.ProxyPass;
 
-        service.Config.ProxyUrl = draftProxyUrl.Trim();
-        service.Config.ProxyUser = draftProxyUser.Trim();
+        string trimmedUrl = draftProxyUrl.Trim();
+        string trimmedUser = draftProxyUser.Trim();
+
+        if (draftProxyEnabled)
+        {
+            if (!TelegramService.TryNormalizeProxyUri(trimmedUrl, out _, out string normalized))
+            {
+                proxyStatusText.Text = Loc.T(
+                    "Неверный адрес. Пример: 192.168.1.5:7897 или socks5://192.168.1.5:7897",
+                    "Invalid address. Example: 192.168.1.5:7897 or socks5://192.168.1.5:7897");
+                return Task.CompletedTask;
+            }
+            trimmedUrl = normalized;
+        }
+        else if (!string.IsNullOrWhiteSpace(trimmedUrl)
+            && TelegramService.TryNormalizeProxyUri(trimmedUrl, out _, out string normDisabled))
+        {
+            trimmedUrl = normDisabled;
+        }
+
+        bool changed = prevEnabled != draftProxyEnabled
+            || !string.Equals(prevUrl, trimmedUrl, StringComparison.Ordinal)
+            || !string.Equals(prevUser, trimmedUser, StringComparison.Ordinal)
+            || !string.Equals(prevPass, draftProxyPass, StringComparison.Ordinal);
+
+        service.Config.ProxyEnabled = draftProxyEnabled;
+        service.Config.ProxyUrl = trimmedUrl;
+        service.Config.ProxyUser = trimmedUser;
         service.Config.ProxyPass = draftProxyPass;
-        service.SaveConfig(service.Config, resetClient: changed && currentScreen == ScreenMode.Auth);
-
-        CloseProxyModal();
-        if (currentScreen == ScreenMode.Settings)
-            RenderSettingsScreen();
+        ApplyProxyChange(changed);
         return Task.CompletedTask;
     }
 
     Task DisableProxyModalAsync()
     {
-        service.Config.ProxyUrl = "";
-        service.Config.ProxyUser = "";
-        service.Config.ProxyPass = "";
-        service.SaveConfig(service.Config, resetClient: currentScreen == ScreenMode.Auth);
+        service.Config.ProxyEnabled = false;
+        ApplyProxyChange(changed: true);
+        return Task.CompletedTask;
+    }
 
+    Task EnableSavedProxyModalAsync()
+    {
+        if (!TelegramService.TryNormalizeProxyUri(service.Config.ProxyUrl, out _, out string normalized))
+        {
+            proxyStatusText.Text = Loc.T(
+                "Неверный адрес. Пример: 192.168.1.5:7897 или socks5://192.168.1.5:7897",
+                "Invalid address. Example: 192.168.1.5:7897 or socks5://192.168.1.5:7897");
+            return Task.CompletedTask;
+        }
+
+        service.Config.ProxyUrl = normalized;
+        service.Config.ProxyEnabled = true;
+        ApplyProxyChange(changed: true);
+        return Task.CompletedTask;
+    }
+
+    void ApplyProxyChange(bool changed)
+    {
+        service.SaveConfig(service.Config, resetClient: changed);
         CloseProxyModal();
         if (currentScreen == ScreenMode.Settings)
             RenderSettingsScreen();
-        return Task.CompletedTask;
+
+        if (changed && currentScreen != ScreenMode.Auth && service.HasCredentials() && service.HasSessionFile())
+        {
+            reconnectCts?.Cancel();
+            ShowToast(
+                "X360Gram",
+                service.IsUsingProxy
+                    ? Loc.T($"Прокси включён ({service.ProxyLabel})", $"Proxy enabled ({service.ProxyLabel})")
+                    : Loc.T("Прокси выключен", "Proxy disabled"));
+            _ = ReconnectAfterProxyChangeAsync();
+        }
+    }
+
+    async Task ReconnectAfterProxyChangeAsync()
+    {
+        UpdateStatusBadge();
+        bool ok = await service.ReconnectAsync();
+        if (ok)
+        {
+            await LoadChatsAsync(preserveSelection: true);
+            if (activeChatId != 0)
+                await OpenSelectedChatAsync();
+        }
+        else if (!service.IsAuthFailure)
+        {
+            StartReconnectLoop();
+        }
     }
 
     void CloseProxyModal()
@@ -916,7 +1009,14 @@ sealed partial class MainView : UserControl
             RenderSettingsScreen();
             return Task.CompletedTask;
         }));
-        AddEntry(new MenuRowEntry(Loc.T("Прокси (SOCKS5)", "Proxy (SOCKS5)"), () => service.IsUsingProxy ? service.ProxyLabel : Loc.T("Выключен", "Off"), () =>
+        AddEntry(new MenuRowEntry(
+            Loc.T("Прокси (SOCKS5)", "Proxy (SOCKS5)"),
+            () => service.IsUsingProxy
+                ? service.ProxyLabel
+                : (!string.IsNullOrWhiteSpace(service.Config.ProxyUrl)
+                    ? Loc.T("Выключен (сохранён)", "Off (saved)")
+                    : Loc.T("Выключен", "Off")),
+            () =>
         {
             OpenProxyModal();
             return Task.CompletedTask;

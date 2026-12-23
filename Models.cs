@@ -42,6 +42,9 @@ sealed class TelegramConfig
     [JsonPropertyName("proxyUrl")]
     public string ProxyUrl { get; set; } = "";
 
+    [JsonPropertyName("proxyEnabled")]
+    public bool? ProxyEnabled { get; set; }
+
     [JsonPropertyName("proxyUser")]
     public string ProxyUser { get; set; } = "";
 
