@@ -6091,6 +6091,8 @@ sealed partial class MainView : UserControl
         ThemePalette p = AppTheme.Current;
         chatsFocusBar.Background = focusOnMessages ? Brushes.Transparent : p.Accent;
         messagesFocusBar.Background = focusOnMessages ? p.Accent : Brushes.Transparent;
+        chatsContainer.Opacity = focusOnMessages ? 0.88 : 1.0;
+        messagesContainer.Opacity = focusOnMessages ? 1.0 : 0.94;
     }
 
     void MoveSelectedMessage(int delta)
