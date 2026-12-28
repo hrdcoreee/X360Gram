@@ -311,8 +311,18 @@ sealed class ChatTileTemplate : IReusableTileTemplate
 
     public object? Kind(object item) => "chat";
 
+    void PruneDetachedTiles()
+    {
+        for (int i = realizedTiles.Count - 1; i >= 0; i--)
+        {
+            if (realizedTiles[i].Parent is null)
+                realizedTiles.RemoveAt(i);
+        }
+    }
+
     public Control Create(object item)
     {
+        PruneDetachedTiles();
         var tile = new ChatTileControl();
         realizedTiles.Add(tile);
         Bind(tile, (ChatItem)item);
@@ -425,7 +435,7 @@ sealed class ChatTileTemplate : IReusableTileTemplate
     {
         for (int i = 0; i < realizedTiles.Count; i++)
         {
-            if (realizedTiles[i].BoundChatId == peerId && realizedTiles[i].IsVisible)
+            if (realizedTiles[i].BoundChatId == peerId && realizedTiles[i].IsVisible && realizedTiles[i].Parent is not null)
                 return true;
         }
         return false;

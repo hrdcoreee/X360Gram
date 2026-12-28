@@ -2709,7 +2709,8 @@ sealed partial class MainView : UserControl
             if (string.IsNullOrWhiteSpace(searchQuery))
             {
                 chats.AddRange(entry.Chats);
-                gridItems = entry.GridItems;
+                gridItems = new List<object>(entry.GridItems);
+                chatListGrid.EmptyText = Loc.T("В этой папке нет чатов", "No chats in this folder");
                 if (folderSelectedChatIds.TryGetValue(selectedFolderIndex, out long rememberedId) && rememberedId != 0)
                 {
                     int found = chats.FindIndex(c => c.Id == rememberedId);
@@ -2720,21 +2721,32 @@ sealed partial class MainView : UserControl
             else
             {
                 string q = searchQuery.Trim();
+                string qNoAt = q.StartsWith('@') ? q.TrimStart('@') : "";
                 gridItems = new List<object>();
                 for (int i = 0; i < entry.Chats.Count; i++)
                 {
                     ChatItem c = entry.Chats[i];
-                    if (c.Title.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    bool matches = c.Title.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        || c.Subtitle.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        || (qNoAt.Length > 0 && (c.Title.Contains(qNoAt, StringComparison.OrdinalIgnoreCase)
+                            || c.Subtitle.Contains(qNoAt, StringComparison.OrdinalIgnoreCase)));
+                    if (matches)
                     {
                         chats.Add(c);
                         gridItems.Add(c);
                     }
                 }
+                chatListGrid.EmptyText = q.Length >= 3
+                    ? Loc.T("Поиск...", "Searching...")
+                    : Loc.T("Ничего не найдено", "Nothing found");
             }
         }
         else
         {
             gridItems = new List<object>();
+            chatListGrid.EmptyText = string.IsNullOrWhiteSpace(searchQuery)
+                ? Loc.T("В этой папке нет чатов", "No chats in this folder")
+                : (searchQuery.Trim().Length >= 3 ? Loc.T("Поиск...", "Searching...") : Loc.T("Ничего не найдено", "Nothing found"));
         }
 
         searchBadge.IsVisible = !string.IsNullOrWhiteSpace(searchQuery);
@@ -2743,14 +2755,16 @@ sealed partial class MainView : UserControl
 
         selectedChatIndex = chats.Count > 0 ? Math.Clamp(targetSelectedIdx, 0, chats.Count - 1) : 0;
         RenderFoldersBar(forceRebuild: false);
-        chatListGrid.Items = gridItems;
-        if (chats.Count > 0)
-            chatListGrid.SelectedIndex = selectedChatIndex;
+        chatListGrid.ShowItems(gridItems, selectedChatIndex, 0);
+        chatListGrid.InvalidateArrange();
+        chatListGrid.InvalidateVisual();
         chatTileTemplate.RefreshPinnedBadges();
 
         UpdateStatusBadge();
         UpdateFooterLegend();
         ScheduleAvatarsForRange(selectedChatIndex, 10);
+        if (!focusOnMessages)
+            RestoreFocus();
 
         if (openFirstChat)
         {
@@ -2963,20 +2977,41 @@ sealed partial class MainView : UserControl
                     return;
 
                 globalSearchResults.Clear();
-                var existingIds = new HashSet<long>(allChats.Select(c => c.Id));
+                var displayedIds = new HashSet<long>(chats.Select(c => c.Id));
+                var knownById = new Dictionary<long, ChatItem>(allChats.Count);
+                for (int i = 0; i < allChats.Count; i++)
+                    knownById.TryAdd(allChats[i].Id, allChats[i]);
+
                 foreach (ChatItem item in found)
                 {
-                    if (!existingIds.Contains(item.Id))
-                        globalSearchResults.Add(item);
+                    if (!displayedIds.Add(item.Id))
+                        continue;
+                    globalSearchResults.Add(knownById.TryGetValue(item.Id, out ChatItem? localMatch) ? localMatch : item);
                 }
 
                 if (globalSearchResults.Count == 0)
+                {
+                    if (chats.Count == 0)
+                        chatListGrid.EmptyText = Loc.T("Ничего не найдено", "Nothing found");
                     return;
+                }
 
+                bool wasEmpty = chats.Count == 0;
                 chats.AddRange(globalSearchResults);
-                chatListGrid.Items = chats.Cast<object>().ToList();
+                int targetIdx = wasEmpty ? 0 : Math.Clamp(chatListGrid.SelectedIndex, 0, chats.Count - 1);
+                selectedChatIndex = targetIdx;
+                chatListGrid.EmptyText = Loc.T("Ничего не найдено", "Nothing found");
+                chatListGrid.ShowItems(chats.Cast<object>().ToList(), targetIdx, 0);
+                chatListGrid.InvalidateArrange();
+                chatListGrid.InvalidateVisual();
+                chatTileTemplate.RefreshPinnedBadges();
+                UpdateFooterLegend();
+                if (!focusOnMessages)
+                    RestoreFocus();
                 if (avatarLoadCts is not null)
-                    ScheduleAvatarsForRange(Math.Max(0, chats.Count - globalSearchResults.Count), globalSearchResults.Count);
+                    ScheduleAvatarsForRange(0, Math.Min(chats.Count, 12));
+                if (wasEmpty && chats.Count > 0 && activeChatId == 0)
+                    _ = OpenSelectedChatAsync();
             });
         }
         catch (OperationCanceledException)
@@ -6751,6 +6786,9 @@ sealed partial class MainView : UserControl
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(searchQuery))
+            return;
+
         int currentIdx = chats.IndexOf(chat);
         if (currentIdx <= 0)
             return;
@@ -6930,9 +6968,21 @@ sealed partial class MainView : UserControl
             try
             {
                 string? entered = await Guide.ShowKeyboardAsync(title, description, initialValue, maxLength: 512);
-                RestoreFocus();
-                if (entered is not null)
-                    onResult(entered);
+                if (Dispatcher.UIThread.CheckAccess())
+                {
+                    RestoreFocus();
+                    if (entered is not null)
+                        onResult(entered);
+                }
+                else
+                {
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        RestoreFocus();
+                        if (entered is not null)
+                            onResult(entered);
+                    });
+                }
                 return;
             }
             catch
