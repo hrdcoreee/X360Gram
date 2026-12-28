@@ -1248,8 +1248,16 @@ sealed partial class MainView : UserControl
         ShowToast("X360Gram", Loc.T("Обои сброшены", "Wallpaper removed"));
     }
 
+    bool isInstallingUpdate;
+
     async Task CheckForUpdatesAsync()
     {
+        if (isInstallingUpdate)
+        {
+            ShowToast("X360Gram", Loc.T("Обновление уже выполняется...", "Update already in progress..."));
+            return;
+        }
+
         ShowToast("X360Gram", Loc.T("Проверяем обновления на GitHub...", "Checking GitHub for updates..."));
         var (release, error) = await UpdateChecker.CheckLatestReleaseAsync(service.Config);
         if (release is null)
@@ -1273,11 +1281,26 @@ sealed partial class MainView : UserControl
 
         if (!string.IsNullOrEmpty(release.AssetUrl))
         {
-            string label = release.AssetSize > 0
-                ? Loc.T($"Скачать {release.AssetName} ({FileBrowserOverlay.FormatFileSize(release.AssetSize)})", $"Download {release.AssetName} ({FileBrowserOverlay.FormatFileSize(release.AssetSize)})")
-                : Loc.T($"Скачать {release.AssetName}", $"Download {release.AssetName}");
+            string sizeText = release.AssetSize > 0
+                ? $" ({FileBrowserOverlay.FormatFileSize(release.AssetSize)})"
+                : "";
 
-            actionEntries.Add(new MenuRowEntry(label, release.IsNewer, () =>
+            if (UpdateChecker.IsInstallableAsset(release.AssetName))
+            {
+                string installLabel = release.IsNewer
+                    ? Loc.T($"Установить и перезапустить{sizeText}", $"Install & restart{sizeText}")
+                    : Loc.T($"Переустановить {release.TagName} и перезапустить{sizeText}", $"Reinstall {release.TagName} & restart{sizeText}");
+
+                actionEntries.Add(new MenuRowEntry(installLabel, release.IsNewer, () =>
+                {
+                    CloseActionModal();
+                    _ = InstallUpdateAndRestartAsync(release);
+                    return Task.CompletedTask;
+                }));
+            }
+
+            string saveLabel = Loc.T($"Сохранить архив в папку...{sizeText}", $"Save archive to folder...{sizeText}");
+            actionEntries.Add(new MenuRowEntry(saveLabel, false, () =>
             {
                 CloseActionModal();
                 fileBrowserOverlay.OpenSaveFolder(
@@ -1301,6 +1324,57 @@ sealed partial class MainView : UserControl
         actionOverlay.IsVisible = true;
         UpdateFooterLegend();
         FocusHelper.Focus(this);
+    }
+
+    async Task InstallUpdateAndRestartAsync(GitHubReleaseInfo release)
+    {
+        if (isInstallingUpdate)
+            return;
+        isInstallingUpdate = true;
+
+        ShowToast(Loc.T("Обновление", "Updating"), release.TagName);
+        int lastPct = -1;
+        long lastUiMs = 0;
+
+        var (success, error) = await UpdateChecker.InstallReleaseInPlaceAsync(
+            release.AssetUrl,
+            release.AssetName,
+            service.Config,
+            stage =>
+            {
+                Dispatcher.UIThread.Post(() => statusText.Text = stage);
+            },
+            (done, total) =>
+            {
+                int pct = total > 0 ? (int)Math.Clamp(done * 100 / total, 0, 100) : -1;
+                long now = Environment.TickCount64;
+                if (pct == lastPct && now - lastUiMs < 250)
+                    return;
+                lastPct = pct;
+                lastUiMs = now;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    statusText.Text = pct >= 0
+                        ? Loc.T($"Загрузка {pct}%...", $"Downloading {pct}%...")
+                        : Loc.T($"Загрузка {FileBrowserOverlay.FormatFileSize(done)}...", $"Downloading {FileBrowserOverlay.FormatFileSize(done)}...");
+                });
+            });
+
+        if (success)
+        {
+            try { service.SaveConfig(service.Config, resetClient: false); } catch { }
+            statusText.Text = Loc.T("Перезапуск...", "Restarting...");
+            ShowToast(Loc.T("Обновление установлено", "Update installed"), Loc.T("Перезапускаем X360Gram...", "Restarting X360Gram..."));
+            await Task.Delay(500);
+            XboxApp.Restart();
+            return;
+        }
+
+        isInstallingUpdate = false;
+        UpdateStatusBadge();
+        ShowToast(
+            Loc.T("Ошибка обновления", "Update failed"),
+            string.IsNullOrWhiteSpace(error) ? Loc.T("Не удалось установить обновление", "Failed to install update") : error);
     }
 
     async Task DownloadReleaseAssetAsync(string url, string destDir, string fileName)

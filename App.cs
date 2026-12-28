@@ -15,6 +15,7 @@ public static class Program
 {
     public static int Main(string[] args)
     {
+        UpdateChecker.CleanupOldUpdateFiles();
         double seconds = args.Length > 0 ? double.Parse(args[0], CultureInfo.InvariantCulture) : 0;
         SplashScreen.Hold(maxSeconds: 60);
         return XboxApp.Run<App>(
