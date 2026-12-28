@@ -183,6 +183,12 @@ partial class MainView
         CornerRadius = new CornerRadius(18),
         Padding = new Thickness(14, 8),
     };
+    readonly TextBlock composeAttachHintText = new()
+    {
+        Text = "Файл",
+        FontSize = 13,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
     readonly TextBlock composeMediaHintText = new()
     {
         Text = "Стикеры · GIF · Эмодзи",
@@ -599,6 +605,8 @@ partial class MainView
 
         Control startGlyph = ButtonGlyph.Make(GamePadButton.Start, 18);
         startGlyph.VerticalAlignment = VerticalAlignment.Center;
+        Control ltGlyph = ButtonGlyph.Make("LT", 18);
+        ltGlyph.VerticalAlignment = VerticalAlignment.Center;
         Control rtGlyph = ButtonGlyph.Make("RT", 18);
         rtGlyph.VerticalAlignment = VerticalAlignment.Center;
         var composeLeft = new StackPanel
@@ -614,7 +622,7 @@ partial class MainView
             Spacing = 8,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Right,
-            Children = { rtGlyph, composeMediaHintText },
+            Children = { ltGlyph, composeAttachHintText, rtGlyph, composeMediaHintText },
         };
         var composeGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         Grid.SetColumn(composeLeft, 0);
@@ -893,6 +901,7 @@ partial class MainView
         pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
         loadingOlderBanner.Text = Loc.T("Загрузка старых сообщений...", "Loading older messages...");
         composeHintText.Text = Loc.T("Написать сообщение...", "Write a message...");
+        composeAttachHintText.Text = Loc.T("Файл", "File");
         composeMediaHintText.Text = Loc.T("Стикеры · GIF · Эмодзи", "Stickers · GIF · Emoji");
         mediaPickerOverlay.ApplyLanguage();
         fileBrowserOverlay.ApplyLanguage();
@@ -936,6 +945,7 @@ partial class MainView
         voiceBarFill.Background = p.Accent;
         composeBar.Background = p.BgHeader;
         composeInputPill.Background = p.BgRoot;
+        composeAttachHintText.Foreground = p.TextMuted;
         composeMediaHintText.Foreground = p.TextMuted;
         mediaPickerOverlay.ApplyTheme();
         fileBrowserOverlay.ApplyTheme();

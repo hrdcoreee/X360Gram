@@ -35,6 +35,7 @@ sealed class TelegramService : IDisposable
 {
     const long MaxDownloadBytes = 15L * 1024 * 1024;
     const long MaxSaveDownloadBytes = 512L * 1024 * 1024;
+    const long MaxUploadBytes = 512L * 1024 * 1024;
     const int MaxCachedEntities = 350;
     const int MaxCachedMediaHandles = 150;
     const int MaxDiskCachedChats = 15;
@@ -2487,6 +2488,137 @@ sealed class TelegramService : IDisposable
         }
 
         return items;
+    }
+
+    public async Task<MessageItem?> SendLocalFileAsync(
+        long chatId,
+        string filePath,
+        string? caption = null,
+        int replyToMsgId = 0,
+        Action<long, long>? onProgress = null,
+        CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+        {
+            LastError = Loc.T("Нет активного подключения к Telegram.", "No active Telegram connection.");
+            return null;
+        }
+
+        if (!CanSendMessages(chatId))
+        {
+            LastError = Loc.T("Нет прав отправлять сообщения в этом чате.", "You don't have permission to send messages here.");
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            LastError = Loc.T("Файл не найден.", "File not found.");
+            return null;
+        }
+
+        long fileSize;
+        try { fileSize = new FileInfo(filePath).Length; }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return null;
+        }
+
+        if (fileSize <= 0)
+        {
+            LastError = Loc.T("Файл пуст.", "File is empty.");
+            return null;
+        }
+
+        if (fileSize > MaxUploadBytes)
+        {
+            LastError = Loc.T("Файл слишком большой (> 512 МБ).", "File is too large (> 512 MB).");
+            return null;
+        }
+
+        string fileName = Path.GetFileName(filePath);
+        if (string.IsNullOrWhiteSpace(fileName))
+            fileName = "file.bin";
+
+        var (kind, mime) = FileBrowserOverlay.ClassifyAttachment(filePath);
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            InputFileBase uploaded;
+            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 4096))
+                uploaded = await client.UploadFileAsync(fs, fileName, (t, tot) => onProgress?.Invoke(t, tot)).ConfigureAwait(false);
+
+            ct.ThrowIfCancellationRequested();
+            string cleanCaption = caption ?? "";
+            Message sent;
+
+            if (kind == AttachmentKind.Photo)
+            {
+                try
+                {
+                    sent = await client.SendMessageAsync(
+                        peer,
+                        cleanCaption,
+                        media: new InputMediaUploadedPhoto { file = uploaded },
+                        reply_to_msg_id: replyToMsgId).ConfigureAwait(false);
+                }
+                catch (RpcException rex) when (
+                    rex.Message.Contains("PHOTO_INVALID", StringComparison.OrdinalIgnoreCase)
+                    || rex.Message.Contains("IMAGE_PROCESS_FAILED", StringComparison.OrdinalIgnoreCase))
+                {
+                    var docMedia = new InputMediaUploadedDocument
+                    {
+                        file = uploaded,
+                        mime_type = mime,
+                        attributes = new DocumentAttribute[]
+                        {
+                            new DocumentAttributeFilename { file_name = fileName },
+                        },
+                    };
+                    sent = await client.SendMessageAsync(peer, cleanCaption, media: docMedia, reply_to_msg_id: replyToMsgId).ConfigureAwait(false);
+                }
+            }
+            else if (kind == AttachmentKind.Video)
+            {
+                var videoMedia = new InputMediaUploadedDocument
+                {
+                    file = uploaded,
+                    mime_type = mime,
+                    attributes = new DocumentAttribute[]
+                    {
+                        new DocumentAttributeVideo { flags = DocumentAttributeVideo.Flags.supports_streaming },
+                        new DocumentAttributeFilename { file_name = fileName },
+                    },
+                };
+                sent = await client.SendMessageAsync(peer, cleanCaption, media: videoMedia, reply_to_msg_id: replyToMsgId).ConfigureAwait(false);
+            }
+            else
+            {
+                var fileMedia = new InputMediaUploadedDocument
+                {
+                    file = uploaded,
+                    mime_type = mime,
+                    attributes = new DocumentAttribute[]
+                    {
+                        new DocumentAttributeFilename { file_name = fileName },
+                    },
+                };
+                sent = await client.SendMessageAsync(peer, cleanCaption, media: fileMedia, reply_to_msg_id: replyToMsgId).ConfigureAwait(false);
+            }
+
+            LastError = "";
+            return MapMessage(sent, null, chatId);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LastError = Loc.T($"Ошибка отправки файла: {ex.Message}", $"Upload failed: {ex.Message}");
+            return null;
+        }
     }
 
     public async Task<MessageItem?> SendDocumentMediaAsync(long chatId, long docId, int replyToMsgId = 0, CancellationToken ct = default)

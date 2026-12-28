@@ -3365,6 +3365,16 @@ sealed partial class MainView : UserControl
             }));
         }
 
+        if (chat.CanSendMessages)
+        {
+            actionEntries.Add(new MenuRowEntry(Loc.T("Прикрепить файл / медиа", "Attach file / media"), false, async () =>
+            {
+                CloseActionModal();
+                await OpenSelectedChatAsync();
+                OpenFileAttachBrowser(replyTo: null);
+            }));
+        }
+
         actionEntries.Add(new MenuRowEntry(chat.IsMuted ? Loc.T("Включить звук", "Unmute") : Loc.T("Без звука", "Mute"), false, async () =>
         {
             CloseActionModal();
@@ -3550,6 +3560,12 @@ sealed partial class MainView : UserControl
             {
                 CloseActionModal();
                 OpenMediaPicker(replyTo: msg);
+                return Task.CompletedTask;
+            }));
+            actionEntries.Add(new MenuRowEntry(Loc.T("Ответить файлом / медиа", "Reply with file / media"), false, () =>
+            {
+                CloseActionModal();
+                OpenFileAttachBrowser(replyTo: msg);
                 return Task.CompletedTask;
             }));
         }
@@ -7247,6 +7263,192 @@ sealed partial class MainView : UserControl
         FocusHelper.Focus(this);
     }
 
+    void OpenFileAttachBrowser(MessageItem? replyTo)
+    {
+        if (!activeChatCanSend || service.State != LoginState.Connected || activeChatId == 0)
+            return;
+
+        fileBrowserOverlay.OpenPickFile(
+            filePath => ShowAttachConfirmMenu(filePath, replyTo),
+            RestoreFocus);
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    void ShowAttachConfirmMenu(string filePath, MessageItem? replyTo)
+    {
+        long size = 0;
+        try { size = new FileInfo(filePath).Length; } catch { }
+        string fileName = Path.GetFileName(filePath);
+        var (kind, _) = FileBrowserOverlay.ClassifyAttachment(filePath);
+
+        string title = kind switch
+        {
+            AttachmentKind.Photo => Loc.T("Отправить фото", "Send photo"),
+            AttachmentKind.Video => Loc.T("Отправить видео", "Send video"),
+            _ => Loc.T("Отправить файл", "Send file"),
+        };
+
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = title;
+        actionModalSubtitle.Text = $"{fileName} · {FileBrowserOverlay.FormatFileSize(size)}";
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Отправить", "Send"), true, () =>
+        {
+            CloseActionModal();
+            _ = SendLocalFileAndRefreshAsync(filePath, caption: null, replyTo);
+            return Task.CompletedTask;
+        }));
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Добавить подпись и отправить", "Add caption & send"), false, () =>
+        {
+            CloseActionModal();
+            _ = PromptTextAsync(
+                Loc.T("Подпись к медиа", "Media caption"),
+                Loc.T("Введите текст подписи (можно оставить пустым)", "Enter caption text (optional)"),
+                "",
+                caption => _ = SendLocalFileAndRefreshAsync(filePath, caption, replyTo));
+            return Task.CompletedTask;
+        }));
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Выбрать другой файл", "Choose another file"), false, () =>
+        {
+            CloseActionModal();
+            OpenFileAttachBrowser(replyTo);
+            return Task.CompletedTask;
+        }));
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Отмена", "Cancel"), false, () =>
+        {
+            CloseActionModal();
+            return Task.CompletedTask;
+        }));
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    async Task SendLocalFileAndRefreshAsync(string filePath, string? caption, MessageItem? replyTo)
+    {
+        string fileName = Path.GetFileName(filePath);
+        int lastPct = -1;
+        long lastUiMs = 0;
+        void OnProgress(long done, long total)
+        {
+            int pct = total > 0 ? (int)Math.Clamp(done * 100 / total, 0, 100) : -1;
+            long now = Environment.TickCount64;
+            if (pct == lastPct && now - lastUiMs < 250)
+                return;
+            lastPct = pct;
+            lastUiMs = now;
+            Dispatcher.UIThread.Post(() =>
+            {
+                statusText.Text = pct >= 0
+                    ? Loc.T($"Отправка {pct}%...", $"Uploading {pct}%...")
+                    : Loc.T($"Отправка {FileBrowserOverlay.FormatFileSize(done)}...", $"Uploading {FileBrowserOverlay.FormatFileSize(done)}...");
+            });
+        }
+
+        if (IsInCommentThread && activeCommentThread is { DiscussionChatId: > 0, DiscussionRootMsgId: > 0 } thread)
+        {
+            ShowToast(Loc.T("Отправка", "Uploading"), fileName);
+            statusText.Text = Loc.T("Отправка...", "Uploading...");
+            int replyId = replyTo is not null ? (int)replyTo.Id : thread.DiscussionRootMsgId;
+            MessageItem? sentComment = await service.SendLocalFileAsync(thread.DiscussionChatId, filePath, caption, replyId, OnProgress);
+            if (sentComment is not null)
+            {
+                if (replyTo is not null)
+                {
+                    sentComment.ReplySender = replyTo.Sender;
+                    sentComment.ReplySnippet = !string.IsNullOrWhiteSpace(replyTo.Text) ? replyTo.Text.Replace('\n', ' ') : replyTo.MediaBadge;
+                }
+                else
+                {
+                    sentComment.ReplyToMsgId = 0;
+                }
+
+                thread.PostMessage.RepliesCount++;
+                thread.TotalCount++;
+
+                if (ReferenceEquals(activeCommentThread, thread))
+                {
+                    baseChatSubtitle = FormatCommentsHeaderSubtitle(thread.ChannelChat.Title, thread.TotalCount);
+                    chatHeaderSubtitle.Text = baseChatSubtitle;
+                    if (!loadedMessages.Any(m => m.Id == sentComment.Id))
+                    {
+                        loadedMessages.Add(sentComment);
+                        selectedMessageIndex = loadedMessages.Count - 1;
+                        if (loadedMessages.Count == 1)
+                            RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
+                        else
+                            AppendSingleMessage(sentComment, scrollToBottom: true);
+                    }
+                }
+                UpdateStatusBadge();
+                UpdateFooterLegend();
+                ShowToast(Loc.T("Отправлено", "Sent"), fileName);
+            }
+            else
+            {
+                string err = string.IsNullOrWhiteSpace(service.LastError)
+                    ? Loc.T("Не удалось отправить файл", "Failed to send file")
+                    : service.LastError;
+                UpdateStatusBadge();
+                ShowToast(Loc.T("Ошибка", "Error"), err);
+            }
+            return;
+        }
+
+        ChatItem? chat = chats.FirstOrDefault(c => c.Id == activeChatId);
+        if (chat is null || !chat.CanSendMessages)
+            return;
+
+        ShowToast(Loc.T("Отправка", "Uploading"), fileName);
+        statusText.Text = Loc.T("Отправка...", "Uploading...");
+        int msgReplyId = replyTo is not null ? (int)replyTo.Id : 0;
+        MessageItem? sent = await service.SendLocalFileAsync(chat.Id, filePath, caption, msgReplyId, OnProgress);
+        if (sent is not null)
+        {
+            if (replyTo is not null)
+            {
+                sent.ReplySender = replyTo.Sender;
+                sent.ReplySnippet = !string.IsNullOrWhiteSpace(replyTo.Text) ? replyTo.Text.Replace('\n', ' ') : replyTo.MediaBadge;
+            }
+
+            if (activeChatId == chat.Id && !hasNewerHistory && !loadedMessages.Any(m => m.Id == sent.Id))
+            {
+                loadedMessages.Add(sent);
+                selectedMessageIndex = loadedMessages.Count - 1;
+                AppendSingleMessage(sent, scrollToBottom: true);
+                SyncActiveChatToCache(persistToDisk: true);
+            }
+
+            string preview = !string.IsNullOrWhiteSpace(sent.Text) ? sent.Text : (!string.IsNullOrWhiteSpace(sent.MediaBadge) ? sent.MediaBadge : fileName);
+            chat.LastMessage = preview.Replace('\n', ' ');
+            chat.Time = sent.Time;
+            chat.LastMessageId = sent.Id;
+            chat.LastMessageIsOutgoing = !chat.IsChannel;
+            if (sent.IsRead && sent.Id > chat.ReadOutboxMaxId)
+                chat.ReadOutboxMaxId = (int)sent.Id;
+            chatTileTemplate.UpdateChatRow(chat);
+            MoveChatToTopOfSection(chat);
+            UpdateStatusBadge();
+            UpdateFooterLegend();
+            ShowToast(Loc.T("Отправлено", "Sent"), fileName);
+        }
+        else
+        {
+            string err = string.IsNullOrWhiteSpace(service.LastError)
+                ? Loc.T("Не удалось отправить файл", "Failed to send file")
+                : service.LastError;
+            UpdateStatusBadge();
+            ShowToast(Loc.T("Ошибка", "Error"), err);
+        }
+    }
+
     async Task SendMediaAndRefreshAsync(long docId, MessageItem? replyTo)
     {
         if (IsInCommentThread && activeCommentThread is { DiscussionChatId: > 0, DiscussionRootMsgId: > 0 } thread)
@@ -7704,6 +7906,24 @@ sealed partial class MainView : UserControl
         {
             if (mediaPickerOverlay.HandleTrigger(e.Side))
                 e.Handled = true;
+            return;
+        }
+
+        if (e.Side == GamePadSide.Left
+            && focusOnMessages
+            && currentScreen == ScreenMode.Chats
+            && !keyboard.IsOpen
+            && !fileBrowserOverlay.IsOpen
+            && !proxyOverlay.IsVisible
+            && !actionOverlay.IsVisible
+            && !profileOverlay.IsVisible
+            && !photoViewer.IsOpen
+            && !mediaPlayerOverlay.IsOpen
+            && activeChatCanSend
+            && activeChatId != 0)
+        {
+            OpenFileAttachBrowser(replyTo: null);
+            e.Handled = true;
             return;
         }
 
