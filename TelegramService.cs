@@ -34,8 +34,8 @@ enum SyncPhase
 sealed class TelegramService : IDisposable
 {
     const long MaxDownloadBytes = 15L * 1024 * 1024;
-    const int MaxCachedEntities = 800;
-    const int MaxCachedMediaHandles = 120;
+    const int MaxCachedEntities = 350;
+    const int MaxCachedMediaHandles = 50;
     const int MaxDiskCachedChats = 15;
     const int MaxDiskCachedMessagesPerChat = 25;
 
@@ -181,7 +181,7 @@ sealed class TelegramService : IDisposable
         {
             if (!File.Exists(dialogsCachePath))
                 return null;
-            using var fs = File.OpenRead(dialogsCachePath);
+            using var fs = new FileStream(dialogsCachePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 4096);
             DialogsCacheSnapshot? snap = JsonSerializer.Deserialize<DialogsCacheSnapshot>(fs);
             if (snap is null)
                 return null;
@@ -236,7 +236,7 @@ sealed class TelegramService : IDisposable
             {
                 if (!File.Exists(path))
                     return null;
-                using var fs = File.OpenRead(path);
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 4096);
                 return JsonSerializer.Deserialize<ChatHistoryCacheSnapshot>(fs);
             }
             catch
@@ -381,7 +381,7 @@ sealed class TelegramService : IDisposable
             Directory.CreateDirectory(dir);
 
         string tmpPath = targetPath + ".tmp";
-        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
         {
             JsonSerializer.Serialize(fs, value, options);
             fs.Flush(flushToDisk: true);
@@ -409,7 +409,7 @@ sealed class TelegramService : IDisposable
         {
             if (!File.Exists(path))
                 return null;
-            using var fs = File.OpenRead(path);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 4096);
             return JsonSerializer.Deserialize<TelegramConfig>(fs);
         }
         catch
@@ -471,8 +471,8 @@ sealed class TelegramService : IDisposable
 
     public void TrimChatMediaHandles()
     {
-        TrimDictionary(messagePhotosById, MaxCachedMediaHandles, 50);
-        TrimDictionary(messageDocumentsById, MaxCachedMediaHandles, 50);
+        TrimDictionary(messagePhotosById, MaxCachedMediaHandles, 25);
+        TrimDictionary(messageDocumentsById, MaxCachedMediaHandles, 25);
     }
 
     static void TrimDictionary<T>(ConcurrentDictionary<long, T> dict, int maxCount, int removeCount)
@@ -1462,7 +1462,7 @@ sealed class TelegramService : IDisposable
             }
 
             dialogs = null!;
-            GC.Collect(2, GCCollectionMode.Optimized, false);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
             LastError = "";
             SetSyncState(SyncPhase.Connected);
             return result;
@@ -1589,27 +1589,47 @@ sealed class TelegramService : IDisposable
         }
     }
 
-    public async Task<byte[]?> GetAvatarBytesAsync(long peerId, long photoId, CancellationToken ct = default)
+    static bool HasCachedFile(string path)
     {
-        string? diskPath = photoId != 0
-            ? Path.Combine(avatarCacheDir, $"{peerId}_{photoId}.jpg")
-            : null;
-
-        if (diskPath is not null)
+        try
         {
-            try
-            {
-                if (File.Exists(diskPath))
-                {
-                    byte[] fromDisk = await File.ReadAllBytesAsync(diskPath, ct).ConfigureAwait(false);
-                    if (fromDisk.Length > 0)
-                        return fromDisk;
-                }
-            }
-            catch
-            {
-            }
+            return File.Exists(path) && new FileInfo(path).Length > 0;
         }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static string? FinalizeTempFile(string tmpPath, string diskPath)
+    {
+        try
+        {
+            if (HasCachedFile(diskPath))
+            {
+                try { File.Delete(tmpPath); } catch { }
+                return diskPath;
+            }
+            if (File.Exists(diskPath))
+                File.Delete(diskPath);
+            File.Move(tmpPath, diskPath);
+            return diskPath;
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            return HasCachedFile(diskPath) ? diskPath : null;
+        }
+    }
+
+    public async Task<string?> GetAvatarFilePathAsync(long peerId, long photoId, CancellationToken ct = default)
+    {
+        if (photoId == 0)
+            return null;
+
+        string diskPath = Path.Combine(avatarCacheDir, $"{peerId}_{photoId}.jpg");
+        if (HasCachedFile(diskPath))
+            return diskPath;
 
         if (noAvatarPeers.ContainsKey(peerId))
             return null;
@@ -1618,43 +1638,41 @@ sealed class TelegramService : IDisposable
             return null;
 
         await avatarSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
         try
         {
+            if (HasCachedFile(diskPath))
+                return diskPath;
             if (noAvatarPeers.ContainsKey(peerId))
                 return null;
 
-            using var ms = new MemoryStream();
-            Storage_FileType fileType = await client.DownloadProfilePhotoAsync(info, ms, big: false, miniThumb: false)
-                .ConfigureAwait(false);
-
-            if (fileType == Storage_FileType.unknown || ms.Length == 0)
+            Directory.CreateDirectory(avatarCacheDir);
+            Storage_FileType fileType;
+            long written;
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
             {
+                fileType = await client.DownloadProfilePhotoAsync(info, fs, big: false, miniThumb: false)
+                    .ConfigureAwait(false);
+                written = fs.Length;
+            }
+
+            if (fileType == Storage_FileType.unknown || written == 0)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
                 noAvatarPeers[peerId] = 1;
                 return null;
             }
 
-            byte[] bytes = ms.ToArray();
-
-            if (diskPath is not null)
-            {
-                try
-                {
-                    Directory.CreateDirectory(avatarCacheDir);
-                    await File.WriteAllBytesAsync(diskPath, bytes, ct).ConfigureAwait(false);
-                }
-                catch
-                {
-                }
-            }
-
-            return bytes;
+            return FinalizeTempFile(tmpPath, diskPath);
         }
         catch (OperationCanceledException)
         {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             throw;
         }
         catch
         {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             return null;
         }
         finally
@@ -1663,22 +1681,12 @@ sealed class TelegramService : IDisposable
         }
     }
 
-    public async Task<byte[]?> DownloadMessagePhotoAsync(long photoId, bool fullSize, CancellationToken ct = default)
+    public async Task<string?> DownloadMessagePhotoFileAsync(long photoId, bool fullSize, CancellationToken ct = default)
     {
         string suffix = fullSize ? "full" : "thumb";
         string diskPath = Path.Combine(photoCacheDir, $"{photoId}_{suffix}.jpg");
-        try
-        {
-            if (File.Exists(diskPath))
-            {
-                byte[] fromDisk = await File.ReadAllBytesAsync(diskPath, ct).ConfigureAwait(false);
-                if (fromDisk.Length > 0)
-                    return fromDisk;
-            }
-        }
-        catch
-        {
-        }
+        if (HasCachedFile(diskPath))
+            return diskPath;
 
         if (State != LoginState.Connected || client is null || !messagePhotosById.TryGetValue(photoId, out Photo? photo))
             return null;
@@ -1688,30 +1696,37 @@ sealed class TelegramService : IDisposable
             return null;
 
         await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
         try
         {
-            using var ms = new MemoryStream();
-            Storage_FileType ft = await client.DownloadFileAsync(photo, ms, chosenSize).ConfigureAwait(false);
-            if (ft == Storage_FileType.unknown || ms.Length == 0)
-                return null;
+            if (HasCachedFile(diskPath))
+                return diskPath;
 
-            byte[] bytes = ms.ToArray();
-            try
+            Directory.CreateDirectory(photoCacheDir);
+            Storage_FileType ft;
+            long written;
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
             {
-                Directory.CreateDirectory(photoCacheDir);
-                await File.WriteAllBytesAsync(diskPath, bytes, ct).ConfigureAwait(false);
+                ft = await client.DownloadFileAsync(photo, fs, chosenSize).ConfigureAwait(false);
+                written = fs.Length;
             }
-            catch
+
+            if (ft == Storage_FileType.unknown || written == 0)
             {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                return null;
             }
-            return bytes;
+
+            return FinalizeTempFile(tmpPath, diskPath);
         }
         catch (OperationCanceledException)
         {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             throw;
         }
         catch
         {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             return null;
         }
         finally
@@ -1720,67 +1735,63 @@ sealed class TelegramService : IDisposable
         }
     }
 
-    public async Task<byte[]?> DownloadDocumentThumbAsync(long docId, CancellationToken ct = default)
+    public async Task<string?> DownloadDocumentThumbFileAsync(long docId, CancellationToken ct = default)
     {
         string diskPath = Path.Combine(photoCacheDir, $"doc_{docId}_thumb.bin");
-        try
-        {
-            if (File.Exists(diskPath))
-            {
-                byte[] fromDisk = await File.ReadAllBytesAsync(diskPath, ct).ConfigureAwait(false);
-                if (fromDisk.Length > 0)
-                    return fromDisk;
-            }
-        }
-        catch
-        {
-        }
+        if (HasCachedFile(diskPath))
+            return diskPath;
 
         if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
             return null;
 
         await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
         try
         {
-            using var ms = new MemoryStream();
+            if (HasCachedFile(diskPath))
+                return diskPath;
+
             bool isSmallStaticImage =
                 doc.size > 0 && doc.size <= 512 * 1024 &&
                 (string.Equals(doc.mime_type, "image/webp", StringComparison.OrdinalIgnoreCase)
                  || string.Equals(doc.mime_type, "image/png", StringComparison.OrdinalIgnoreCase)
                  || string.Equals(doc.mime_type, "image/jpeg", StringComparison.OrdinalIgnoreCase));
 
-            if (isSmallStaticImage)
+            PhotoSizeBase? thumb = null;
+            if (!isSmallStaticImage)
             {
-                await client.DownloadFileAsync(doc, ms).ConfigureAwait(false);
-            }
-            else
-            {
-                PhotoSizeBase? thumb = doc.thumbs?.OfType<PhotoSize>().OrderByDescending(s => s.w).FirstOrDefault();
+                thumb = doc.thumbs?.OfType<PhotoSize>().OrderByDescending(s => s.w).FirstOrDefault();
                 if (thumb is null)
                     return null;
-                await client.DownloadFileAsync(doc, ms, thumb).ConfigureAwait(false);
             }
 
-            if (ms.Length == 0)
+            Directory.CreateDirectory(photoCacheDir);
+            long written;
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+            {
+                if (isSmallStaticImage)
+                    await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
+                else
+                    await client.DownloadFileAsync(doc, fs, thumb!).ConfigureAwait(false);
+                written = fs.Length;
+            }
+
+            if (written == 0)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
                 return null;
+            }
 
-            byte[] bytes = ms.ToArray();
-            try
-            {
-                Directory.CreateDirectory(photoCacheDir);
-                await File.WriteAllBytesAsync(diskPath, bytes, ct).ConfigureAwait(false);
-            }
-            catch
-            {
-            }
-            return bytes;
+            return FinalizeTempFile(tmpPath, diskPath);
         }
         catch (OperationCanceledException)
         {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             throw;
         }
         catch
         {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             return null;
         }
         finally
@@ -1825,7 +1836,7 @@ sealed class TelegramService : IDisposable
             if (File.Exists(tmpPath))
                 File.Delete(tmpPath);
 
-            using (var fs = File.Create(tmpPath))
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
                 await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
 
             if (File.Exists(targetPath))

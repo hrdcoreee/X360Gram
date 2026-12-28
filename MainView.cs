@@ -23,12 +23,12 @@ sealed partial class MainView : UserControl
     enum ScreenMode { Auth, Chats, Settings }
     enum AuthStep { ApiKeys, Method, QrCode, Phone, Code, Password2FA }
 
-    const int MaxCachedAvatarBitmaps = 48;
-    const int MaxCachedPhotoBitmaps = 8;
-    const int MaxCachedChatHistories = 10;
-    const int MaxCachedMessagesPerChat = 30;
-    const int HistoryPageSize = 25;
-    const int MaxLoadedMessages = 50;
+    const int MaxCachedAvatarBitmaps = 28;
+    const int MaxCachedPhotoBitmaps = 6;
+    const int MaxCachedChatHistories = 5;
+    const int MaxCachedMessagesPerChat = 20;
+    const int HistoryPageSize = 20;
+    const int MaxLoadedMessages = 35;
 
     static readonly StreamGeometry PlayTriangleGeometry = StreamGeometry.Parse("M 0 0 L 12 7 L 0 14 Z");
     static readonly StreamGeometry SingleCheckGeometry = StreamGeometry.Parse("M 1 4.8 L 4.0 7.8 L 10.5 1.2");
@@ -1211,14 +1211,18 @@ sealed partial class MainView : UserControl
         EnsureSelectedSettingVisible();
     }
 
-    async Task<Bitmap?> DecodeBitmapAsync(byte[] bytes, int targetWidth, CancellationToken ct = default)
+    async Task<Bitmap?> DecodeBitmapFromFileAsync(string path, int targetWidth, CancellationToken ct = default)
     {
         await bitmapDecodeSemaphore.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             ct.ThrowIfCancellationRequested();
-            using var ms = new MemoryStream(bytes);
-            return Bitmap.DecodeToWidth(ms, targetWidth, BitmapInterpolationMode.MediumQuality);
+            return await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 4096);
+                return Bitmap.DecodeToWidth(fs, targetWidth, BitmapInterpolationMode.MediumQuality);
+            }, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1238,11 +1242,11 @@ sealed partial class MainView : UserControl
     {
         try
         {
-            byte[]? bytes = await service.GetAvatarBytesAsync(userId, photoId);
-            if (bytes is null || bytes.Length == 0)
+            string? path = await service.GetAvatarFilePathAsync(userId, photoId);
+            if (string.IsNullOrEmpty(path))
                 return;
 
-            Bitmap? bmp = await DecodeBitmapAsync(bytes, 76);
+            Bitmap? bmp = await DecodeBitmapFromFileAsync(path, 64);
             if (bmp is null)
                 return;
             Dispatcher.UIThread.Post(() =>
@@ -1706,12 +1710,11 @@ sealed partial class MainView : UserControl
         ClearJumpFlash();
         typingTimer.Stop();
 
-        ResetPhotoState();
-        photoLoadCts = new CancellationTokenSource();
-
         loadedMessages.Clear();
         loadingOlderBanner.IsVisible = false;
-        messagesPanel.Children.Clear();
+        ClearMessageVisualTree();
+        ResetPhotoState(disposeBitmaps: true);
+        photoLoadCts = new CancellationTokenSource();
         messagesPanel.Children.Add(loadingOlderBanner);
         messagesPanel.Children.Add(new TextBlock
         {
@@ -1802,7 +1805,9 @@ sealed partial class MainView : UserControl
         chatHeaderSubtitle.Text = channelChat.Subtitle;
         chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
         ApplyHeaderAvatar(channelChat);
-        ResetPhotoState();
+        ClearJumpFlash();
+        ClearMessageVisualTree();
+        ResetPhotoState(disposeBitmaps: true);
         photoLoadCts = new CancellationTokenSource();
         typingTimer.Stop();
         focusOnReplyQuote = false;
@@ -1810,7 +1815,6 @@ sealed partial class MainView : UserControl
         hasNewerHistory = false;
         isLoadingOlderMessages = false;
         isLoadingNewerMessages = false;
-        ClearJumpFlash();
         loadingOlderBanner.IsVisible = false;
 
         if (chatCache.TryGetValue(thread.ChannelId, out CachedChatState? cached) && cached.Messages.Count > 0)
@@ -2673,13 +2677,13 @@ sealed partial class MainView : UserControl
                 outgoingReadIndicators.Clear();
                 selectedMessageIndex = -1;
                 loadedMessages.Clear();
-                ResetPhotoState();
+                ClearMessageVisualTree();
+                ResetPhotoState(disposeBitmaps: true);
                 oldestLoadedMessageId = 0;
                 hasMoreHistory = false;
                 chatHeaderTitle.Text = string.IsNullOrWhiteSpace(searchQuery) ? Loc.T("В этой папке нет чатов", "No chats in this folder") : Loc.T("Ничего не найдено", "Nothing found");
                 chatHeaderSubtitle.Text = "";
                 SetHeaderAvatarFallback("", "#2B5278");
-                messagesPanel.Children.Clear();
             }
         }
     }
@@ -3694,11 +3698,11 @@ sealed partial class MainView : UserControl
     {
         try
         {
-            byte[]? bytes = await service.GetAvatarBytesAsync(peerId, photoId);
-            if (bytes is null || bytes.Length == 0 || !profileOverlay.IsVisible)
+            string? path = await service.GetAvatarFilePathAsync(peerId, photoId);
+            if (string.IsNullOrEmpty(path) || !profileOverlay.IsVisible)
                 return;
 
-            Bitmap? bmp = await DecodeBitmapAsync(bytes, 76);
+            Bitmap? bmp = await DecodeBitmapFromFileAsync(path, 64);
             if (bmp is null)
                 return;
             Dispatcher.UIThread.Post(() =>
@@ -3992,7 +3996,8 @@ sealed partial class MainView : UserControl
         activePinnedMessageId = 0;
         pinnedBar.IsVisible = false;
 
-        ResetPhotoState();
+        ClearMessageVisualTree();
+        ResetPhotoState(disposeBitmaps: true);
         photoLoadCts = new CancellationTokenSource();
         service.TrimChatMediaHandles();
 
@@ -5334,11 +5339,11 @@ sealed partial class MainView : UserControl
     void TrimMemoryBeforeMediaPlayback()
     {
         LinkedListNode<long>? node = avatarBitmapOrder.First;
-        while (node is not null && avatarBitmapOrder.Count > 18)
+        while (node is not null && avatarBitmapOrder.Count > 14)
         {
             LinkedListNode<long>? next = node.Next;
             long id = node.Value;
-            if (!chatTileTemplate.IsPeerRealized(id) && !senderAvatarTargets.ContainsKey(id) && id != activeChatId)
+            if (!chatTileTemplate.IsPeerRealized(id) && !senderAvatarTargets.ContainsKey(id) && id != activeChatId && id != service.AccountUserId)
             {
                 avatarBitmapOrder.Remove(node);
                 avatarBrushes.Remove(id);
@@ -5349,7 +5354,7 @@ sealed partial class MainView : UserControl
         }
 
         LinkedListNode<long>? photoNode = photoThumbOrder.First;
-        while (photoNode is not null && photoThumbOrder.Count > 4)
+        while (photoNode is not null && photoThumbOrder.Count > 2)
         {
             LinkedListNode<long>? next = photoNode.Next;
             long oldId = photoNode.Value;
@@ -5362,8 +5367,8 @@ sealed partial class MainView : UserControl
             photoNode = next;
         }
 
-        TrimChatHistoryCache(6);
-        GC.Collect(1, GCCollectionMode.Optimized, false);
+        TrimChatHistoryCache(3);
+        GC.Collect(2, GCCollectionMode.Optimized, false);
     }
 
     static bool HasDirectMediaOrButtonAction(MessageItem msg) =>
@@ -5698,11 +5703,11 @@ sealed partial class MainView : UserControl
 
         try
         {
-            byte[]? bytes = await service.GetAvatarBytesAsync(senderId, photoId, ct);
-            if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
+            string? path = await service.GetAvatarFilePathAsync(senderId, photoId, ct);
+            if (ct.IsCancellationRequested || string.IsNullOrEmpty(path))
                 return;
 
-            Bitmap? bitmap = await DecodeBitmapAsync(bytes, 44, ct);
+            Bitmap? bitmap = await DecodeBitmapFromFileAsync(path, 44, ct);
             if (bitmap is null)
                 return;
 
@@ -5749,11 +5754,11 @@ sealed partial class MainView : UserControl
 
         try
         {
-            byte[]? bytes = await service.DownloadDocumentThumbAsync(docId, ct);
-            if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
+            string? path = await service.DownloadDocumentThumbFileAsync(docId, ct);
+            if (ct.IsCancellationRequested || string.IsNullOrEmpty(path))
                 return;
 
-            Bitmap? bitmap = await DecodeBitmapAsync(bytes, Math.Min(targetWidth, 220), ct);
+            Bitmap? bitmap = await DecodeBitmapFromFileAsync(path, Math.Min(targetWidth, 200), ct);
             if (bitmap is null)
                 return;
 
@@ -5771,10 +5776,10 @@ sealed partial class MainView : UserControl
                     return;
                 }
 
-                CachePhotoThumb(-docId, bitmap);
+                Bitmap cached = CachePhotoThumb(-docId, bitmap);
                 if (docThumbTargets.TryGetValue(docId, out var target))
                 {
-                    target.Img.Source = bitmap;
+                    target.Img.Source = cached;
                     if (target.Status is not null)
                         target.Status.IsVisible = false;
                 }
@@ -5796,8 +5801,8 @@ sealed partial class MainView : UserControl
 
         try
         {
-            byte[]? bytes = await service.DownloadMessagePhotoAsync(photoId, fullSize: false, ct);
-            if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
+            string? path = await service.DownloadMessagePhotoFileAsync(photoId, fullSize: false, ct);
+            if (ct.IsCancellationRequested || string.IsNullOrEmpty(path))
             {
                 Dispatcher.UIThread.Post(() =>
                 {
@@ -5807,7 +5812,7 @@ sealed partial class MainView : UserControl
                 return;
             }
 
-            Bitmap? bitmap = await DecodeBitmapAsync(bytes, 260, ct);
+            Bitmap? bitmap = await DecodeBitmapFromFileAsync(path, 220, ct);
             if (bitmap is null)
                 return;
 
@@ -5825,10 +5830,10 @@ sealed partial class MainView : UserControl
                     return;
                 }
 
-                CachePhotoThumb(photoId, bitmap);
+                Bitmap cached = CachePhotoThumb(photoId, bitmap);
                 if (photoTargets.TryGetValue(photoId, out var target))
                 {
-                    target.Img.Source = bitmap;
+                    target.Img.Source = cached;
                     if (target.Status is not null)
                         target.Status.IsVisible = false;
                 }
@@ -5843,33 +5848,47 @@ sealed partial class MainView : UserControl
         }
     }
 
-    void CachePhotoThumb(long photoKey, Bitmap bitmap)
+    Bitmap CachePhotoThumb(long photoKey, Bitmap bitmap)
     {
         if (photoThumbBitmaps.TryGetValue(photoKey, out Bitmap? existing))
         {
-            if (ReferenceEquals(existing, bitmap))
-                return;
+            if (!ReferenceEquals(existing, bitmap))
+                bitmap.Dispose();
             photoThumbOrder.Remove(photoKey);
-            photoThumbBitmaps[photoKey] = bitmap;
             photoThumbOrder.AddLast(photoKey);
-            return;
+            return existing;
         }
 
         photoThumbBitmaps[photoKey] = bitmap;
         photoThumbOrder.AddLast(photoKey);
 
-        while (photoThumbOrder.Count > MaxCachedPhotoBitmaps)
+        LinkedListNode<long>? node = photoThumbOrder.First;
+        while (node is not null && photoThumbOrder.Count > MaxCachedPhotoBitmaps)
         {
-            LinkedListNode<long>? first = photoThumbOrder.First;
-            if (first is null)
-                break;
-            long oldId = first.Value;
-            if ((oldId > 0 && photoTargets.ContainsKey(oldId)) || (oldId < 0 && docThumbTargets.ContainsKey(-oldId)))
-                break;
-            photoThumbOrder.RemoveFirst();
-            if (photoThumbBitmaps.Remove(oldId, out Bitmap? oldBmp))
-                oldBmp.Dispose();
+            LinkedListNode<long>? next = node.Next;
+            long oldId = node.Value;
+            if (!((oldId > 0 && photoTargets.ContainsKey(oldId)) || (oldId < 0 && docThumbTargets.ContainsKey(-oldId))))
+            {
+                photoThumbOrder.Remove(node);
+                if (photoThumbBitmaps.Remove(oldId, out Bitmap? oldBmp))
+                    oldBmp.Dispose();
+            }
+            node = next;
         }
+        return bitmap;
+    }
+
+    void ClearMessageVisualTree()
+    {
+        ClearJumpFlash();
+        messagesPanel.Children.Clear();
+        messageBubbleBorders.Clear();
+        messageReplyBorders.Clear();
+        messageBubbleIsSticker.Clear();
+        messagePanelChildIndices.Clear();
+        highlightedMessageIndex = -1;
+        highlightedReplyIndex = -1;
+        highlightedReplyFocused = false;
     }
 
     void DisposeAllPhotoBitmaps()
@@ -5880,7 +5899,7 @@ sealed partial class MainView : UserControl
         photoThumbOrder.Clear();
     }
 
-    void ResetPhotoState()
+    void ResetPhotoState(bool disposeBitmaps = false)
     {
         photoLoadCts?.Cancel();
         photoLoadCts?.Dispose();
@@ -5891,6 +5910,8 @@ sealed partial class MainView : UserControl
         senderAvatarTargets.Clear();
         photosInFlight.Clear();
         docThumbsInFlight.Clear();
+        if (disposeBitmaps)
+            DisposeAllPhotoBitmaps();
     }
 
     void OpenPhotoViewer(long targetPhotoId = 0)
@@ -5917,6 +5938,7 @@ sealed partial class MainView : UserControl
 
         int found = targetPhotoId != 0 ? viewerPhotos.FindIndex(m => m.PhotoMediaId == targetPhotoId) : -1;
         viewerPhotoIndex = found >= 0 ? found : viewerPhotos.Count - 1;
+        TrimMemoryBeforeMediaPlayback();
         ShowViewerPhotoAtIndex();
     }
 
@@ -5946,16 +5968,16 @@ sealed partial class MainView : UserControl
 
     async Task LoadViewerFullPhotoAsync(long photoId)
     {
-        byte[]? bytes = await service.DownloadMessagePhotoAsync(photoId, fullSize: true);
+        string? path = await service.DownloadMessagePhotoFileAsync(photoId, fullSize: true);
         if (!photoViewer.IsOpen || viewerPhotos.Count == 0 || viewerPhotos[viewerPhotoIndex].PhotoMediaId != photoId)
             return;
 
-        if (bytes is null || bytes.Length == 0)
+        if (string.IsNullOrEmpty(path))
             return;
 
         try
         {
-            Bitmap? bmp = await DecodeBitmapAsync(bytes, 720);
+            Bitmap? bmp = await DecodeBitmapFromFileAsync(path, 640);
             if (bmp is null)
                 return;
             Dispatcher.UIThread.Post(() =>
@@ -6441,11 +6463,11 @@ sealed partial class MainView : UserControl
 
         try
         {
-            byte[]? bytes = await service.GetAvatarBytesAsync(chat.Id, photoId, ct);
-            if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
+            string? path = await service.GetAvatarFilePathAsync(chat.Id, photoId, ct);
+            if (ct.IsCancellationRequested || string.IsNullOrEmpty(path))
                 return;
 
-            Bitmap? bitmap = await DecodeBitmapAsync(bytes, 44, ct);
+            Bitmap? bitmap = await DecodeBitmapFromFileAsync(path, 44, ct);
             if (bitmap is null)
                 return;
 
@@ -6481,19 +6503,20 @@ sealed partial class MainView : UserControl
 
     ImageBrush CacheAvatarBitmap(long peerId, Bitmap bitmap)
     {
-        var brush = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
         if (avatarBitmaps.TryGetValue(peerId, out Bitmap? existing))
         {
-            if (ReferenceEquals(existing, bitmap) && avatarBrushes.TryGetValue(peerId, out ImageBrush? existingBrush))
-                return existingBrush;
-
+            if (!ReferenceEquals(existing, bitmap))
+                bitmap.Dispose();
             avatarBitmapOrder.Remove(peerId);
-            avatarBitmaps[peerId] = bitmap;
-            avatarBrushes[peerId] = brush;
             avatarBitmapOrder.AddLast(peerId);
-            return brush;
+            if (avatarBrushes.TryGetValue(peerId, out ImageBrush? existingBrush))
+                return existingBrush;
+            var existingWrap = new ImageBrush(existing) { Stretch = Stretch.UniformToFill };
+            avatarBrushes[peerId] = existingWrap;
+            return existingWrap;
         }
 
+        var brush = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
         avatarBitmaps[peerId] = bitmap;
         avatarBrushes[peerId] = brush;
         avatarBitmapOrder.AddLast(peerId);
