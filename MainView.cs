@@ -1248,6 +1248,95 @@ sealed partial class MainView : UserControl
         ShowToast("X360Gram", Loc.T("Обои сброшены", "Wallpaper removed"));
     }
 
+    async Task CheckForUpdatesAsync()
+    {
+        ShowToast("X360Gram", Loc.T("Проверяем обновления на GitHub...", "Checking GitHub for updates..."));
+        var (release, error) = await UpdateChecker.CheckLatestReleaseAsync(service.Config);
+        if (release is null)
+        {
+            ShowToast(Loc.T("Ошибка проверки", "Update check failed"), string.IsNullOrWhiteSpace(error) ? Loc.T("Не удалось получить данные", "Failed to fetch release") : error);
+            return;
+        }
+
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = release.IsNewer
+            ? Loc.T($"Доступно обновление: {release.TagName}", $"Update available: {release.TagName}")
+            : Loc.T($"Установлена актуальная версия ({UpdateChecker.CurrentVersion})", $"Up to date ({UpdateChecker.CurrentVersion})");
+
+        string notes = string.IsNullOrWhiteSpace(release.Body)
+            ? release.Name
+            : release.Body.Replace("\r", "").Replace('\n', ' ');
+        if (notes.Length > 120)
+            notes = notes[..120] + "...";
+        actionModalSubtitle.Text = notes;
+
+        if (!string.IsNullOrEmpty(release.AssetUrl))
+        {
+            string label = release.AssetSize > 0
+                ? Loc.T($"Скачать {release.AssetName} ({FileBrowserOverlay.FormatFileSize(release.AssetSize)})", $"Download {release.AssetName} ({FileBrowserOverlay.FormatFileSize(release.AssetSize)})")
+                : Loc.T($"Скачать {release.AssetName}", $"Download {release.AssetName}");
+
+            actionEntries.Add(new MenuRowEntry(label, release.IsNewer, () =>
+            {
+                CloseActionModal();
+                fileBrowserOverlay.OpenSaveFolder(
+                    release.AssetName,
+                    null,
+                    (dir, fileName) => _ = DownloadReleaseAssetAsync(release.AssetUrl, dir, fileName),
+                    RestoreFocus);
+                UpdateFooterLegend();
+                FocusHelper.Focus(this);
+                return Task.CompletedTask;
+            }));
+        }
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Закрыть", "Close"), !release.IsNewer, () =>
+        {
+            CloseActionModal();
+            return Task.CompletedTask;
+        }));
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    async Task DownloadReleaseAssetAsync(string url, string destDir, string fileName)
+    {
+        ShowToast(Loc.T("Загрузка релиза", "Downloading release"), fileName);
+        int lastPct = -1;
+        long lastUiMs = 0;
+
+        var (savedPath, error) = await UpdateChecker.DownloadAssetAsync(
+            url,
+            destDir,
+            fileName,
+            service.Config,
+            (done, total) =>
+            {
+                int pct = total > 0 ? (int)Math.Clamp(done * 100 / total, 0, 100) : -1;
+                long now = Environment.TickCount64;
+                if (pct == lastPct && now - lastUiMs < 250)
+                    return;
+                lastPct = pct;
+                lastUiMs = now;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    statusText.Text = pct >= 0
+                        ? Loc.T($"Обновление {pct}%...", $"Update {pct}%...")
+                        : Loc.T($"Обновление {FileBrowserOverlay.FormatFileSize(done)}...", $"Update {FileBrowserOverlay.FormatFileSize(done)}...");
+                });
+            });
+
+        UpdateStatusBadge();
+        if (!string.IsNullOrEmpty(savedPath))
+            ShowToast(Loc.T("Релиз скачан", "Release downloaded"), Path.GetFileName(savedPath));
+        else
+            ShowToast(Loc.T("Ошибка загрузки", "Download failed"), string.IsNullOrWhiteSpace(error) ? Loc.T("Не удалось скачать файл", "Failed to download file") : error);
+    }
+
     async Task ClearMediaCacheFromSettingsAsync()
     {
         DisposeAllPhotoBitmaps();
@@ -1396,6 +1485,12 @@ sealed partial class MainView : UserControl
                 ShowToast("X360Gram", Loc.T("Сборка мусора выполнена", "Garbage collection complete"));
                 return Task.CompletedTask;
             }));
+
+        AddSection(Loc.T("О ПРИЛОЖЕНИИ", "ABOUT"));
+        AddEntry(new MenuRowEntry(
+            Loc.T("Проверить обновления", "Check for updates"),
+            () => UpdateChecker.CurrentVersion,
+            CheckForUpdatesAsync));
 
         AddSection(Loc.T("АККАУНТ", "ACCOUNT"));
         AddEntry(new MenuRowEntry(Loc.T("Выйти из аккаунта", "Log out"), () => Loc.T("Удалить сессию", "Delete session"), PerformLogoutAsync, isDanger: true));
