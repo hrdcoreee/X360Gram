@@ -16,6 +16,7 @@ sealed class VerticalScrollBox : Panel
     Control? content;
     Control? pendingVisibleTarget;
     double pendingPadding = 8;
+    bool pendingPinToTop;
     double offset;
     double targetOffset;
     bool hasSmoothTarget;
@@ -176,6 +177,19 @@ sealed class VerticalScrollBox : Panel
         stickToBottom = false;
         pendingVisibleTarget = target;
         pendingPadding = padding;
+        pendingPinToTop = false;
+        InvalidateArrange();
+        scrollbar.InvalidateVisual();
+    }
+
+    public void ScrollChildToTop(Control target, double padding = 24)
+    {
+        CancelSmoothScroll();
+        stickToBottom = false;
+        preserveBottomDistance = false;
+        pendingVisibleTarget = target;
+        pendingPadding = padding;
+        pendingPinToTop = true;
         InvalidateArrange();
         scrollbar.InvalidateVisual();
     }
@@ -225,13 +239,17 @@ sealed class VerticalScrollBox : Panel
         if (pendingVisibleTarget is not null && ViewportHeight > 0)
         {
             Control target = pendingVisibleTarget;
+            bool pinToTop = pendingPinToTop;
             pendingVisibleTarget = null;
+            pendingPinToTop = false;
 
             double top = target.TranslatePoint(new Point(0, 0), content)?.Y ?? target.Bounds.Top;
             double bottom = top + target.Bounds.Height;
             double newOffset = offset;
 
-            if (top - pendingPadding < offset)
+            if (pinToTop)
+                newOffset = top - pendingPadding;
+            else if (top - pendingPadding < offset)
                 newOffset = top - pendingPadding;
             else if (bottom + pendingPadding > offset + ViewportHeight)
                 newOffset = bottom + pendingPadding - ViewportHeight;

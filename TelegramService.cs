@@ -2417,27 +2417,42 @@ sealed class TelegramService : IDisposable
 
         try
         {
-            ct.ThrowIfCancellationRequested();
-            Messages_MessagesBase history = await client.Messages_GetHistory(
-                peer,
-                offset_id: afterMsgId,
-                add_offset: -limit,
-                limit: limit).ConfigureAwait(false);
-            IngestMessagesResult(history);
-
-            var pageLookup = new Dictionary<int, Message>();
-            foreach (MessageBase mb in history.Messages)
+            int currentAfterId = afterMsgId;
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                if (mb is Message msg)
-                    pageLookup[msg.ID] = msg;
-            }
+                ct.ThrowIfCancellationRequested();
+                Messages_MessagesBase history = await client.Messages_GetHistory(
+                    peer,
+                    offset_id: currentAfterId,
+                    add_offset: -limit,
+                    limit: limit).ConfigureAwait(false);
+                IngestMessagesResult(history);
 
-            await FillMissingReplyPreviewsAsync(chatId, history.Messages, pageLookup, skipMsgId: 0, ct).ConfigureAwait(false);
+                if (history.Messages.Length == 0)
+                    break;
 
-            foreach (MessageBase mb in history.Messages.Reverse())
-            {
-                if (mb is Message m && m.ID > afterMsgId)
-                    items.Add(MapMessage(m, pageLookup, chatId, repliesResolved: true));
+                var pageLookup = new Dictionary<int, Message>();
+                int maxRawId = currentAfterId;
+                foreach (MessageBase mb in history.Messages)
+                {
+                    if (mb.ID > maxRawId)
+                        maxRawId = mb.ID;
+                    if (mb is Message msg)
+                        pageLookup[msg.ID] = msg;
+                }
+
+                await FillMissingReplyPreviewsAsync(chatId, history.Messages, pageLookup, skipMsgId: 0, ct).ConfigureAwait(false);
+
+                foreach (MessageBase mb in history.Messages.Reverse())
+                {
+                    if (mb is Message m && m.ID > currentAfterId)
+                        items.Add(MapMessage(m, pageLookup, chatId, repliesResolved: true));
+                }
+
+                if (items.Count > 0 || maxRawId <= currentAfterId)
+                    break;
+
+                currentAfterId = maxRawId;
             }
         }
         catch (Exception ex)
@@ -2536,28 +2551,45 @@ sealed class TelegramService : IDisposable
 
         try
         {
-            ct.ThrowIfCancellationRequested();
-            Messages_MessagesBase history = await client.Messages_GetHistory(peer, offset_id: offsetId, limit: limit).ConfigureAwait(false);
-
-            // CRITICAL: Ingest message senders from both Messages_Messages and Messages_ChannelMessages (supergroups/channels)!
-            IngestMessagesResult(history);
-
-            var pageLookup = new Dictionary<int, Message>();
-            foreach (MessageBase mb in history.Messages)
-            {
-                if (mb is Message msg)
-                    pageLookup[msg.ID] = msg;
-            }
-
-            await FillMissingReplyPreviewsAsync(chatId, history.Messages, pageLookup, skipMsgId: 0, ct).ConfigureAwait(false);
-
             var items = new List<MessageItem>();
-            foreach (MessageBase msgBase in history.Messages.Reverse())
+            int currentOffsetId = offsetId;
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                if (msgBase is not Message m)
-                    continue;
+                ct.ThrowIfCancellationRequested();
+                Messages_MessagesBase history = await client.Messages_GetHistory(peer, offset_id: currentOffsetId, limit: limit).ConfigureAwait(false);
 
-                items.Add(MapMessage(m, pageLookup, chatId, repliesResolved: true));
+                // CRITICAL: Ingest message senders from both Messages_Messages and Messages_ChannelMessages (supergroups/channels)!
+                IngestMessagesResult(history);
+
+                if (history.Messages.Length == 0)
+                    break;
+
+                var pageLookup = new Dictionary<int, Message>();
+                int minRawId = int.MaxValue;
+                foreach (MessageBase mb in history.Messages)
+                {
+                    if (mb.ID > 0 && mb.ID < minRawId)
+                        minRawId = mb.ID;
+                    if (mb is Message msg)
+                        pageLookup[msg.ID] = msg;
+                }
+
+                await FillMissingReplyPreviewsAsync(chatId, history.Messages, pageLookup, skipMsgId: 0, ct).ConfigureAwait(false);
+
+                foreach (MessageBase msgBase in history.Messages.Reverse())
+                {
+                    if (msgBase is not Message m)
+                        continue;
+                    if (offsetId > 0 && m.ID >= currentOffsetId)
+                        continue;
+
+                    items.Add(MapMessage(m, pageLookup, chatId, repliesResolved: true));
+                }
+
+                if (items.Count > 0 || minRawId == int.MaxValue || minRawId <= 1 || (currentOffsetId > 0 && minRawId >= currentOffsetId))
+                    break;
+
+                currentOffsetId = minRawId;
             }
 
             return CollapsePhotoAlbums(items);

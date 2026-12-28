@@ -28,7 +28,7 @@ sealed partial class MainView : UserControl
     const int MaxCachedChatHistories = 5;
     const int MaxCachedMessagesPerChat = 20;
     const int HistoryPageSize = 20;
-    const int MaxLoadedMessages = 35;
+    const int MaxLoadedMessages = 45;
 
     static readonly StreamGeometry PlayTriangleGeometry = StreamGeometry.Parse("M 0 0 L 12 7 L 0 14 Z");
     static readonly StreamGeometry SingleCheckGeometry = StreamGeometry.Parse("M 1 4.8 L 4.0 7.8 L 10.5 1.2");
@@ -1761,7 +1761,7 @@ sealed partial class MainView : UserControl
             loadedMessages.AddRange(comments);
             selectedMessageIndex = loadedMessages.Count - 1;
             oldestLoadedMessageId = (int)comments[0].Id;
-            hasMoreHistory = comments.Count >= HistoryPageSize;
+            hasMoreHistory = comments.Count > 0 && oldestLoadedMessageId > 1;
             RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
         }
         else
@@ -4075,7 +4075,7 @@ sealed partial class MainView : UserControl
         if (diskSnap is { Messages.Count: > 0 })
         {
             int diskOldest = (int)diskSnap.Messages[0].Id;
-            bool diskHasMore = diskSnap.Messages.Count >= HistoryPageSize;
+            bool diskHasMore = diskSnap.Messages.Count > 0 && diskOldest > 1;
             StoreChatCache(chat.Id, diskSnap.Messages, diskOldest, diskHasMore, diskSnap.PinnedMessageId, diskSnap.PinnedText, isFromDiskOnly: true, fetchedUtc: DateTime.MinValue);
 
             loadedMessages.AddRange(diskSnap.Messages);
@@ -4119,7 +4119,7 @@ sealed partial class MainView : UserControl
         {
             selectedMessageIndex = loadedMessages.Count - 1;
             oldestLoadedMessageId = (int)messages[0].Id;
-            hasMoreHistory = messages.Count >= HistoryPageSize;
+            hasMoreHistory = messages.Count > 0 && oldestLoadedMessageId > 1;
             StoreChatCache(chat.Id, messages, oldestLoadedMessageId, hasMoreHistory, activePinnedMessageId, "", isFromDiskOnly: false, fetchedUtc: DateTime.UtcNow);
             service.SaveCachedChatMessagesBackground(chat.Id, messages, activePinnedMessageId, "", messages[^1].Id);
 
@@ -4152,7 +4152,7 @@ sealed partial class MainView : UserControl
         }
 
         int freshOldest = (int)fresh[0].Id;
-        bool freshHasMore = fresh.Count >= HistoryPageSize;
+        bool freshHasMore = fresh.Count > 0 && freshOldest > 1;
         StoreChatCache(chat.Id, fresh, freshOldest, freshHasMore, existingPinnedId, existingPinnedText, isFromDiskOnly: false, fetchedUtc: DateTime.UtcNow);
         service.SaveCachedChatMessagesBackground(chat.Id, fresh, existingPinnedId, existingPinnedText, fresh[^1].Id);
 
@@ -4233,7 +4233,7 @@ sealed partial class MainView : UserControl
 
     void TryLoadOlderMessages()
     {
-        if (isLoadingOlderMessages || !hasMoreHistory || oldestLoadedMessageId <= 0 || activeChatId == 0 || loadedMessages.Count >= MaxLoadedMessages)
+        if (isLoadingOlderMessages || !hasMoreHistory || oldestLoadedMessageId <= 0 || activeChatId == 0)
             return;
 
         _ = LoadOlderMessagesAsync(activeChatId);
@@ -4260,19 +4260,47 @@ sealed partial class MainView : UserControl
             return;
         }
 
-        if (older.Count == 0)
+        long currentOldestId = loadedMessages.Count > 0 ? loadedMessages[0].Id : long.MaxValue;
+        var filtered = new List<MessageItem>(older.Count);
+        for (int i = 0; i < older.Count; i++)
+        {
+            if (older[i].Id < currentOldestId)
+                filtered.Add(older[i]);
+        }
+
+        if (filtered.Count == 0)
         {
             hasMoreHistory = false;
         }
         else
         {
-            loadedMessages.InsertRange(0, older);
+            int prevAnchorIdx = (focusOnMessages && selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count)
+                ? selectedMessageIndex
+                : 0;
+
+            loadedMessages.InsertRange(0, filtered);
             if (selectedMessageIndex >= 0)
-                selectedMessageIndex += older.Count;
-            oldestLoadedMessageId = (int)older[0].Id;
-            hasMoreHistory = older.Count >= HistoryPageSize;
-            SyncActiveChatToCache();
-            RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                selectedMessageIndex += filtered.Count;
+            oldestLoadedMessageId = (int)loadedMessages[0].Id;
+            hasMoreHistory = oldestLoadedMessageId > 1;
+
+            if (thread is null && loadedMessages.Count > MaxLoadedMessages)
+            {
+                if (!hasNewerHistory)
+                    SyncActiveChatToCache();
+                loadedMessages.RemoveRange(MaxLoadedMessages, loadedMessages.Count - MaxLoadedMessages);
+                selectedMessageIndex = Math.Clamp(selectedMessageIndex, 0, loadedMessages.Count - 1);
+                hasNewerHistory = true;
+                RebuildMessageViews(preserveScroll: false, scrollToBottom: false);
+                int anchorIdx = Math.Clamp(prevAnchorIdx + filtered.Count, 0, messageBubbleBorders.Count - 1);
+                if (anchorIdx >= 0)
+                    messagesScroll.ScrollChildToTop(messageBubbleBorders[anchorIdx], padding: 28);
+            }
+            else
+            {
+                SyncActiveChatToCache();
+                RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+            }
             UpdateFooterLegend();
         }
 
@@ -4302,19 +4330,46 @@ sealed partial class MainView : UserControl
             return;
         }
 
-        int appended = 0;
+        int prevCount = loadedMessages.Count;
+        int prevAnchorIdx = (focusOnMessages && selectedMessageIndex >= 0 && selectedMessageIndex < prevCount)
+            ? selectedMessageIndex
+            : Math.Max(0, prevCount - 1);
+
+        var toAppend = new List<MessageItem>(newer.Count);
+        long lastId = loadedMessages[^1].Id;
         for (int i = 0; i < newer.Count; i++)
         {
             MessageItem m = newer[i];
-            if (m.Id <= loadedMessages[^1].Id)
+            if (m.Id <= lastId)
                 continue;
-            loadedMessages.Add(m);
-            AppendSingleMessage(m, scrollToBottom: false);
-            appended++;
+            toAppend.Add(m);
+            lastId = m.Id;
+        }
+
+        if (toAppend.Count > 0)
+        {
+            loadedMessages.AddRange(toAppend);
+            if (loadedMessages.Count > MaxLoadedMessages)
+            {
+                int trimCount = loadedMessages.Count - MaxLoadedMessages;
+                loadedMessages.RemoveRange(0, trimCount);
+                selectedMessageIndex = Math.Clamp(selectedMessageIndex - trimCount, 0, loadedMessages.Count - 1);
+                oldestLoadedMessageId = (int)loadedMessages[0].Id;
+                hasMoreHistory = oldestLoadedMessageId > 1;
+                RebuildMessageViews(preserveScroll: false, scrollToBottom: false);
+                int newAnchor = Math.Clamp(prevAnchorIdx - trimCount, 0, messageBubbleBorders.Count - 1);
+                if (newAnchor >= 0)
+                    messagesScroll.EnsureChildVisible(messageBubbleBorders[newAnchor], padding: 28);
+            }
+            else
+            {
+                for (int i = 0; i < toAppend.Count; i++)
+                    AppendSingleMessage(toAppend[i], scrollToBottom: false);
+            }
         }
 
         long latestKnownId = GetChatLastMessageId(chatId);
-        if (appended == 0 || newer.Count < HistoryPageSize || (latestKnownId > 0 && loadedMessages[^1].Id >= latestKnownId))
+        if (toAppend.Count == 0 || (latestKnownId > 0 && loadedMessages[^1].Id >= latestKnownId))
         {
             hasNewerHistory = false;
             SyncActiveChatToCache();
