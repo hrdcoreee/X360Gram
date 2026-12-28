@@ -14,6 +14,10 @@ sealed class ChatTileControl : Border
     static readonly IBrush MutedBadgeBrush = new SolidColorBrush(Color.FromRgb(0x3A, 0x4A, 0x5A));
     public static readonly StreamGeometry SingleCheckGeometry = StreamGeometry.Parse("M 1 4.8 L 4.0 7.8 L 10.5 1.2");
     public static readonly StreamGeometry DoubleCheckGeometry = StreamGeometry.Parse("M 0.8 4.8 L 3.8 7.8 L 10.2 1.2 M 5.2 4.8 L 8.2 7.8 L 14.6 1.2");
+    public static readonly StreamGeometry PinIconGeometry = StreamGeometry.Parse("M 7 1 L 11 5 L 8.5 7.5 L 9.5 11 L 6.5 8 L 2.5 12 L 1.5 11 L 5.5 7 L 2.5 4 L 6 5 Z");
+    public static readonly StreamGeometry MutedIconGeometry = StreamGeometry.Parse("M 2 5 L 4.5 5 L 7.5 2 L 7.5 10 L 4.5 7 L 2 7 Z M 1 1 L 11 11");
+    public static readonly StreamGeometry ChannelIconGeometry = StreamGeometry.Parse("M 1 5 L 4 5 L 9 2 L 9 10 L 4 7 L 1 7 Z M 11 4 C 12 5 12 7 11 8");
+    public static readonly StreamGeometry GroupIconGeometry = StreamGeometry.Parse("M 4.5 5.5 A 2 2 0 1 0 4.5 1.5 A 2 2 0 1 0 4.5 5.5 M 1 10.5 C 1 8.2 2.6 7 4.5 7 C 6.4 7 8 8.2 8 10.5 M 9.2 5.3 A 1.6 1.6 0 1 0 9.2 2.1 M 9.5 7.4 C 11 7.6 12 8.7 12 10.5");
 
     public long BoundChatId { get; set; }
     public bool IsSelected { get; set; }
@@ -24,10 +28,13 @@ sealed class ChatTileControl : Border
     public Border AccentBar { get; }
     public Border AvatarBorder { get; }
     public TextBlock InitialsBlock { get; }
+    public Avalonia.Controls.Shapes.Path ChatTypeIcon { get; }
     public TextBlock TitleBlock { get; }
     public TextBlock TimeBlock { get; }
     public Avalonia.Controls.Shapes.Path ReadCheckIcon { get; }
+    public Avalonia.Controls.Shapes.Path MutedIcon { get; }
     public TextBlock LastMessageBlock { get; }
+    public Avalonia.Controls.Shapes.Path PinIcon { get; }
     public Border UnreadBadge { get; }
     public TextBlock UnreadText { get; }
 
@@ -87,6 +94,34 @@ sealed class ChatTileControl : Border
             IsVisible = false,
         };
 
+        MutedIcon = new Avalonia.Controls.Shapes.Path
+        {
+            Width = 12,
+            Height = 12,
+            Data = MutedIconGeometry,
+            Stroke = AppTheme.Current.TextMuted,
+            StrokeThickness = 1.3,
+            StrokeLineCap = PenLineCap.Round,
+            StrokeJoin = PenLineJoin.Round,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(5, 1, 0, 0),
+            IsVisible = false,
+        };
+
+        ChatTypeIcon = new Avalonia.Controls.Shapes.Path
+        {
+            Width = 13,
+            Height = 12,
+            Data = GroupIconGeometry,
+            Stroke = AppTheme.Current.TextMuted,
+            StrokeThickness = 1.3,
+            StrokeLineCap = PenLineCap.Round,
+            StrokeJoin = PenLineJoin.Round,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 1, 5, 0),
+            IsVisible = false,
+        };
+
         TitleBlock = new TextBlock
         {
             FontSize = AppTheme.Fs(17),
@@ -99,9 +134,13 @@ sealed class ChatTileControl : Border
 
         var topLine = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(TimeBlock, Dock.Right);
+        DockPanel.SetDock(MutedIcon, Dock.Right);
         DockPanel.SetDock(ReadCheckIcon, Dock.Right);
+        DockPanel.SetDock(ChatTypeIcon, Dock.Left);
         topLine.Children.Add(TimeBlock);
+        topLine.Children.Add(MutedIcon);
         topLine.Children.Add(ReadCheckIcon);
+        topLine.Children.Add(ChatTypeIcon);
         topLine.Children.Add(titleMarquee);
 
         UnreadText = new TextBlock
@@ -122,6 +161,20 @@ sealed class ChatTileControl : Border
             Child = UnreadText,
         };
 
+        PinIcon = new Avalonia.Controls.Shapes.Path
+        {
+            Width = 12,
+            Height = 12,
+            Data = PinIconGeometry,
+            Stroke = AppTheme.Current.TextMuted,
+            StrokeThickness = 1.2,
+            StrokeLineCap = PenLineCap.Round,
+            StrokeJoin = PenLineJoin.Round,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 0, 0),
+            IsVisible = false,
+        };
+
         LastMessageBlock = new TextBlock
         {
             FontSize = AppTheme.Fs(14),
@@ -131,7 +184,9 @@ sealed class ChatTileControl : Border
 
         var bottomLine = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(UnreadBadge, Dock.Right);
+        DockPanel.SetDock(PinIcon, Dock.Right);
         bottomLine.Children.Add(UnreadBadge);
+        bottomLine.Children.Add(PinIcon);
         bottomLine.Children.Add(LastMessageBlock);
 
         var textCol = new StackPanel
@@ -159,7 +214,11 @@ sealed class ChatTileControl : Border
     public void RefreshTheme(int version)
     {
         AppliedThemeVersion = version;
-        AccentBar.Background = AppTheme.Current.Accent;
+        ThemePalette p = AppTheme.Current;
+        AccentBar.Background = p.Accent;
+        ChatTypeIcon.Stroke = p.TextMuted;
+        MutedIcon.Stroke = p.TextMuted;
+        PinIcon.Stroke = p.TextMuted;
         UpdateUnreadBadgeBrush();
         UpdateReadCheckBrush();
         TitleBlock.FontSize = AppTheme.Fs(17);
@@ -167,6 +226,24 @@ sealed class ChatTileControl : Border
         TimeBlock.FontSize = AppTheme.Fs(12);
         UnreadText.FontSize = AppTheme.Fs(11);
         InitialsBlock.FontSize = AppTheme.Fs(17);
+    }
+
+    public void ApplyChatBadges(ChatItem chat)
+    {
+        bool showType = chat.IsChannel || chat.IsGroup;
+        if (ChatTypeIcon.IsVisible != showType)
+            ChatTypeIcon.IsVisible = showType;
+        if (showType)
+        {
+            StreamGeometry expected = chat.IsChannel ? ChannelIconGeometry : GroupIconGeometry;
+            if (!ReferenceEquals(ChatTypeIcon.Data, expected))
+                ChatTypeIcon.Data = expected;
+        }
+
+        if (MutedIcon.IsVisible != chat.IsMuted)
+            MutedIcon.IsVisible = chat.IsMuted;
+        if (PinIcon.IsVisible != chat.IsPinned)
+            PinIcon.IsVisible = chat.IsPinned;
     }
 
     public void UpdateUnreadBadgeBrush()
@@ -296,6 +373,7 @@ sealed class ChatTileTemplate : IReusableTileTemplate
             {
                 tile.IsMuted = chat.IsMuted;
                 tile.UpdateUnreadBadgeBrush();
+                tile.ApplyChatBadges(chat);
                 if (tile.TimeBlock.Text != chat.Time)
                     tile.TimeBlock.Text = chat.Time;
                 if (tile.LastMessageBlock.Text != chat.LastMessage)
@@ -339,6 +417,7 @@ sealed class ChatTileTemplate : IReusableTileTemplate
             tile.TimeBlock.Text = chat.Time;
         if (tile.LastMessageBlock.Text != chat.LastMessage)
             tile.LastMessageBlock.Text = chat.LastMessage;
+        tile.ApplyChatBadges(chat);
         tile.ApplyReadIndicator(chat);
 
         if (chat.Unread > 0)

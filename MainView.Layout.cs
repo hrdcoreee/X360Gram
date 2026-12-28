@@ -427,6 +427,23 @@ partial class MainView
         CornerRadius = new CornerRadius(2),
         Margin = new Thickness(0, 2, 10, 2),
     };
+    readonly TextBlock toastAvatarInitials = new()
+    {
+        FontSize = 14,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly Border toastAvatarBorder = new()
+    {
+        Width = 36,
+        Height = 36,
+        CornerRadius = new CornerRadius(18),
+        Margin = new Thickness(0, 0, 10, 0),
+        VerticalAlignment = VerticalAlignment.Center,
+        IsVisible = false,
+    };
     readonly TextBlock toastTitleText = new()
     {
         FontSize = 14,
@@ -443,9 +460,9 @@ partial class MainView
     };
     readonly Border toastOverlay = new()
     {
-        MaxWidth = 360,
-        CornerRadius = new CornerRadius(10),
-        Padding = new Thickness(12, 9),
+        MaxWidth = 380,
+        CornerRadius = new CornerRadius(12),
+        Padding = new Thickness(12, 10),
         Margin = new Thickness(0, 56, 20, 0),
         HorizontalAlignment = HorizontalAlignment.Right,
         VerticalAlignment = VerticalAlignment.Top,
@@ -783,11 +800,14 @@ partial class MainView
         mainGrid.Children.Add(footer);
 
         // Build Toast Notification
-        var toastGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
-        var toastStack = new StackPanel { Spacing = 2, Children = { toastTitleText, toastBodyText } };
+        toastAvatarBorder.Child = toastAvatarInitials;
+        var toastGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*") };
+        var toastStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Children = { toastTitleText, toastBodyText } };
         Grid.SetColumn(toastAccentBar, 0);
-        Grid.SetColumn(toastStack, 1);
+        Grid.SetColumn(toastAvatarBorder, 1);
+        Grid.SetColumn(toastStack, 2);
         toastGrid.Children.Add(toastAccentBar);
+        toastGrid.Children.Add(toastAvatarBorder);
         toastGrid.Children.Add(toastStack);
         toastOverlay.Child = toastGrid;
 
@@ -925,7 +945,7 @@ partial class MainView
 
         toastOverlay.Background = p.BgHeader;
         toastOverlay.BorderBrush = p.BorderSubtle;
-        toastOverlay.BorderThickness = new Thickness(1);
+        toastOverlay.BorderThickness = new Thickness(1.5);
         toastAccentBar.Background = p.Accent;
 
         actionCard.Background = p.BgPanel;

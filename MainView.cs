@@ -2944,10 +2944,32 @@ sealed partial class MainView : UserControl
         }
     }
 
-    void ShowToast(string title, string body)
+    void ShowToast(string title, string body, long peerId = 0, string? initials = null, string? accentHex = null)
     {
         if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(body))
             return;
+
+        if (peerId != 0)
+        {
+            if (avatarBrushes.TryGetValue(peerId, out ImageBrush? brush))
+            {
+                toastAvatarBorder.Background = brush;
+                toastAvatarInitials.IsVisible = false;
+            }
+            else
+            {
+                toastAvatarBorder.Background = ParseBrush(accentHex ?? "#2B5278", "#2B5278");
+                toastAvatarInitials.Text = string.IsNullOrWhiteSpace(initials) ? "?" : initials;
+                toastAvatarInitials.IsVisible = true;
+            }
+            toastAvatarBorder.IsVisible = true;
+            toastAccentBar.IsVisible = false;
+        }
+        else
+        {
+            toastAvatarBorder.IsVisible = false;
+            toastAccentBar.IsVisible = true;
+        }
 
         toastTitleText.Text = string.IsNullOrWhiteSpace(title) ? "X360Gram" : title;
         toastBodyText.Text = body;
@@ -5543,7 +5565,7 @@ sealed partial class MainView : UserControl
                     && !item.IsOutgoing
                     && !chat.IsMuted)
                 {
-                    ShowToast(chat.Title, preview);
+                    ShowToast(chat.Title, preview, chat.Id, chat.Initials, chat.AccentHex);
                 }
             }
 
