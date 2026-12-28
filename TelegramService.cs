@@ -2019,10 +2019,12 @@ sealed class TelegramService : IDisposable
                     pageLookup[msg.ID] = msg;
             }
 
+            await FillMissingReplyPreviewsAsync(chatId, history.Messages, pageLookup, skipMsgId: 0, ct).ConfigureAwait(false);
+
             foreach (MessageBase mb in history.Messages.Reverse())
             {
                 if (mb is Message m)
-                    items.Add(MapMessage(m, pageLookup, chatId));
+                    items.Add(MapMessage(m, pageLookup, chatId, repliesResolved: true));
             }
         }
         catch (Exception ex)
@@ -2134,13 +2136,15 @@ sealed class TelegramService : IDisposable
                     pageLookup[msg.ID] = msg;
             }
 
+            await FillMissingReplyPreviewsAsync(chatId, history.Messages, pageLookup, skipMsgId: 0, ct).ConfigureAwait(false);
+
             var items = new List<MessageItem>();
             foreach (MessageBase msgBase in history.Messages.Reverse())
             {
                 if (msgBase is not Message m)
                     continue;
 
-                items.Add(MapMessage(m, pageLookup, chatId));
+                items.Add(MapMessage(m, pageLookup, chatId, repliesResolved: true));
             }
 
             return CollapsePhotoAlbums(items);
@@ -2152,7 +2156,103 @@ sealed class TelegramService : IDisposable
         }
     }
 
-    MessageItem MapMessage(Message m, Dictionary<int, Message>? pageLookup, long fallbackChatId = 0)
+    async Task FillMissingReplyPreviewsAsync(
+        long chatId,
+        IEnumerable<MessageBase> rawMessages,
+        Dictionary<int, Message> pageLookup,
+        int skipMsgId = 0,
+        CancellationToken ct = default)
+    {
+        if (client is null || State != LoginState.Connected)
+            return;
+
+        var missing = new List<int>();
+        var seen = new HashSet<int>();
+        foreach (MessageBase mb in rawMessages)
+        {
+            if (mb is not Message m || m.reply_to is not MessageReplyHeader rh || rh.reply_to_msg_id <= 0)
+                continue;
+            int id = rh.reply_to_msg_id;
+            if (id == skipMsgId || pageLookup.ContainsKey(id) || !seen.Add(id))
+                continue;
+            if (rh.reply_to_peer_id is not null && rh.reply_to_peer_id.ID != chatId)
+                continue;
+            missing.Add(id);
+        }
+
+        if (missing.Count == 0)
+            return;
+
+        for (int offset = 0; offset < missing.Count; offset += 25)
+        {
+            ct.ThrowIfCancellationRequested();
+            int count = Math.Min(25, missing.Count - offset);
+            var inputIds = new InputMessage[count];
+            for (int i = 0; i < count; i++)
+                inputIds[i] = new InputMessageID { id = missing[offset + i] };
+
+            try
+            {
+                Messages_MessagesBase res = await FetchMessagesByIdAsync(chatId, inputIds).ConfigureAwait(false);
+                IngestMessagesResult(res);
+                foreach (MessageBase mb in res.Messages)
+                {
+                    if (mb is Message found)
+                        pageLookup[found.ID] = found;
+                }
+            }
+            catch
+            {
+                // Keep history loading resilient even if reply lookup fails.
+            }
+        }
+    }
+
+    Task<Messages_MessagesBase> FetchMessagesByIdAsync(long chatId, InputMessage[] inputIds)
+    {
+        if (chatsById.TryGetValue(chatId, out ChatBase? cb) && cb is Channel ch)
+            return client!.Channels_GetMessages(ch, inputIds);
+        if (peersById.TryGetValue(chatId, out InputPeer? ip) && ip is InputPeerChannel ipc)
+            return client!.Channels_GetMessages(new InputChannel(ipc.channel_id, ipc.access_hash), inputIds);
+        return client!.Messages_GetMessages(inputIds);
+    }
+
+    public async Task<(string Sender, string Snippet)?> ResolveReplyPreviewAsync(long chatId, int replyToMsgId, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || replyToMsgId <= 0)
+            return null;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            var inputIds = new InputMessage[] { new InputMessageID { id = replyToMsgId } };
+            Messages_MessagesBase res = await FetchMessagesByIdAsync(chatId, inputIds).ConfigureAwait(false);
+            IngestMessagesResult(res);
+            foreach (MessageBase mb in res.Messages)
+            {
+                if (mb is Message target && target.ID == replyToMsgId)
+                {
+                    string sender = target.flags.HasFlag(Message.Flags.out_)
+                        ? Loc.T("Вы", "You")
+                        : ResolveSenderName(target.from_id ?? target.peer_id);
+                    string snippet = TextSanitizer.Clean(BuildPreviewText(target)).Replace('\n', ' ');
+                    return (sender, snippet);
+                }
+            }
+
+            return ("", Loc.T("Удалённое сообщение", "Deleted message"));
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    MessageItem MapMessage(Message m, Dictionary<int, Message>? pageLookup, long fallbackChatId = 0, bool repliesResolved = false)
     {
         bool isOutgoing = m.flags.HasFlag(Message.Flags.out_);
         long peerId = m.Peer?.ID ?? fallbackChatId;
@@ -2204,11 +2304,12 @@ sealed class TelegramService : IDisposable
 
         if (m.reply_to is MessageReplyHeader rh && rh.reply_to_msg_id > 0)
         {
-            item.ReplyToMsgId = rh.reply_to_msg_id;
+            bool isExternalReply = rh.reply_to_peer_id is not null && rh.reply_to_peer_id.ID != peerId;
+            item.ReplyToMsgId = isExternalReply ? 0 : rh.reply_to_msg_id;
             if (!string.IsNullOrWhiteSpace(rh.quote_text))
                 item.ReplySnippet = TextSanitizer.Clean(rh.quote_text).Replace('\n', ' ');
 
-            if (pageLookup is not null && pageLookup.TryGetValue(rh.reply_to_msg_id, out Message? target))
+            if (!isExternalReply && pageLookup is not null && pageLookup.TryGetValue(rh.reply_to_msg_id, out Message? target))
             {
                 item.ReplySender = target.flags.HasFlag(Message.Flags.out_)
                     ? Loc.T("Вы", "You")
@@ -2216,9 +2317,29 @@ sealed class TelegramService : IDisposable
                 if (string.IsNullOrWhiteSpace(item.ReplySnippet))
                     item.ReplySnippet = TextSanitizer.Clean(BuildPreviewText(target)).Replace('\n', ' ');
             }
-            else if (string.IsNullOrWhiteSpace(item.ReplySnippet))
+            else
             {
-                item.ReplySnippet = Loc.T($"Ответ на сообщение #{rh.reply_to_msg_id}", $"Reply to #{rh.reply_to_msg_id}");
+                if (rh.reply_from is MessageFwdHeader rfw)
+                {
+                    string replyFromName = !string.IsNullOrWhiteSpace(rfw.from_name)
+                        ? TextSanitizer.CleanName(rfw.from_name)
+                        : ResolveSenderName(rfw.from_id);
+                    if (!string.IsNullOrWhiteSpace(replyFromName))
+                        item.ReplySender = replyFromName;
+                }
+
+                if (string.IsNullOrWhiteSpace(item.ReplySnippet))
+                {
+                    string mediaLabel = DescribeMediaShort(rh.reply_media);
+                    if (!string.IsNullOrWhiteSpace(mediaLabel))
+                        item.ReplySnippet = mediaLabel;
+                    else if (isExternalReply)
+                        item.ReplySnippet = Loc.T("Сообщение из другого чата", "Message from another chat");
+                    else if (repliesResolved)
+                        item.ReplySnippet = Loc.T("Удалённое сообщение", "Deleted message");
+                    else
+                        item.ReplySnippet = Loc.T("Ответ на сообщение", "Reply");
+                }
             }
         }
 
@@ -2499,11 +2620,12 @@ sealed class TelegramService : IDisposable
             }
 
             long fallbackChatId = discussionChatId != 0 ? discussionChatId : channelId;
+            await FillMissingReplyPreviewsAsync(fallbackChatId, rep.Messages, pageLookup, skipMsgId: discussionRootMsgId, ct).ConfigureAwait(false);
             foreach (MessageBase mb in rep.Messages.Reverse())
             {
                 if (mb is Message m)
                 {
-                    MessageItem mapped = MapMessage(m, pageLookup, fallbackChatId);
+                    MessageItem mapped = MapMessage(m, pageLookup, fallbackChatId, repliesResolved: true);
                     if (discussionRootMsgId != 0 && mapped.ReplyToMsgId == discussionRootMsgId)
                     {
                         mapped.ReplyToMsgId = 0;
@@ -2554,11 +2676,12 @@ sealed class TelegramService : IDisposable
             }
 
             long fallbackChatId = discussionChatId != 0 ? discussionChatId : channelId;
+            await FillMissingReplyPreviewsAsync(fallbackChatId, rep.Messages, pageLookup, skipMsgId: discussionRootMsgId, ct).ConfigureAwait(false);
             foreach (MessageBase mb in rep.Messages.Reverse())
             {
                 if (mb is Message m)
                 {
-                    MessageItem mapped = MapMessage(m, pageLookup, fallbackChatId);
+                    MessageItem mapped = MapMessage(m, pageLookup, fallbackChatId, repliesResolved: true);
                     if (discussionRootMsgId != 0 && mapped.ReplyToMsgId == discussionRootMsgId)
                     {
                         mapped.ReplyToMsgId = 0;
@@ -2731,21 +2854,23 @@ sealed class TelegramService : IDisposable
         if (!string.IsNullOrWhiteSpace(m.message))
             return m.message;
 
-        return m.media switch
-        {
-            MessageMediaPhoto => Loc.T("Фото", "Photo"),
-            MessageMediaDocument { document: Document doc } => DescribeDocumentShort(doc),
-            MessageMediaPoll poll => Loc.T($"Опрос: {poll.poll?.question?.text ?? ""}", $"Poll: {poll.poll?.question?.text ?? ""}").Trim(),
-            MessageMediaGeo => Loc.T("Геопозиция", "Location"),
-            MessageMediaVenue venue => Loc.T($"Место: {venue.title}", $"Venue: {venue.title}"),
-            MessageMediaContact => Loc.T("Контакт", "Contact"),
-            MessageMediaDice => Loc.T("Мини-игра", "Mini-game"),
-            MessageMediaStory => Loc.T("История", "Story"),
-            MessageMediaPaidMedia => Loc.T("Платное медиа", "Paid media"),
-            not null and not MessageMediaWebPage => Loc.T("Медиа", "Media"),
-            _ => "",
-        };
+        return DescribeMediaShort(m.media);
     }
+
+    static string DescribeMediaShort(MessageMedia? media) => media switch
+    {
+        MessageMediaPhoto => Loc.T("Фото", "Photo"),
+        MessageMediaDocument { document: Document doc } => DescribeDocumentShort(doc),
+        MessageMediaPoll poll => Loc.T($"Опрос: {poll.poll?.question?.text ?? ""}", $"Poll: {poll.poll?.question?.text ?? ""}").Trim(),
+        MessageMediaGeo => Loc.T("Геопозиция", "Location"),
+        MessageMediaVenue venue => Loc.T($"Место: {venue.title}", $"Venue: {venue.title}"),
+        MessageMediaContact => Loc.T("Контакт", "Contact"),
+        MessageMediaDice => Loc.T("Мини-игра", "Mini-game"),
+        MessageMediaStory => Loc.T("История", "Story"),
+        MessageMediaPaidMedia => Loc.T("Платное медиа", "Paid media"),
+        not null and not MessageMediaWebPage => Loc.T("Медиа", "Media"),
+        _ => "",
+    };
 
     static string DescribeDocumentShort(Document doc)
     {

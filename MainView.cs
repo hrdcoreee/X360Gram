@@ -3725,6 +3725,8 @@ sealed partial class MainView : UserControl
     static bool AreMessageItemsEquivalent(MessageItem a, MessageItem b) =>
         a.Id == b.Id
         && a.Text == b.Text
+        && a.ReplySender == b.ReplySender
+        && a.ReplySnippet == b.ReplySnippet
         && a.IsEdited == b.IsEdited
         && a.IsRead == b.IsRead
         && a.Views == b.Views
@@ -4318,7 +4320,8 @@ sealed partial class MainView : UserControl
     Control BuildMessageRow(MessageItem msg, bool grouped, bool showSenderAvatar, int replaceAtIndex = -1)
     {
         ThemePalette p = AppTheme.Current;
-        bool isPureSticker = msg.MediaKind == MediaKind.Sticker && string.IsNullOrWhiteSpace(msg.Text) && msg.ReplyToMsgId == 0;
+        bool hasReply = msg.ReplyToMsgId > 0 || !string.IsNullOrWhiteSpace(msg.ReplySnippet);
+        bool isPureSticker = msg.MediaKind == MediaKind.Sticker && string.IsNullOrWhiteSpace(msg.Text) && !hasReply;
         var content = new StackPanel { Spacing = 5 };
 
         if (!msg.IsOutgoing && !grouped && !isPureSticker && activeChatIsGroup && !string.IsNullOrWhiteSpace(msg.Sender))
@@ -4344,7 +4347,7 @@ sealed partial class MainView : UserControl
             });
         }
 
-        if (msg.ReplyToMsgId > 0)
+        if (hasReply)
         {
             var replyContent = new StackPanel { Spacing = 1 };
             if (!string.IsNullOrWhiteSpace(msg.ReplySender))
@@ -4475,7 +4478,7 @@ sealed partial class MainView : UserControl
 
         bool useInlineMeta = !isPureSticker
             && mediaControl is null
-            && msg.ReplyToMsgId == 0
+            && !hasReply
             && string.IsNullOrWhiteSpace(msg.ForwardedFrom)
             && msg.Reactions is null
             && msg.InlineButtons is null
@@ -5796,6 +5799,9 @@ sealed partial class MainView : UserControl
                         baseChatSubtitle = FormatCommentsHeaderSubtitle(thread.ChannelChat.Title, thread.TotalCount);
                         chatHeaderSubtitle.Text = baseChatSubtitle;
 
+                        bool needReplyFetch = item.ReplyToMsgId > 0
+                            && string.IsNullOrWhiteSpace(item.ReplySender)
+                            && !TryFillReplyFromList(item, loadedMessages);
                         bool wasAtBottom = selectedMessageIndex >= loadedMessages.Count - 1;
                         if (loadedMessages.Count == 0)
                         {
@@ -5810,6 +5816,8 @@ sealed partial class MainView : UserControl
                                 selectedMessageIndex = loadedMessages.Count - 1;
                             AppendSingleMessage(item, scrollToBottom: wasAtBottom);
                         }
+                        if (needReplyFetch)
+                            _ = ResolveIncomingReplyPreviewAsync(chatId, item);
                         UpdateFooterLegend();
                     }
                 }
@@ -5828,6 +5836,9 @@ sealed partial class MainView : UserControl
 
                 if (!exists)
                 {
+                    bool needReplyFetch = item.ReplyToMsgId > 0
+                        && string.IsNullOrWhiteSpace(item.ReplySender)
+                        && !TryFillReplyFromList(item, loadedMessages);
                     bool wasAtBottom = selectedMessageIndex >= loadedMessages.Count - 1;
                     if (item.GroupedId != 0
                         && TelegramService.IsAlbumMedia(item)
@@ -5852,6 +5863,8 @@ sealed partial class MainView : UserControl
                         if (wasAtBottom)
                             selectedMessageIndex = loadedMessages.Count - 1;
                         AppendSingleMessage(item, scrollToBottom: wasAtBottom);
+                        if (needReplyFetch)
+                            _ = ResolveIncomingReplyPreviewAsync(chatId, item);
                     }
                     SyncActiveChatToCache();
                     UpdateFooterLegend();
@@ -5874,6 +5887,7 @@ sealed partial class MainView : UserControl
 
                 if (!existsInBg)
                 {
+                    TryFillReplyFromList(item, bgCached.Messages);
                     if (item.GroupedId != 0
                         && TelegramService.IsAlbumMedia(item)
                         && bgCached.Messages.Count > 0
@@ -5899,6 +5913,82 @@ sealed partial class MainView : UserControl
                     }
                     bgCached.LastSyncedTopMsgId = item.Id;
                 }
+            }
+        });
+    }
+
+    static bool TryFillReplyFromList(MessageItem item, IReadOnlyList<MessageItem> list)
+    {
+        if (item.ReplyToMsgId <= 0 || !string.IsNullOrWhiteSpace(item.ReplySender))
+            return false;
+
+        int targetId = item.ReplyToMsgId;
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            MessageItem candidate = list[i];
+            MessageItem? matched = null;
+            if (candidate.Id == targetId)
+            {
+                matched = candidate;
+            }
+            else if (candidate.AlbumItems is not null)
+            {
+                for (int j = 0; j < candidate.AlbumItems.Count; j++)
+                {
+                    if (candidate.AlbumItems[j].Id == targetId)
+                    {
+                        matched = candidate.AlbumItems[j];
+                        break;
+                    }
+                }
+            }
+
+            if (matched is null)
+                continue;
+
+            item.ReplySender = matched.Sender;
+            if (string.IsNullOrWhiteSpace(item.ReplySnippet) || IsReplyPlaceholder(item.ReplySnippet))
+            {
+                string preview = !string.IsNullOrWhiteSpace(matched.Text)
+                    ? matched.Text.Replace('\n', ' ')
+                    : matched.MediaBadge;
+                item.ReplySnippet = preview;
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    static bool IsReplyPlaceholder(string? snippet) =>
+        string.Equals(snippet, "Ответ на сообщение", StringComparison.Ordinal)
+        || string.Equals(snippet, "Reply", StringComparison.Ordinal);
+
+    async Task ResolveIncomingReplyPreviewAsync(long chatId, MessageItem item)
+    {
+        if (item.ReplyToMsgId <= 0 || !string.IsNullOrWhiteSpace(item.ReplySender))
+            return;
+
+        (string Sender, string Snippet)? resolved = await service.ResolveReplyPreviewAsync(chatId, item.ReplyToMsgId);
+        if (resolved is null)
+            return;
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            item.ReplySender = resolved.Value.Sender;
+            if (string.IsNullOrWhiteSpace(item.ReplySnippet) || IsReplyPlaceholder(item.ReplySnippet))
+                item.ReplySnippet = resolved.Value.Snippet;
+
+            long expectedChatId = activeCommentThread?.DiscussionChatId ?? activeChatId;
+            if (expectedChatId != chatId)
+                return;
+
+            int idx = loadedMessages.IndexOf(item);
+            if (idx >= 0)
+            {
+                UpdateSingleMessageView(idx);
+                if (!IsInCommentThread)
+                    SyncActiveChatToCache();
             }
         });
     }
