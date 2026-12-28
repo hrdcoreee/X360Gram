@@ -200,8 +200,8 @@ sealed partial class MainView : UserControl
 
     readonly Dictionary<long, Bitmap> photoThumbBitmaps = new();
     readonly LinkedList<long> photoThumbOrder = new();
-    readonly Dictionary<long, (Image Img, TextBlock? Status)> photoTargets = new();
-    readonly Dictionary<long, (Image Img, TextBlock? Status)> docThumbTargets = new();
+    readonly Dictionary<long, List<(Image Img, Control? Placeholder)>> photoTargets = new();
+    readonly Dictionary<long, List<(Image Img, Control? Placeholder)>> docThumbTargets = new();
     readonly HashSet<long> photosInFlight = new();
     readonly HashSet<long> docThumbsInFlight = new();
     readonly SemaphoreSlim bitmapDecodeSemaphore = new(1, 1);
@@ -547,6 +547,7 @@ sealed partial class MainView : UserControl
                             ? Loc.T("Пауза", "Pause")
                             : Loc.T("Слушать", "Play"),
                     MediaKind.VideoNote or MediaKind.Video or MediaKind.Gif => Loc.T("Смотреть", "Watch"),
+                    MediaKind.Sticker => IsVideoSticker(sel) ? Loc.T("Смотреть", "Watch") : (activeChatCanSend ? Loc.T("Ответить", "Reply") : ""),
                     MediaKind.Poll => sel.Poll is { IsClosed: false } ? Loc.T("Голосовать", "Vote") : "",
                     _ => sel.InlineButtons is { Count: > 0 }
                         ? Loc.T("Кнопки", "Buttons")
@@ -4161,6 +4162,8 @@ sealed partial class MainView : UserControl
         if (chat.HasUnread)
             _ = MarkChatReadAsync(chat, (int)fresh[^1].Id);
 
+        RetryMissingVisibleMedia();
+
         if (AreMessageTailsEquivalent(loadedMessages, fresh))
             return;
 
@@ -5028,7 +5031,7 @@ sealed partial class MainView : UserControl
                     }
                     else if (item.HasDocumentThumb && photoLoadCts is not null)
                     {
-                        docThumbTargets[item.DocumentId] = (tileImg, tileStatus);
+                        AddDocThumbTarget(item.DocumentId, tileImg, tileStatus);
                         pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, item.DocumentId, IsDocument: true, TargetWidth: 220));
                     }
                 }
@@ -5045,7 +5048,7 @@ sealed partial class MainView : UserControl
                     }
                     else if (photoLoadCts is not null)
                     {
-                        photoTargets[item.PhotoMediaId] = (tileImg, tileStatus);
+                        AddPhotoTarget(item.PhotoMediaId, tileImg, tileStatus);
                         pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, item.PhotoMediaId, IsDocument: false, TargetWidth: 260));
                     }
                 }
@@ -5135,7 +5138,7 @@ sealed partial class MainView : UserControl
                     }
                     else if (photoLoadCts is not null)
                     {
-                        photoTargets[msg.PhotoMediaId] = (img, statusLbl);
+                        AddPhotoTarget(msg.PhotoMediaId, img, statusLbl);
                         pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.PhotoMediaId, IsDocument: false, TargetWidth: 260));
                     }
                     return frame;
@@ -5144,27 +5147,37 @@ sealed partial class MainView : UserControl
             case MediaKind.Sticker when msg.DocumentId != 0:
                 {
                     var img = new Image { Stretch = Stretch.Uniform, Width = 172, Height = 172 };
-                    var statusLbl = new TextBlock
+                    var placeholder = new Border
                     {
-                        Text = Loc.T("Стикер", "Sticker"),
-                        FontSize = AppTheme.Fs(13),
-                        Foreground = p.TextMuted,
+                        Background = p.ReplyBg,
+                        BorderBrush = p.BorderSubtle,
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(12),
+                        Padding = new Thickness(14, 10),
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center,
+                        Child = new TextBlock
+                        {
+                            Text = !string.IsNullOrWhiteSpace(msg.MediaBadge) ? msg.MediaBadge : Loc.T("Стикер", "Sticker"),
+                            FontSize = AppTheme.Fs(14),
+                            Foreground = Brushes.Gainsboro,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        },
                     };
                     var holder = new Grid { Width = 172, Height = 172 };
-                    holder.Children.Add(statusLbl);
+                    holder.Children.Add(placeholder);
                     holder.Children.Add(img);
 
                     long cacheKey = -msg.DocumentId;
                     if (photoThumbBitmaps.TryGetValue(cacheKey, out Bitmap? cached))
                     {
                         img.Source = cached;
-                        statusLbl.IsVisible = false;
+                        placeholder.IsVisible = false;
                     }
                     else if (photoLoadCts is not null)
                     {
-                        docThumbTargets[msg.DocumentId] = (img, statusLbl);
+                        AddDocThumbTarget(msg.DocumentId, img, placeholder);
                         pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.DocumentId, IsDocument: true, TargetWidth: 180));
                     }
                     return holder;
@@ -5315,7 +5328,7 @@ sealed partial class MainView : UserControl
         }
         else if (msg.HasDocumentThumb && photoLoadCts is not null)
         {
-            docThumbTargets[msg.DocumentId] = (img, null);
+            AddDocThumbTarget(msg.DocumentId, img, null);
             pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.DocumentId, IsDocument: true, TargetWidth: 220));
         }
 
@@ -5428,11 +5441,17 @@ sealed partial class MainView : UserControl
         GC.Collect(2, GCCollectionMode.Optimized, false);
     }
 
+    static bool IsVideoSticker(MessageItem msg) =>
+        msg.MediaKind == MediaKind.Sticker
+        && msg.DocumentId != 0
+        && string.Equals(msg.DocumentMime, "video/webm", StringComparison.OrdinalIgnoreCase);
+
     static bool HasDirectMediaOrButtonAction(MessageItem msg) =>
         msg.AlbumItems is { Count: >= 2 }
         || (msg.MediaKind == MediaKind.Photo && msg.PhotoMediaId != 0)
         || ((msg.MediaKind == MediaKind.Voice || msg.MediaKind == MediaKind.Audio) && msg.DocumentId != 0)
         || ((msg.MediaKind == MediaKind.VideoNote || msg.MediaKind == MediaKind.Video || msg.MediaKind == MediaKind.Gif) && msg.DocumentId != 0)
+        || IsVideoSticker(msg)
         || (msg.MediaKind == MediaKind.Poll && msg.Poll is { IsClosed: false })
         || msg.InlineButtons is { Count: > 0 };
 
@@ -5545,6 +5564,10 @@ sealed partial class MainView : UserControl
             case MediaKind.VideoNote when msg.DocumentId != 0:
             case MediaKind.Video when msg.DocumentId != 0:
             case MediaKind.Gif when msg.DocumentId != 0:
+                _ = OpenVideoOverlayAsync(msg);
+                break;
+
+            case MediaKind.Sticker when IsVideoSticker(msg):
                 _ = OpenVideoOverlayAsync(msg);
                 break;
 
@@ -5739,7 +5762,8 @@ sealed partial class MainView : UserControl
         mediaPlayerOverlay.ShowLoading(title, caption, isRound);
         FocusHelper.Focus(this);
 
-        string? filePath = await service.DownloadDocumentToFileAsync(msg.DocumentId, "mp4");
+        string ext = string.Equals(msg.DocumentMime, "video/webm", StringComparison.OrdinalIgnoreCase) ? "webm" : "mp4";
+        string? filePath = await service.DownloadDocumentToFileAsync(msg.DocumentId, ext);
         if (!mediaPlayerOverlay.IsOpen)
             return;
 
@@ -5750,7 +5774,7 @@ sealed partial class MainView : UserControl
         }
 
         TrimMemoryBeforeMediaPlayback();
-        await mediaPlayerOverlay.StartFileAsync(filePath, loop: msg.MediaKind == MediaKind.Gif);
+        await mediaPlayerOverlay.StartFileAsync(filePath, loop: msg.MediaKind == MediaKind.Gif || msg.MediaKind == MediaKind.Sticker);
     }
 
     async Task LoadSenderAvatarAsync(long senderId, long photoId, CancellationToken ct)
@@ -5804,6 +5828,77 @@ sealed partial class MainView : UserControl
         }
     }
 
+    void AddPhotoTarget(long photoId, Image img, Control? placeholder)
+    {
+        if (!photoTargets.TryGetValue(photoId, out var list))
+        {
+            list = new List<(Image Img, Control? Placeholder)>(2);
+            photoTargets[photoId] = list;
+        }
+        list.Add((img, placeholder));
+    }
+
+    void AddDocThumbTarget(long docId, Image img, Control? placeholder)
+    {
+        if (!docThumbTargets.TryGetValue(docId, out var list))
+        {
+            list = new List<(Image Img, Control? Placeholder)>(2);
+            docThumbTargets[docId] = list;
+        }
+        list.Add((img, placeholder));
+    }
+
+    void RetryMissingVisibleMedia()
+    {
+        if (photoLoadCts is null || loadedMessages.Count == 0)
+            return;
+
+        CancellationToken ct = photoLoadCts.Token;
+        int center = selectedMessageIndex >= 0 ? Math.Clamp(selectedMessageIndex, 0, loadedMessages.Count - 1) : loadedMessages.Count - 1;
+        int start = Math.Max(0, center - 6);
+        int end = Math.Min(loadedMessages.Count - 1, center + 6);
+
+        for (int i = start; i <= end; i++)
+        {
+            MessageItem m = loadedMessages[i];
+            if (m.PhotoMediaId != 0
+                && service.Config.AutoLoadPhotos
+                && !photosInFlight.Contains(m.PhotoMediaId)
+                && photoTargets.TryGetValue(m.PhotoMediaId, out var pList))
+            {
+                bool needs = false;
+                for (int j = 0; j < pList.Count; j++)
+                {
+                    if (pList[j].Img.Source is null)
+                    {
+                        needs = true;
+                        break;
+                    }
+                }
+                if (needs)
+                    _ = LoadMessagePhotoThumbAsync(m.PhotoMediaId, ct);
+            }
+
+            if (m.DocumentId != 0
+                && (m.MediaKind == MediaKind.Sticker || m.HasDocumentThumb)
+                && !docThumbsInFlight.Contains(m.DocumentId)
+                && docThumbTargets.TryGetValue(m.DocumentId, out var dList))
+            {
+                bool needs = false;
+                for (int j = 0; j < dList.Count; j++)
+                {
+                    if (dList[j].Img.Source is null)
+                    {
+                        needs = true;
+                        break;
+                    }
+                }
+                if (needs)
+                    _ = LoadDocumentThumbAsync(m.DocumentId, m.MediaKind == MediaKind.Sticker ? 180 : 220, ct);
+            }
+        }
+    }
+
     async Task LoadDocumentThumbAsync(long docId, int targetWidth, CancellationToken ct)
     {
         if (!docThumbsInFlight.Add(docId))
@@ -5834,11 +5929,14 @@ sealed partial class MainView : UserControl
                 }
 
                 Bitmap cached = CachePhotoThumb(-docId, bitmap);
-                if (docThumbTargets.TryGetValue(docId, out var target))
+                if (docThumbTargets.TryGetValue(docId, out var targets))
                 {
-                    target.Img.Source = cached;
-                    if (target.Status is not null)
-                        target.Status.IsVisible = false;
+                    for (int i = 0; i < targets.Count; i++)
+                    {
+                        targets[i].Img.Source = cached;
+                        if (targets[i].Placeholder is not null)
+                            targets[i].Placeholder!.IsVisible = false;
+                    }
                 }
             });
         }
@@ -5863,8 +5961,14 @@ sealed partial class MainView : UserControl
             {
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (photoTargets.TryGetValue(photoId, out var t) && t.Status is not null)
-                        t.Status.Text = Loc.T("Фото", "Photo");
+                    if (photoTargets.TryGetValue(photoId, out var list))
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            if (list[i].Placeholder is TextBlock tb)
+                                tb.Text = Loc.T("Фото", "Photo");
+                        }
+                    }
                 });
                 return;
             }
@@ -5888,11 +5992,14 @@ sealed partial class MainView : UserControl
                 }
 
                 Bitmap cached = CachePhotoThumb(photoId, bitmap);
-                if (photoTargets.TryGetValue(photoId, out var target))
+                if (photoTargets.TryGetValue(photoId, out var targets))
                 {
-                    target.Img.Source = cached;
-                    if (target.Status is not null)
-                        target.Status.IsVisible = false;
+                    for (int i = 0; i < targets.Count; i++)
+                    {
+                        targets[i].Img.Source = cached;
+                        if (targets[i].Placeholder is not null)
+                            targets[i].Placeholder!.IsVisible = false;
+                    }
                 }
             });
         }

@@ -1725,6 +1725,51 @@ sealed class TelegramService : IDisposable
         }
     }
 
+    static bool HasDownloadableOrCachedThumb(Document doc) =>
+        PickBestDocumentThumb(doc) is not null || PickCachedDocumentThumb(doc) is not null;
+
+    static PhotoSizeBase? PickBestDocumentThumb(Document doc)
+    {
+        if (doc.thumbs is null || doc.thumbs.Length == 0)
+            return null;
+
+        PhotoSizeBase? best = null;
+        int bestW = -1;
+        for (int i = 0; i < doc.thumbs.Length; i++)
+        {
+            switch (doc.thumbs[i])
+            {
+                case PhotoSize ps when ps.w > bestW:
+                    best = ps;
+                    bestW = ps.w;
+                    break;
+                case PhotoSizeProgressive psp when psp.w > bestW:
+                    best = psp;
+                    bestW = psp.w;
+                    break;
+            }
+        }
+        return best;
+    }
+
+    static PhotoCachedSize? PickCachedDocumentThumb(Document doc)
+    {
+        if (doc.thumbs is null || doc.thumbs.Length == 0)
+            return null;
+
+        PhotoCachedSize? best = null;
+        int bestW = -1;
+        for (int i = 0; i < doc.thumbs.Length; i++)
+        {
+            if (doc.thumbs[i] is PhotoCachedSize pcs && pcs.bytes is { Length: > 0 } && pcs.w > bestW)
+            {
+                best = pcs;
+                bestW = pcs.w;
+            }
+        }
+        return best;
+    }
+
     public async Task<string?> DownloadDocumentThumbFileAsync(long docId, CancellationToken ct = default)
     {
         string diskPath = Path.Combine(photoCacheDir, $"doc_{docId}_thumb.bin");
@@ -1735,7 +1780,10 @@ sealed class TelegramService : IDisposable
         if (HasCachedFile(pickerPath))
             return pickerPath;
 
-        if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
+        Document? doc = null;
+        if (!messageDocumentsById.TryGetValue(docId, out doc))
+            pickerDocumentsById.TryGetValue(docId, out doc);
+        if (State != LoginState.Connected || client is null || doc is null)
             return null;
 
         await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
@@ -1745,38 +1793,64 @@ sealed class TelegramService : IDisposable
             if (HasCachedFile(diskPath))
                 return diskPath;
 
+            Directory.CreateDirectory(photoCacheDir);
+
             bool isSmallStaticImage =
                 doc.size > 0 && doc.size <= 512 * 1024 &&
                 (string.Equals(doc.mime_type, "image/webp", StringComparison.OrdinalIgnoreCase)
                  || string.Equals(doc.mime_type, "image/png", StringComparison.OrdinalIgnoreCase)
                  || string.Equals(doc.mime_type, "image/jpeg", StringComparison.OrdinalIgnoreCase));
 
-            PhotoSizeBase? thumb = null;
-            if (!isSmallStaticImage)
+            if (isSmallStaticImage)
             {
-                thumb = doc.thumbs?.OfType<PhotoSize>().OrderByDescending(s => s.w).FirstOrDefault();
-                if (thumb is null)
-                    return null;
+                try
+                {
+                    long directWritten;
+                    using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+                    {
+                        await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
+                        directWritten = fs.Length;
+                    }
+                    if (directWritten > 0)
+                        return FinalizeTempFile(tmpPath, diskPath);
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
             }
 
-            Directory.CreateDirectory(photoCacheDir);
-            long written;
-            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+            PhotoSizeBase? thumb = PickBestDocumentThumb(doc);
+            if (thumb is not null)
             {
-                if (isSmallStaticImage)
-                    await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
-                else
-                    await client.DownloadFileAsync(doc, fs, thumb!).ConfigureAwait(false);
-                written = fs.Length;
-            }
+                long written;
+                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+                {
+                    await client.DownloadFileAsync(doc, fs, thumb).ConfigureAwait(false);
+                    written = fs.Length;
+                }
 
-            if (written == 0)
-            {
+                if (written > 0)
+                    return FinalizeTempFile(tmpPath, diskPath);
                 try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                return null;
             }
 
-            return FinalizeTempFile(tmpPath, diskPath);
+            PhotoCachedSize? cachedThumb = PickCachedDocumentThumb(doc);
+            if (cachedThumb is not null)
+            {
+                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+                {
+                    await fs.WriteAsync(cachedThumb.bytes, ct).ConfigureAwait(false);
+                }
+                return FinalizeTempFile(tmpPath, diskPath);
+            }
+
+            return null;
         }
         catch (OperationCanceledException)
         {
@@ -1813,29 +1887,48 @@ sealed class TelegramService : IDisposable
             if (HasCachedFile(diskPath))
                 return diskPath;
 
-            PhotoSizeBase? thumb = doc.thumbs?.OfType<PhotoSize>().OrderByDescending(s => s.w).FirstOrDefault();
+            Directory.CreateDirectory(photoCacheDir);
+
+            PhotoSizeBase? thumb = PickBestDocumentThumb(doc);
+            if (thumb is not null)
+            {
+                long written;
+                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+                {
+                    await client.DownloadFileAsync(doc, fs, thumb).ConfigureAwait(false);
+                    written = fs.Length;
+                }
+                if (written > 0)
+                    return FinalizeTempFile(tmpPath, diskPath);
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+
+            PhotoCachedSize? cachedThumb = PickCachedDocumentThumb(doc);
+            if (cachedThumb is not null)
+            {
+                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+                {
+                    await fs.WriteAsync(cachedThumb.bytes, ct).ConfigureAwait(false);
+                }
+                return FinalizeTempFile(tmpPath, diskPath);
+            }
+
             bool isSmallStatic =
-                thumb is null
-                && doc.size > 0 && doc.size <= 256 * 1024
+                doc.size > 0 && doc.size <= 256 * 1024
                 && (string.Equals(doc.mime_type, "image/webp", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(doc.mime_type, "image/png", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(doc.mime_type, "image/jpeg", StringComparison.OrdinalIgnoreCase));
 
-            if (thumb is null && !isSmallStatic)
+            if (!isSmallStatic)
                 return null;
 
-            Directory.CreateDirectory(photoCacheDir);
-            long written;
+            long directWritten;
             using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
             {
-                if (thumb is not null)
-                    await client.DownloadFileAsync(doc, fs, thumb).ConfigureAwait(false);
-                else
-                    await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
-                written = fs.Length;
+                await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
+                directWritten = fs.Length;
             }
-
-            if (written == 0)
+            if (directWritten == 0)
             {
                 try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
                 return null;
@@ -2761,7 +2854,7 @@ sealed class TelegramService : IDisposable
                 item.DocumentId = doc.id;
                 item.DocumentMime = doc.mime_type ?? "";
                 item.DocumentSize = doc.size;
-                item.HasDocumentThumb = doc.thumbs?.OfType<PhotoSize>().Any() == true;
+                item.HasDocumentThumb = HasDownloadableOrCachedThumb(doc);
                 DescribeDocumentIntoItem(doc, item);
                 break;
 
@@ -3107,7 +3200,10 @@ sealed class TelegramService : IDisposable
         if (sticker is not null)
         {
             item.MediaKind = MediaKind.Sticker;
-            item.MediaBadge = Loc.T("Стикер", "Sticker");
+            string alt = FormatReactionLabel(sticker.alt);
+            item.MediaBadge = string.IsNullOrWhiteSpace(alt)
+                ? Loc.T("Стикер", "Sticker")
+                : $"{alt} {Loc.T("Стикер", "Sticker")}";
             return;
         }
 
