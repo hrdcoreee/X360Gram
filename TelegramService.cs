@@ -35,7 +35,7 @@ sealed class TelegramService : IDisposable
 {
     const long MaxDownloadBytes = 15L * 1024 * 1024;
     const int MaxCachedEntities = 350;
-    const int MaxCachedMediaHandles = 50;
+    const int MaxCachedMediaHandles = 150;
     const int MaxDiskCachedChats = 15;
     const int MaxDiskCachedMessagesPerChat = 25;
 
@@ -460,8 +460,8 @@ sealed class TelegramService : IDisposable
 
     public void TrimChatMediaHandles()
     {
-        TrimDictionary(messagePhotosById, MaxCachedMediaHandles, 25);
-        TrimDictionary(messageDocumentsById, MaxCachedMediaHandles, 25);
+        TrimDictionary(messagePhotosById, MaxCachedMediaHandles, 50);
+        TrimDictionary(messageDocumentsById, MaxCachedMediaHandles, 50);
     }
 
     static void TrimDictionary<T>(ConcurrentDictionary<long, T> dict, int maxCount, int removeCount)
@@ -1726,7 +1726,22 @@ sealed class TelegramService : IDisposable
     }
 
     static bool HasDownloadableOrCachedThumb(Document doc) =>
-        PickBestDocumentThumb(doc) is not null || PickCachedDocumentThumb(doc) is not null;
+        PickBestDocumentThumb(doc) is not null
+        || PickCachedDocumentThumb(doc) is not null
+        || PickStrippedDocumentThumb(doc) is not null;
+
+    static PhotoStrippedSize? PickStrippedDocumentThumb(Document doc)
+    {
+        if (doc.thumbs is null || doc.thumbs.Length == 0)
+            return null;
+
+        for (int i = 0; i < doc.thumbs.Length; i++)
+        {
+            if (doc.thumbs[i] is PhotoStrippedSize pss && pss.bytes is { Length: >= 3 })
+                return pss;
+        }
+        return null;
+    }
 
     static PhotoSizeBase? PickBestDocumentThumb(Document doc)
     {
@@ -1770,97 +1785,241 @@ sealed class TelegramService : IDisposable
         return best;
     }
 
-    public async Task<string?> DownloadDocumentThumbFileAsync(long docId, CancellationToken ct = default)
+    async Task<Document?> RefreshDocumentFromMessageAsync(long chatId, int messageId, long docId, CancellationToken ct)
     {
-        string diskPath = Path.Combine(photoCacheDir, $"doc_{docId}_thumb.bin");
-        if (HasCachedFile(diskPath))
-            return diskPath;
-
-        string pickerPath = Path.Combine(photoCacheDir, $"pk_{docId}.bin");
-        if (HasCachedFile(pickerPath))
-            return pickerPath;
-
-        Document? doc = null;
-        if (!messageDocumentsById.TryGetValue(docId, out doc))
-            pickerDocumentsById.TryGetValue(docId, out doc);
-        if (State != LoginState.Connected || client is null || doc is null)
+        if (client is null || State != LoginState.Connected || chatId == 0 || messageId <= 0)
             return null;
 
-        await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
-        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
         try
         {
-            if (HasCachedFile(diskPath))
-                return diskPath;
-
-            Directory.CreateDirectory(photoCacheDir);
-
-            bool isSmallStaticImage =
-                doc.size > 0 && doc.size <= 512 * 1024 &&
-                (string.Equals(doc.mime_type, "image/webp", StringComparison.OrdinalIgnoreCase)
-                 || string.Equals(doc.mime_type, "image/png", StringComparison.OrdinalIgnoreCase)
-                 || string.Equals(doc.mime_type, "image/jpeg", StringComparison.OrdinalIgnoreCase));
-
-            if (isSmallStaticImage)
+            ct.ThrowIfCancellationRequested();
+            var inputIds = new InputMessage[] { new InputMessageID { id = messageId } };
+            Messages_MessagesBase res = await FetchMessagesByIdAsync(chatId, inputIds).ConfigureAwait(false);
+            foreach (MessageBase mb in res.Messages)
             {
-                try
+                if (mb is Message m && m.media is MessageMediaDocument { document: Document fresh })
                 {
-                    long directWritten;
-                    using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
-                    {
-                        await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
-                        directWritten = fs.Length;
-                    }
-                    if (directWritten > 0)
-                        return FinalizeTempFile(tmpPath, diskPath);
-                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch
-                {
-                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    messageDocumentsById[fresh.id] = fresh;
+                    if (docId == 0 || fresh.id == docId)
+                        return fresh;
                 }
             }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+        return null;
+    }
 
-            PhotoSizeBase? thumb = PickBestDocumentThumb(doc);
-            if (thumb is not null)
+    async Task<(string? Path, bool AuthOrRefError, string Error)> TryDownloadDocThumbToFileAsync(
+        Document doc,
+        string tmpPath,
+        string diskPath,
+        bool allowLargeDirect,
+        CancellationToken ct)
+    {
+        string lastErr = "";
+        bool refError = false;
+        Directory.CreateDirectory(photoCacheDir);
+
+        // 1. Prefer server-generated PhotoSize / PhotoSizeProgressive thumbnail (matches picker behavior).
+        PhotoSizeBase? thumb = PickBestDocumentThumb(doc);
+        if (thumb is not null)
+        {
+            try
             {
                 long written;
                 using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
                 {
-                    await client.DownloadFileAsync(doc, fs, thumb).ConfigureAwait(false);
+                    await client!.DownloadFileAsync(doc, fs, thumb).ConfigureAwait(false);
                     written = fs.Length;
                 }
-
                 if (written > 0)
-                    return FinalizeTempFile(tmpPath, diskPath);
+                    return (FinalizeTempFile(tmpPath, diskPath), false, "");
                 try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             }
+            catch (OperationCanceledException)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
+            catch (RpcException rex)
+            {
+                lastErr = rex.Message;
+                refError |= rex.Message.Contains("FILE_REFERENCE", StringComparison.OrdinalIgnoreCase);
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex.Message;
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+        }
 
-            PhotoCachedSize? cachedThumb = PickCachedDocumentThumb(doc);
-            if (cachedThumb is not null)
+        // 2. Inline PhotoCachedSize thumbnail (zero RPCs).
+        PhotoCachedSize? cachedThumb = PickCachedDocumentThumb(doc);
+        if (cachedThumb is not null)
+        {
+            try
             {
                 using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
                 {
                     await fs.WriteAsync(cachedThumb.bytes, ct).ConfigureAwait(false);
                 }
-                return FinalizeTempFile(tmpPath, diskPath);
+                return (FinalizeTempFile(tmpPath, diskPath), false, "");
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex.Message;
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+        }
+
+        // 3. Direct download fallback for small static WebP/PNG/JPEG stickers.
+        long maxDirectSize = allowLargeDirect ? 512 * 1024 : 256 * 1024;
+        bool isSmallStatic =
+            doc.size > 0 && doc.size <= maxDirectSize
+            && (string.Equals(doc.mime_type, "image/webp", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(doc.mime_type, "image/png", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(doc.mime_type, "image/jpeg", StringComparison.OrdinalIgnoreCase));
+
+        if (isSmallStatic)
+        {
+            try
+            {
+                long directWritten;
+                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+                {
+                    await client!.DownloadFileAsync(doc, fs).ConfigureAwait(false);
+                    directWritten = fs.Length;
+                }
+                if (directWritten > 0)
+                    return (FinalizeTempFile(tmpPath, diskPath), false, "");
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
+            catch (RpcException rex)
+            {
+                lastErr = rex.Message;
+                refError |= rex.Message.Contains("FILE_REFERENCE", StringComparison.OrdinalIgnoreCase);
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex.Message;
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+        }
+
+        // 4. Inflated PhotoStrippedSize fallback (WTelegramClient's built-in InflateStrippedThumb -> JPEG).
+        PhotoStrippedSize? stripped = PickStrippedDocumentThumb(doc);
+        if (stripped is not null)
+        {
+            try
+            {
+                long written;
+                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+                {
+                    await client!.DownloadFileAsync(doc, fs, stripped).ConfigureAwait(false);
+                    written = fs.Length;
+                }
+                if (written > 0)
+                    return (FinalizeTempFile(tmpPath, diskPath), false, "");
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex.Message;
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+        }
+
+        return (null, refError, lastErr);
+    }
+
+    public async Task<string?> DownloadDocumentThumbFileAsync(
+        long docId,
+        long chatId = 0,
+        int messageId = 0,
+        bool forceRedownload = false,
+        CancellationToken ct = default)
+    {
+        string diskPath = Path.Combine(photoCacheDir, $"doc_{docId}_thumb.bin");
+        if (!forceRedownload)
+        {
+            if (HasCachedFile(diskPath))
+                return diskPath;
+
+            string pickerPath = Path.Combine(photoCacheDir, $"pk_{docId}.bin");
+            if (HasCachedFile(pickerPath))
+                return pickerPath;
+        }
+
+        if (State != LoginState.Connected || client is null)
+            return null;
+
+        Document? doc = null;
+        if (!messageDocumentsById.TryGetValue(docId, out doc))
+            pickerDocumentsById.TryGetValue(docId, out doc);
+
+        if (doc is null && chatId != 0 && messageId > 0)
+            doc = await RefreshDocumentFromMessageAsync(chatId, messageId, docId, ct).ConfigureAwait(false);
+
+        if (doc is null)
+        {
+            Console.WriteLine($"[DocThumb] missing doc={docId} chat={chatId} msg={messageId}");
+            return null;
+        }
+
+        await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
+        try
+        {
+            if (!forceRedownload && HasCachedFile(diskPath))
+                return diskPath;
+
+            var (path, refError, lastErr) = await TryDownloadDocThumbToFileAsync(doc, tmpPath, diskPath, allowLargeDirect: true, ct)
+                .ConfigureAwait(false);
+            if (path is not null)
+                return path;
+
+            if (refError && chatId != 0 && messageId > 0)
+            {
+                Document? fresh = await RefreshDocumentFromMessageAsync(chatId, messageId, docId, ct).ConfigureAwait(false);
+                if (fresh is not null)
+                {
+                    (path, _, lastErr) = await TryDownloadDocThumbToFileAsync(fresh, tmpPath, diskPath, allowLargeDirect: true, ct)
+                        .ConfigureAwait(false);
+                    if (path is not null)
+                        return path;
+                }
             }
 
+            Console.WriteLine($"[DocThumb] fail doc={docId} mime={doc.mime_type} thumbs={doc.thumbs?.Length ?? 0} err={lastErr}");
             return null;
         }
         catch (OperationCanceledException)
         {
             try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             throw;
-        }
-        catch
-        {
-            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-            return null;
         }
         finally
         {
@@ -1887,64 +2046,16 @@ sealed class TelegramService : IDisposable
             if (HasCachedFile(diskPath))
                 return diskPath;
 
-            Directory.CreateDirectory(photoCacheDir);
-
-            PhotoSizeBase? thumb = PickBestDocumentThumb(doc);
-            if (thumb is not null)
-            {
-                long written;
-                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
-                {
-                    await client.DownloadFileAsync(doc, fs, thumb).ConfigureAwait(false);
-                    written = fs.Length;
-                }
-                if (written > 0)
-                    return FinalizeTempFile(tmpPath, diskPath);
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-            }
-
-            PhotoCachedSize? cachedThumb = PickCachedDocumentThumb(doc);
-            if (cachedThumb is not null)
-            {
-                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
-                {
-                    await fs.WriteAsync(cachedThumb.bytes, ct).ConfigureAwait(false);
-                }
-                return FinalizeTempFile(tmpPath, diskPath);
-            }
-
-            bool isSmallStatic =
-                doc.size > 0 && doc.size <= 256 * 1024
-                && (string.Equals(doc.mime_type, "image/webp", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(doc.mime_type, "image/png", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(doc.mime_type, "image/jpeg", StringComparison.OrdinalIgnoreCase));
-
-            if (!isSmallStatic)
-                return null;
-
-            long directWritten;
-            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
-            {
-                await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
-                directWritten = fs.Length;
-            }
-            if (directWritten == 0)
-            {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                return null;
-            }
-
-            return FinalizeTempFile(tmpPath, diskPath);
+            var (path, _, lastErr) = await TryDownloadDocThumbToFileAsync(doc, tmpPath, diskPath, allowLargeDirect: false, ct)
+                .ConfigureAwait(false);
+            if (path is null)
+                Console.WriteLine($"[PickerThumb] fail doc={docId} mime={doc.mime_type} thumbs={doc.thumbs?.Length ?? 0} err={lastErr}");
+            return path;
         }
         catch (OperationCanceledException)
         {
             try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             throw;
-        }
-        catch
-        {
-            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-            return null;
         }
         finally
         {

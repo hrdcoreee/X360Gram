@@ -206,7 +206,7 @@ sealed partial class MainView : UserControl
     readonly HashSet<long> docThumbsInFlight = new();
     readonly SemaphoreSlim bitmapDecodeSemaphore = new(1, 1);
 
-    readonly record struct PendingMediaRequest(int MsgIndex, long MediaId, bool IsDocument, int TargetWidth);
+    readonly record struct PendingMediaRequest(int MsgIndex, long MediaId, bool IsDocument, int TargetWidth, int MessageId);
     readonly List<PendingMediaRequest> pendingMediaLoads = new();
     int currentBuildMsgIndex = -1;
 
@@ -1230,19 +1230,36 @@ sealed partial class MainView : UserControl
         try
         {
             ct.ThrowIfCancellationRequested();
-            return await Task.Run(() =>
+            return await Task.Run<Bitmap?>(() =>
             {
                 ct.ThrowIfCancellationRequested();
                 using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 4096);
-                return Bitmap.DecodeToWidth(fs, targetWidth, BitmapInterpolationMode.MediumQuality);
+                try
+                {
+                    Bitmap decoded = Bitmap.DecodeToWidth(fs, targetWidth, BitmapInterpolationMode.MediumQuality);
+                    if (decoded is not null)
+                        return decoded;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Fall back to direct decode below.
+                }
+
+                fs.Position = 0;
+                return new Bitmap(fs);
             }, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             throw;
         }
-        catch
+        catch (Exception ex)
         {
+            Console.WriteLine($"[DecodeBitmap] fail {Path.GetFileName(path)}: {ex.Message}");
             return null;
         }
         finally
@@ -4295,6 +4312,7 @@ sealed partial class MainView : UserControl
                 int anchorIdx = Math.Clamp(prevAnchorIdx + filtered.Count, 0, messageBubbleBorders.Count - 1);
                 if (anchorIdx >= 0)
                     messagesScroll.ScrollChildToTop(messageBubbleBorders[anchorIdx], padding: 28);
+                LoadVisibleMediaAround(anchorIdx, radius: 12);
             }
             else
             {
@@ -4529,7 +4547,7 @@ sealed partial class MainView : UserControl
             messagesScroll.ScrollToBottom();
     }
 
-    void LoadVisibleMediaAround(int centerIndex, int radius = 5)
+    void LoadVisibleMediaAround(int centerIndex, int radius = 12)
     {
         if (photoLoadCts is null || pendingMediaLoads.Count == 0 || loadedMessages.Count == 0)
             return;
@@ -4553,16 +4571,27 @@ sealed partial class MainView : UserControl
         if (toStart is null)
             return;
 
+        long reqChatId = activeCommentThread?.DiscussionChatId ?? activeChatId;
         toStart.Sort((a, b) => Math.Abs(a.MsgIndex - center).CompareTo(Math.Abs(b.MsgIndex - center)));
         CancellationToken ct = photoLoadCts.Token;
         for (int i = 0; i < toStart.Count; i++)
         {
             PendingMediaRequest req = toStart[i];
             if (req.IsDocument)
-                _ = LoadDocumentThumbAsync(req.MediaId, req.TargetWidth, ct);
+                _ = LoadDocumentThumbAsync(req.MediaId, req.TargetWidth, reqChatId, req.MessageId, ct);
             else
                 _ = LoadMessagePhotoThumbAsync(req.MediaId, ct);
         }
+    }
+
+    int EstimateViewportCenterIndex()
+    {
+        if (loadedMessages.Count == 0)
+            return 0;
+        if (messagesScroll.MaxOffset <= 1.0)
+            return selectedMessageIndex >= 0 ? Math.Clamp(selectedMessageIndex, 0, loadedMessages.Count - 1) : loadedMessages.Count - 1;
+        double ratio = Math.Clamp(messagesScroll.Offset / Math.Max(1.0, messagesScroll.MaxOffset), 0, 1);
+        return (int)Math.Round(ratio * (loadedMessages.Count - 1));
     }
 
     void HighlightSelectedMessage()
@@ -5087,7 +5116,7 @@ sealed partial class MainView : UserControl
                     else if (item.HasDocumentThumb && photoLoadCts is not null)
                     {
                         AddDocThumbTarget(item.DocumentId, tileImg, tileStatus);
-                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, item.DocumentId, IsDocument: true, TargetWidth: 220));
+                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, item.DocumentId, IsDocument: true, TargetWidth: 220, MessageId: (int)item.Id));
                     }
                 }
                 else
@@ -5104,7 +5133,7 @@ sealed partial class MainView : UserControl
                     else if (photoLoadCts is not null)
                     {
                         AddPhotoTarget(item.PhotoMediaId, tileImg, tileStatus);
-                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, item.PhotoMediaId, IsDocument: false, TargetWidth: 260));
+                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, item.PhotoMediaId, IsDocument: false, TargetWidth: 260, MessageId: (int)item.Id));
                     }
                 }
 
@@ -5194,7 +5223,7 @@ sealed partial class MainView : UserControl
                     else if (photoLoadCts is not null)
                     {
                         AddPhotoTarget(msg.PhotoMediaId, img, statusLbl);
-                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.PhotoMediaId, IsDocument: false, TargetWidth: 260));
+                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.PhotoMediaId, IsDocument: false, TargetWidth: 260, MessageId: (int)msg.Id));
                     }
                     return frame;
                 }
@@ -5233,7 +5262,7 @@ sealed partial class MainView : UserControl
                     else if (photoLoadCts is not null)
                     {
                         AddDocThumbTarget(msg.DocumentId, img, placeholder);
-                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.DocumentId, IsDocument: true, TargetWidth: 180));
+                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.DocumentId, IsDocument: true, TargetWidth: 180, MessageId: (int)msg.Id));
                     }
                     return holder;
                 }
@@ -5384,7 +5413,7 @@ sealed partial class MainView : UserControl
         else if (msg.HasDocumentThumb && photoLoadCts is not null)
         {
             AddDocThumbTarget(msg.DocumentId, img, null);
-            pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.DocumentId, IsDocument: true, TargetWidth: 220));
+            pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.DocumentId, IsDocument: true, TargetWidth: 220, MessageId: (int)msg.Id));
         }
 
         return new Border
@@ -5909,12 +5938,15 @@ sealed partial class MainView : UserControl
             return;
 
         CancellationToken ct = photoLoadCts.Token;
-        int center = selectedMessageIndex >= 0 ? Math.Clamp(selectedMessageIndex, 0, loadedMessages.Count - 1) : loadedMessages.Count - 1;
-        int start = Math.Max(0, center - 6);
-        int end = Math.Min(loadedMessages.Count - 1, center + 6);
+        long reqChatId = activeCommentThread?.DiscussionChatId ?? activeChatId;
+        int selCenter = selectedMessageIndex >= 0 ? Math.Clamp(selectedMessageIndex, 0, loadedMessages.Count - 1) : loadedMessages.Count - 1;
+        int viewCenter = EstimateViewportCenterIndex();
 
-        for (int i = start; i <= end; i++)
+        for (int i = 0; i < loadedMessages.Count; i++)
         {
+            if (Math.Abs(i - selCenter) > 12 && Math.Abs(i - viewCenter) > 12)
+                continue;
+
             MessageItem m = loadedMessages[i];
             if (m.PhotoMediaId != 0
                 && service.Config.AutoLoadPhotos
@@ -5949,23 +5981,34 @@ sealed partial class MainView : UserControl
                     }
                 }
                 if (needs)
-                    _ = LoadDocumentThumbAsync(m.DocumentId, m.MediaKind == MediaKind.Sticker ? 180 : 220, ct);
+                    _ = LoadDocumentThumbAsync(m.DocumentId, m.MediaKind == MediaKind.Sticker ? 180 : 220, reqChatId, (int)m.Id, ct);
             }
         }
     }
 
-    async Task LoadDocumentThumbAsync(long docId, int targetWidth, CancellationToken ct)
+    async Task LoadDocumentThumbAsync(long docId, int targetWidth, long chatId, int messageId, CancellationToken ct)
     {
         if (!docThumbsInFlight.Add(docId))
             return;
 
         try
         {
-            string? path = await service.DownloadDocumentThumbFileAsync(docId, ct);
+            string? path = await service.DownloadDocumentThumbFileAsync(docId, chatId, messageId, forceRedownload: false, ct);
             if (ct.IsCancellationRequested || string.IsNullOrEmpty(path))
                 return;
 
-            Bitmap? bitmap = await DecodeBitmapFromFileAsync(path, Math.Min(targetWidth, 200), ct);
+            int decodeW = Math.Min(targetWidth, 200);
+            Bitmap? bitmap = await DecodeBitmapFromFileAsync(path, decodeW, ct);
+            if (bitmap is null && !ct.IsCancellationRequested)
+            {
+                if (string.Equals(Path.GetFileName(path), $"doc_{docId}_thumb.bin", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(path); } catch { }
+                    string? freshPath = await service.DownloadDocumentThumbFileAsync(docId, chatId, messageId, forceRedownload: true, ct);
+                    if (!ct.IsCancellationRequested && !string.IsNullOrEmpty(freshPath))
+                        bitmap = await DecodeBitmapFromFileAsync(freshPath, decodeW, ct);
+                }
+            }
             if (bitmap is null)
                 return;
 
