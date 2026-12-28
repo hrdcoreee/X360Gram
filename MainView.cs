@@ -1356,10 +1356,12 @@ sealed partial class MainView : UserControl
         activeChatId = 0;
         activeChatIsChannel = false;
         activeChatCanSend = false;
+        activeChatNotMember = false;
         activePinnedMessageId = 0;
         activeCommentThread = null;
         pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
         composeBar.IsVisible = false;
+        joinChannelBar.IsVisible = false;
         selectedMessageIndex = -1;
         searchQuery = "";
         chatListGrid.Items = Array.Empty<object>();
@@ -2794,8 +2796,10 @@ sealed partial class MainView : UserControl
                 activeChatIsGroup = false;
                 activeChatIsChannel = false;
                 activeChatCanSend = false;
+                activeChatNotMember = false;
                 activePinnedMessageId = 0;
                 composeBar.IsVisible = false;
+                joinChannelBar.IsVisible = false;
                 outgoingReadIndicators.Clear();
                 selectedMessageIndex = -1;
                 loadedMessages.Clear();
@@ -3372,6 +3376,18 @@ sealed partial class MainView : UserControl
             }));
         }
 
+        if (chat.IsNotMember && (chat.IsChannel || chat.IsGroup))
+        {
+            actionEntries.Add(new MenuRowEntry(
+                chat.IsChannel ? Loc.T("Вступить в канал", "Join channel") : Loc.T("Вступить в группу", "Join group"),
+                true,
+                async () =>
+                {
+                    CloseActionModal();
+                    await JoinChatAndRefreshAsync(chat);
+                }));
+        }
+
         if (chat.CanSendMessages)
         {
             actionEntries.Add(new MenuRowEntry(Loc.T("Прикрепить файл / медиа", "Attach file / media"), false, async () =>
@@ -3488,6 +3504,20 @@ sealed partial class MainView : UserControl
             _ = OpenPeerProfileAsync(chat.Id);
             return Task.CompletedTask;
         }));
+
+        if ((chat.IsChannel || chat.IsGroup) && !chat.IsNotMember)
+        {
+            actionEntries.Add(new MenuRowEntry(
+                chat.IsChannel ? Loc.T("Покинуть канал", "Leave channel") : Loc.T("Покинуть группу", "Leave group"),
+                false,
+                () =>
+                {
+                    CloseActionModal();
+                    PromptLeaveChat(chat);
+                    return Task.CompletedTask;
+                },
+                isDanger: true));
+        }
 
         actionEntries.Add(new MenuRowEntry(Loc.T("Обновить список", "Refresh list"), false, () =>
         {
@@ -3913,6 +3943,34 @@ sealed partial class MainView : UserControl
             }
         }));
 
+        if (existingChat is not null && (existingChat.IsChannel || existingChat.IsGroup))
+        {
+            if (existingChat.IsNotMember)
+            {
+                profileEntries.Add(new MenuRowEntry(
+                    existingChat.IsChannel ? Loc.T("Вступить в канал", "Join channel") : Loc.T("Вступить в группу", "Join group"),
+                    true,
+                    async () =>
+                    {
+                        CloseProfileModal();
+                        await JoinChatAndRefreshAsync(existingChat);
+                    }));
+            }
+            else
+            {
+                profileEntries.Add(new MenuRowEntry(
+                    existingChat.IsChannel ? Loc.T("Покинуть канал", "Leave channel") : Loc.T("Покинуть группу", "Leave group"),
+                    false,
+                    () =>
+                    {
+                        CloseProfileModal();
+                        PromptLeaveChat(existingChat);
+                        return Task.CompletedTask;
+                    },
+                    isDanger: true));
+            }
+        }
+
         profileEntries.Add(new MenuRowEntry(Loc.T("Закрыть", "Close"), false, () =>
         {
             CloseProfileModal();
@@ -4172,6 +4230,83 @@ sealed partial class MainView : UserControl
 
     // ==================== MESSAGES & MEDIA ====================
 
+    bool activeChatNotMember;
+
+    async Task JoinChatAndRefreshAsync(ChatItem chat)
+    {
+        bool ok = await service.JoinChatAsync(chat.Id);
+        if (!ok)
+        {
+            ShowToast(Loc.T("Ошибка", "Error"), string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Не удалось вступить", "Failed to join") : service.LastError);
+            return;
+        }
+
+        chat.IsNotMember = false;
+        chat.CanSendMessages = service.CanSendMessages(chat.Id);
+        if (!allChats.Any(c => c.Id == chat.Id))
+        {
+            allChats.Insert(0, chat);
+            RebuildFolderCaches();
+            UpdateFolderUnreadBadges();
+            service.SaveCachedDialogs(allChats, folders);
+        }
+
+        if (activeChatId == chat.Id)
+        {
+            activeChatNotMember = false;
+            activeChatCanSend = chat.CanSendMessages;
+            joinChannelBar.IsVisible = false;
+            composeBar.IsVisible = activeChatCanSend;
+        }
+
+        ShowToast("X360Gram", chat.IsChannel ? Loc.T("Вы вступили в канал", "Joined channel") : Loc.T("Вы вступили в группу", "Joined group"));
+        UpdateFooterLegend();
+    }
+
+    void PromptLeaveChat(ChatItem chat)
+    {
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = chat.IsChannel ? Loc.T("Покинуть канал?", "Leave channel?") : Loc.T("Покинуть группу?", "Leave group?");
+        actionModalSubtitle.Text = chat.Title;
+
+        actionEntries.Add(new MenuRowEntry(
+            Loc.T("Да, покинуть", "Yes, leave"),
+            false,
+            async () =>
+            {
+                CloseActionModal();
+                bool ok = await service.LeaveChatAsync(chat.Id);
+                if (!ok)
+                {
+                    ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
+                    return;
+                }
+
+                allChats.RemoveAll(c => c.Id == chat.Id);
+                chatCache.Remove(chat.Id);
+                if (activeChatId == chat.Id)
+                    activeChatId = 0;
+                RebuildFolderCaches();
+                RenderFoldersBar(forceRebuild: false);
+                await ApplyActiveFolderAsync(openFirstChat: true);
+                service.SaveCachedDialogs(allChats, folders);
+                ShowToast("X360Gram", chat.IsChannel ? Loc.T("Вы покинули канал", "Left channel") : Loc.T("Вы покинули группу", "Left group"));
+            },
+            isDanger: true));
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Отмена", "Cancel"), true, () =>
+        {
+            CloseActionModal();
+            return Task.CompletedTask;
+        }));
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
     async Task OpenSelectedChatAsync(bool forceRefresh = false)
     {
         int idx = chatListGrid.SelectedIndex;
@@ -4211,7 +4346,13 @@ sealed partial class MainView : UserControl
         activeChatIsGroup = chat.IsGroup;
         activeChatIsChannel = chat.IsChannel;
         activeChatCanSend = chat.CanSendMessages;
-        composeBar.IsVisible = activeChatCanSend;
+        activeChatNotMember = chat.IsNotMember;
+        composeBar.IsVisible = activeChatCanSend && !activeChatNotMember;
+        joinChannelBar.IsVisible = activeChatNotMember && (chat.IsChannel || chat.IsGroup);
+        if (joinChannelBar.IsVisible)
+            joinChannelText.Text = chat.IsChannel
+                ? Loc.T("Вступить в канал", "Join channel")
+                : Loc.T("Вступить в группу", "Join group");
         outgoingReadIndicators.Clear();
         baseChatSubtitle = chat.Subtitle;
         selectedMessageIndex = -1;
@@ -8529,7 +8670,13 @@ sealed partial class MainView : UserControl
                 break;
 
             case GamePadButton.Start:
-                if (activeChatCanSend)
+                if (activeChatNotMember && activeChatId != 0)
+                {
+                    ChatItem? target = chats.FirstOrDefault(c => c.Id == activeChatId);
+                    if (target is not null)
+                        _ = JoinChatAndRefreshAsync(target);
+                }
+                else if (activeChatCanSend)
                 {
                     OpenComposer(replyTo: null);
                 }

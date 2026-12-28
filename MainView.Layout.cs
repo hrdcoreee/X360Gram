@@ -213,6 +213,25 @@ partial class MainView
         VerticalAlignment = VerticalAlignment.Center,
     };
     readonly Border composeBar = new() { Padding = new Thickness(14, 8) };
+    readonly TextBlock joinChannelText = new()
+    {
+        Text = "Вступить в канал / группу",
+        FontSize = 15,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly Border joinChannelPill = new()
+    {
+        CornerRadius = new CornerRadius(18),
+        Padding = new Thickness(18, 9),
+        HorizontalAlignment = HorizontalAlignment.Center,
+    };
+    readonly Border joinChannelBar = new()
+    {
+        Padding = new Thickness(14, 8),
+        IsVisible = false,
+    };
 
     readonly Grid chatsScreen = new()
     {
@@ -649,6 +668,18 @@ partial class MainView
         composeInputPill.Child = composeGrid;
         composeBar.Child = composeInputPill;
 
+        Control joinStartGlyph = ButtonGlyph.Make(GamePadButton.Start, 18);
+        joinStartGlyph.VerticalAlignment = VerticalAlignment.Center;
+        joinChannelPill.Child = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { joinStartGlyph, joinChannelText },
+        };
+        joinChannelBar.Child = joinChannelPill;
+
         voiceBarTrack.Child = voiceBarFill;
         var voiceDot = new Border
         {
@@ -699,19 +730,23 @@ partial class MainView
         messagesViewportGrid.Children.Add(messagesScroll);
         messagesViewportGrid.Children.Add(jumpToBottomPill);
 
+        var bottomBarHost = new Grid();
+        bottomBarHost.Children.Add(composeBar);
+        bottomBarHost.Children.Add(joinChannelBar);
+
         var rightGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,*,Auto") };
         Grid.SetRow(messagesFocusBar, 0);
         Grid.SetRow(chatHeaderBorder, 1);
         Grid.SetRow(pinnedBar, 2);
         Grid.SetRow(voicePlayerBar, 3);
         Grid.SetRow(messagesViewportGrid, 4);
-        Grid.SetRow(composeBar, 5);
+        Grid.SetRow(bottomBarHost, 5);
         rightGrid.Children.Add(messagesFocusBar);
         rightGrid.Children.Add(chatHeaderBorder);
         rightGrid.Children.Add(pinnedBar);
         rightGrid.Children.Add(voicePlayerBar);
         rightGrid.Children.Add(messagesViewportGrid);
-        rightGrid.Children.Add(composeBar);
+        rightGrid.Children.Add(bottomBarHost);
         messagesContainer.Child = rightGrid;
 
         Grid.SetRow(chatsContainer, 0);
@@ -922,6 +957,7 @@ partial class MainView
         pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
         loadingOlderBanner.Text = Loc.T("Загрузка старых сообщений...", "Loading older messages...");
         composeHintText.Text = Loc.T("Написать сообщение...", "Write a message...");
+        joinChannelText.Text = Loc.T("Вступить в канал / группу", "Join channel / group");
         composeAttachHintText.Text = Loc.T("Файл", "File");
         composeMediaHintText.Text = Loc.T("Стикеры · GIF · Эмодзи", "Stickers · GIF · Emoji");
         mediaPickerOverlay.ApplyLanguage();
@@ -965,6 +1001,8 @@ partial class MainView
         voicePlayerBar.Background = p.BgSelectedUnfocused;
         voiceBarFill.Background = p.Accent;
         composeBar.Background = p.BgHeader;
+        joinChannelBar.Background = p.BgHeader;
+        joinChannelPill.Background = p.Accent;
         composeInputPill.Background = p.BgRoot;
         composeAttachHintText.Foreground = p.TextMuted;
         composeMediaHintText.Foreground = p.TextMuted;

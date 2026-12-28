@@ -105,6 +105,7 @@ sealed class ChatItem
     public int ParticipantsCount { get; set; }
     public int OnlineCount { get; set; }
     public bool CanSendMessages { get; set; } = true;
+    public bool IsNotMember { get; set; }
 }
 
 sealed class StickerPackInfo

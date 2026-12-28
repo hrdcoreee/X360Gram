@@ -1457,6 +1457,7 @@ sealed class TelegramService : IDisposable
                     LastMessageIsOutgoing = lastIsOutgoing,
                     ParticipantsCount = participantsCount,
                     CanSendMessages = ComputeCanSendMessages(info),
+                    IsNotMember = ComputeIsNotMember(info),
                 });
             }
 
@@ -2902,6 +2903,7 @@ sealed class TelegramService : IDisposable
                 PhotoId = photoId,
                 ParticipantsCount = members,
                 CanSendMessages = ComputeCanSendMessages(info),
+                IsNotMember = ComputeIsNotMember(info),
             };
         }
         catch (OperationCanceledException)
@@ -2998,6 +3000,7 @@ sealed class TelegramService : IDisposable
                         PhotoId = photoId,
                         ParticipantsCount = members,
                         CanSendMessages = ComputeCanSendMessages(info),
+                        IsNotMember = ComputeIsNotMember(info),
                     });
                 }
             }
@@ -4019,6 +4022,73 @@ sealed class TelegramService : IDisposable
             return false;
         return rights.flags.HasFlag(ChatBannedRights.Flags.send_messages)
             || rights.flags.HasFlag(ChatBannedRights.Flags.send_plain);
+    }
+
+    static bool ComputeIsNotMember(IPeerInfo? info) => info switch
+    {
+        Channel ch => ch.flags.HasFlag(Channel.Flags.left),
+        Chat c => c.flags.HasFlag(Chat.Flags.left),
+        _ => false,
+    };
+
+    public async Task<bool> JoinChatAsync(long chatId, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null)
+            return false;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (chatsById.TryGetValue(chatId, out ChatBase? cb) && cb is Channel ch)
+            {
+                Messages_ChatInviteJoinResult joinRes = await client.Channels_JoinChannel(new InputChannel(ch.id, ch.access_hash)).ConfigureAwait(false);
+                if (joinRes is Messages_ChatInviteJoinResultOk ok && ok.updates?.Chats is not null)
+                    IngestUsersAndChats(ok.updates.Users, ok.updates.Chats);
+                ch.flags &= ~Channel.Flags.left;
+                if (chatsById.TryGetValue(chatId, out ChatBase? refreshed) && refreshed is Channel rch)
+                {
+                    rch.flags &= ~Channel.Flags.left;
+                    peerInfosById[chatId] = rch;
+                    peersById[chatId] = rch.ToInputPeer();
+                }
+                LastError = "";
+                return true;
+            }
+            LastError = Loc.T("Этот чат нельзя открыть по вступлению.", "Cannot join this chat.");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public async Task<bool> LeaveChatAsync(long chatId, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null)
+            return false;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (chatsById.TryGetValue(chatId, out ChatBase? cb))
+            {
+                if (cb is Channel ch)
+                    await client.Channels_LeaveChannel(new InputChannel(ch.id, ch.access_hash)).ConfigureAwait(false);
+                else if (cb is Chat legacy)
+                    await client.Messages_DeleteChatUser(legacy.id, InputUser.Self).ConfigureAwait(false);
+                LastError = "";
+                return true;
+            }
+            LastError = Loc.T("Чат не найден.", "Chat not found.");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
     }
 
     static bool ComputeCanSendMessages(IPeerInfo? info)
