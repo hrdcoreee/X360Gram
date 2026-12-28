@@ -5,8 +5,7 @@ Standalone native Telegram client for **Xbox 360** built with **.NET 10**, [Xbox
 > [!WARNING]
 > X360Gram is a community homebrew project in active development. Occasional bugs or stutters on Xbox 360 hardware may still occur.
 
-<!-- Add 1–2 screenshots here once uploaded to the repo (e.g. docs/screenshots/main.png) -->
-<!-- ![X360Gram on Xbox 360](docs/screenshots/main.png) -->
+![X360Gram on Xbox 360](.github/assets/preview.png)
 
 ## Features
 
