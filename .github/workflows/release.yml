@@ -1,55 +1,20 @@
-# Build on every push/PR with AOT compilation, and publish a GitHub Release (with Silverdash360 store assets) when pushing a tag.
-# Example: git tag v1.0.0 && git push origin v1.0.0
+# Builds and publishes a GitHub Release (with Silverdash360 store assets, AOT-compiled) when pushing a tag.
+# Example: git tag v1.1.0 && git push origin v1.1.0
 # Docs: https://digiex.github.io/Xbox360ADK/store/
-name: Build & Release
+name: Release
 
 on:
   push:
-    branches: ['**']
     tags: ['**']
-  pull_request:
-  workflow_dispatch:
+
+permissions:
+  contents: write       # the release
+  id-token: write       # the attestation
+  attestations: write
 
 jobs:
-  build:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.nuget/packages
-            ~/.local/share/Adk360
-          key: ${{ runner.os }}-adk360-${{ hashFiles('**/*.csproj', 'aot-assemblies.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-adk360-
-
-      - name: Build Xbox 360 package (AOT)
-        run: dotnet publish X360Gram.csproj -c Release -p:Adk360Aot=true -o package
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: X360Gram-xbox
-          path: package
-          retention-days: 14
-          if-no-files-found: error
-
   release:
-    if: ${{ startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: write       # the release
-      id-token: write       # the attestation
-      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -62,9 +27,12 @@ jobs:
           path: |
             ~/.nuget/packages
             ~/.local/share/Adk360
-          key: ${{ runner.os }}-adk360-${{ hashFiles('**/*.csproj', 'aot-assemblies.txt') }}
+          key: adk360-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'aot-assemblies.txt') }}
           restore-keys: |
-            ${{ runner.os }}-adk360-
+            adk360-${{ runner.os }}-
+
+      - name: Xvfb, the display xenia-edge needs
+        run: which xvfb-run || (sudo apt-get update && sudo apt-get install -y xvfb)
 
       - name: Build the store's assets (AOT)
         shell: bash

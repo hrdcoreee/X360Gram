@@ -1,0 +1,46 @@
+# Builds the app on every push/PR, compiled ahead of time (AOT) with Xbox 360 ADK 1.3.1.
+# The run's page has the package to download, its files as they go on the console.
+# Docs: https://digiex.github.io/Xbox360ADK/github-actions/
+name: Build
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.nuget/packages
+            ~/.local/share/Adk360
+          key: adk360-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'aot-assemblies.txt') }}
+          restore-keys: |
+            adk360-${{ runner.os }}-
+
+      - name: Xvfb, the display xenia-edge needs
+        run: which xvfb-run || (sudo apt-get update && sudo apt-get install -y xvfb)
+
+      - name: Build Xbox 360 package (AOT)
+        run: dotnet publish X360Gram.csproj -c Release -p:Adk360Aot=true -o "$RUNNER_TEMP/package"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: X360Gram-xbox
+          path: ${{ runner.temp }}/package
+          retention-days: 14
+          if-no-files-found: error
