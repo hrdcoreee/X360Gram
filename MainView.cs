@@ -3238,22 +3238,18 @@ sealed partial class MainView : UserControl
             switch (service.SyncState)
             {
                 case SyncPhase.Connecting:
-                    statusDot.Background = p.Accent;
                     statusText.Text = Loc.T("Соединение...", "Connecting...");
                     statusText.Foreground = p.Accent;
                     return;
                 case SyncPhase.Offline:
-                    statusDot.Background = p.BadgeWarn;
                     statusText.Text = Loc.T("Соединение...", "Connecting...");
                     statusText.Foreground = p.Accent;
                     return;
                 case SyncPhase.Updating:
-                    statusDot.Background = p.Accent;
                     statusText.Text = Loc.T("Обновление...", "Updating...");
                     statusText.Foreground = p.Accent;
                     return;
                 case SyncPhase.Connected:
-                    statusDot.Background = OnlineDotBrush;
                     statusText.Text = string.IsNullOrWhiteSpace(service.AccountName) ? Loc.T("В сети", "Online") : service.AccountName;
                     statusText.Foreground = p.TextMuted;
                     return;
@@ -3264,29 +3260,23 @@ sealed partial class MainView : UserControl
         switch (service.State)
         {
             case LoginState.Connected:
-                statusDot.Background = OnlineDotBrush;
                 statusText.Text = string.IsNullOrWhiteSpace(service.AccountName) ? Loc.T("В сети", "Online") : service.AccountName;
                 break;
             case LoginState.Connecting:
-                statusDot.Background = p.Accent;
                 statusText.Text = Loc.T("Соединение...", "Connecting...");
                 statusText.Foreground = p.Accent;
                 break;
             case LoginState.NeedCode:
-                statusDot.Background = p.BadgeWarn;
                 statusText.Text = Loc.T("Ожидание кода", "Waiting for code");
                 break;
             case LoginState.NeedPassword:
-                statusDot.Background = p.BadgeWarn;
                 statusText.Text = Loc.T("Пароль 2FA", "2FA Password");
                 break;
             case LoginState.Error:
-                statusDot.Background = p.BadgeWarn;
                 statusText.Text = Loc.T("Соединение...", "Connecting...");
                 statusText.Foreground = p.Accent;
                 break;
             default:
-                statusDot.Background = p.TextMuted;
                 statusText.Text = Loc.T("Не выполнен вход", "Not signed in");
                 break;
         }

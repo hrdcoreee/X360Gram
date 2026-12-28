@@ -28,14 +28,6 @@ partial class MainView
         VerticalAlignment = VerticalAlignment.Center,
         Margin = new Thickness(0, 0, 10, 0),
     };
-    readonly Border statusDot = new()
-    {
-        Width = 8,
-        Height = 8,
-        CornerRadius = new CornerRadius(4),
-        VerticalAlignment = VerticalAlignment.Center,
-        Margin = new Thickness(0, 1, 12, 0),
-    };
     readonly TextBlock searchBadgeText = new() { FontSize = 13, Foreground = Brushes.White, Text = "" };
     readonly Border searchBadge = new()
     {
@@ -794,7 +786,7 @@ partial class MainView
         {
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { appIconCircle, appTitleText, statusDot, searchBadge },
+            Children = { appIconCircle, appTitleText, searchBadge },
         };
         var topGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
         Grid.SetColumn(topLeft, 0);
