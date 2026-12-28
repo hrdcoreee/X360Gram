@@ -41,6 +41,19 @@ sealed partial class MainView : UserControl
     static readonly IBrush DurationPillBrush = new SolidColorBrush(Color.FromArgb(0xB8, 0x0B, 0x12, 0x1B));
     static readonly IBrush DangerBgBrush = new SolidColorBrush(Color.FromArgb(0x40, 0xC6, 0x28, 0x28));
     static readonly IBrush DangerTextBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0x8A, 0x80));
+    static readonly Thickness BubbleBorderThickness = new(2);
+    static readonly Thickness BubblePaddingRegular = new(13, 8);
+    static readonly Thickness BubblePaddingSticker = new(4);
+    static readonly Thickness BubbleMarginGrouped = new(0, 3, 0, 0);
+    static readonly Thickness BubbleMarginRegular = new(0, 8, 0, 0);
+    static readonly CornerRadius BubbleOutRadius = new(12, 12, 4, 12);
+    static readonly CornerRadius BubbleOutGroupedRadius = new(12, 4, 4, 12);
+    static readonly CornerRadius BubbleInRadius = new(12, 12, 12, 4);
+    static readonly CornerRadius BubbleInGroupedRadius = new(4, 12, 12, 4);
+    static readonly CornerRadius ReactionCornerRadius = new(10);
+    static readonly Thickness ReactionPadding = new(7, 2);
+    static readonly Thickness ReactionMargin = new(0, 2, 5, 0);
+    static readonly Thickness ReactionBorderThickness = new(1);
 
     sealed class MenuRowEntry
     {
@@ -159,6 +172,8 @@ sealed partial class MainView : UserControl
     readonly List<MessageItem> loadedMessages = new();
     readonly List<Border> messageBubbleBorders = new();
     readonly List<bool> messageBubbleIsSticker = new();
+    readonly List<int> messagePanelChildIndices = new();
+    int highlightedMessageIndex = -1;
 
     readonly List<MenuRowEntry> authEntries = new();
     readonly List<MenuRowEntry> settingsEntries = new();
@@ -2065,7 +2080,7 @@ sealed partial class MainView : UserControl
                 {
                     MergePollUpdate(poll, updated);
                     SyncActiveChatToCache();
-                    RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                    UpdateSingleMessageView(loadedMessages.IndexOf(msg));
                     ShowToast("X360Gram", Loc.T("Голос учтён", "Vote recorded"));
                 }
                 else if (!string.IsNullOrWhiteSpace(service.LastError))
@@ -2085,7 +2100,7 @@ sealed partial class MainView : UserControl
                 {
                     MergePollUpdate(poll, updated);
                     SyncActiveChatToCache();
-                    RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                    UpdateSingleMessageView(loadedMessages.IndexOf(msg));
                     ShowToast("X360Gram", Loc.T("Голос отменён", "Vote retracted"));
                 }
                 else if (!string.IsNullOrWhiteSpace(service.LastError))
@@ -2148,7 +2163,7 @@ sealed partial class MainView : UserControl
                 {
                     ApplyLocalReaction(msg, chosen ? null : em);
                     SyncActiveChatToCache();
-                    RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                    UpdateSingleMessageView(loadedMessages.IndexOf(msg));
                 }
                 else if (!string.IsNullOrWhiteSpace(service.LastError))
                 {
@@ -2167,7 +2182,7 @@ sealed partial class MainView : UserControl
                 {
                     ApplyLocalReaction(msg, null);
                     SyncActiveChatToCache();
-                    RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                    UpdateSingleMessageView(loadedMessages.IndexOf(msg));
                 }
             }, isDanger: true));
         }
@@ -2230,7 +2245,7 @@ sealed partial class MainView : UserControl
                 return;
             loadedMessages[idx].Reactions = reactions.Count > 0 ? reactions : null;
             SyncActiveChatToCache();
-            RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+            UpdateSingleMessageView(idx);
         });
     }
 
@@ -2238,21 +2253,19 @@ sealed partial class MainView : UserControl
     {
         Dispatcher.UIThread.Post(() =>
         {
-            bool changed = false;
+            int lastChangedIdx = -1;
             for (int i = 0; i < loadedMessages.Count; i++)
             {
                 PollData? pd = loadedMessages[i].Poll;
                 if (pd is not null && pd.PollId == pollId)
                 {
                     MergePollUpdate(pd, update);
-                    changed = true;
+                    lastChangedIdx = i;
+                    UpdateSingleMessageView(i);
                 }
             }
-            if (changed)
-            {
+            if (lastChangedIdx >= 0)
                 SyncActiveChatToCache();
-                RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
-            }
         });
     }
 
@@ -3323,7 +3336,7 @@ sealed partial class MainView : UserControl
                         msg.Text = TextSanitizer.Clean(newText);
                         msg.IsEdited = true;
                         SyncActiveChatToCache(persistToDisk: true);
-                        RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                        UpdateSingleMessageView(loadedMessages.IndexOf(msg));
                         ShowToast("X360Gram", Loc.T("Сообщение изменено", "Message edited"));
                     }
                     else
@@ -4100,6 +4113,7 @@ sealed partial class MainView : UserControl
             && (msg.LocalDate - prev.LocalDate).TotalMinutes <= 5;
 
         bool showSenderAvatar = activeChatIsGroup && !msg.IsOutgoing;
+        messagePanelChildIndices.Add(messagesPanel.Children.Count);
         Control row = BuildMessageRow(msg, groupedWithPrev, showSenderAvatar);
         messagesPanel.Children.Add(row);
 
@@ -4108,6 +4122,52 @@ sealed partial class MainView : UserControl
 
         if (scrollToBottom)
             messagesScroll.ScrollToBottom();
+    }
+
+    void UpdateSingleMessageView(int msgIndex)
+    {
+        if (msgIndex < 0
+            || msgIndex >= loadedMessages.Count
+            || msgIndex >= messagePanelChildIndices.Count
+            || msgIndex >= messageBubbleBorders.Count)
+        {
+            RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+            return;
+        }
+
+        int panelIdx = messagePanelChildIndices[msgIndex];
+        if (panelIdx < 0 || panelIdx >= messagesPanel.Children.Count)
+        {
+            RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+            return;
+        }
+
+        MessageItem msg = loadedMessages[msgIndex];
+        DateTime msgDate = msg.LocalDate == default ? DateTime.Today : msg.LocalDate.Date;
+        MessageItem? prev = msgIndex > 0 ? loadedMessages[msgIndex - 1] : null;
+        bool prevSameDate = prev is not null && (prev.LocalDate == default ? DateTime.Today : prev.LocalDate.Date) == msgDate;
+        bool groupedWithPrev = prev is not null
+            && prevSameDate
+            && prev.IsOutgoing == msg.IsOutgoing
+            && prev.SenderId == msg.SenderId
+            && (msg.LocalDate - prev.LocalDate).TotalMinutes <= 5;
+
+        MessageItem? next = msgIndex + 1 < loadedMessages.Count ? loadedMessages[msgIndex + 1] : null;
+        bool nextSameDate = next is not null && (next.LocalDate == default ? DateTime.Today : next.LocalDate.Date) == msgDate;
+        bool groupedWithNext = next is not null
+            && nextSameDate
+            && next.IsOutgoing == msg.IsOutgoing
+            && next.SenderId == msg.SenderId
+            && (next.LocalDate - msg.LocalDate).TotalMinutes <= 5;
+
+        bool showSenderAvatar = activeChatIsGroup && !msg.IsOutgoing && !groupedWithNext;
+        Control row = BuildMessageRow(msg, groupedWithPrev, showSenderAvatar, replaceAtIndex: msgIndex);
+        messagesPanel.Children[panelIdx] = row;
+
+        if (highlightedMessageIndex == msgIndex)
+            highlightedMessageIndex = -1;
+        HighlightSelectedMessage();
+        UpdateVoiceProgress();
     }
 
     void RebuildMessageViews(bool preserveScroll, bool scrollToBottom)
@@ -4122,6 +4182,8 @@ sealed partial class MainView : UserControl
         outgoingReadIndicators.Clear();
         messageBubbleBorders.Clear();
         messageBubbleIsSticker.Clear();
+        messagePanelChildIndices.Clear();
+        highlightedMessageIndex = -1;
         messagesPanel.Children.Clear();
         messagesPanel.Children.Add(loadingOlderBanner);
 
@@ -4154,6 +4216,7 @@ sealed partial class MainView : UserControl
                 && (next.LocalDate - msg.LocalDate).TotalMinutes <= 5;
 
             bool showSenderAvatar = activeChatIsGroup && !msg.IsOutgoing && !groupedWithNext;
+            messagePanelChildIndices.Add(messagesPanel.Children.Count);
             Control row = BuildMessageRow(msg, groupedWithPrev, showSenderAvatar);
             messagesPanel.Children.Add(row);
             prev = msg;
@@ -4168,14 +4231,20 @@ sealed partial class MainView : UserControl
 
     void HighlightSelectedMessage()
     {
-        ThemePalette p = AppTheme.Current;
-        for (int i = 0; i < messageBubbleBorders.Count; i++)
-        {
-            bool selected = focusOnMessages && i == selectedMessageIndex;
-            Border b = messageBubbleBorders[i];
-            b.BorderBrush = selected ? p.Accent : Brushes.Transparent;
-            b.BorderThickness = new Thickness(selected ? 2 : 0);
-        }
+        int nextIdx = focusOnMessages && selectedMessageIndex >= 0 && selectedMessageIndex < messageBubbleBorders.Count
+            ? selectedMessageIndex
+            : -1;
+
+        if (nextIdx == highlightedMessageIndex)
+            return;
+
+        if (highlightedMessageIndex >= 0 && highlightedMessageIndex < messageBubbleBorders.Count)
+            messageBubbleBorders[highlightedMessageIndex].BorderBrush = Brushes.Transparent;
+
+        if (nextIdx >= 0)
+            messageBubbleBorders[nextIdx].BorderBrush = AppTheme.Current.Accent;
+
+        highlightedMessageIndex = nextIdx;
     }
 
     static Control BuildDateSeparator(DateTime date)
@@ -4199,7 +4268,7 @@ sealed partial class MainView : UserControl
         };
     }
 
-    Control BuildMessageRow(MessageItem msg, bool grouped, bool showSenderAvatar)
+    Control BuildMessageRow(MessageItem msg, bool grouped, bool showSenderAvatar, int replaceAtIndex = -1)
     {
         ThemePalette p = AppTheme.Current;
         bool isPureSticker = msg.MediaKind == MediaKind.Sticker && string.IsNullOrWhiteSpace(msg.Text) && msg.ReplyToMsgId == 0;
@@ -4395,10 +4464,10 @@ sealed partial class MainView : UserControl
                 {
                     Background = r.IsChosen ? p.BgSelected : p.ReplyBg,
                     BorderBrush = r.IsChosen ? p.Accent : p.BorderSubtle,
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(10),
-                    Padding = new Thickness(7, 2),
-                    Margin = new Thickness(0, 2, 5, 0),
+                    BorderThickness = ReactionBorderThickness,
+                    CornerRadius = ReactionCornerRadius,
+                    Padding = ReactionPadding,
+                    Margin = ReactionMargin,
                     Child = new TextBlock
                     {
                         Text = $"{r.Label} {TelegramService.FormatCompactCount(r.Count)}",
@@ -4437,24 +4506,32 @@ sealed partial class MainView : UserControl
         }
 
         CornerRadius radius = msg.IsOutgoing
-            ? new CornerRadius(12, grouped ? 4 : 12, 4, 12)
-            : new CornerRadius(grouped ? 4 : 12, 12, 12, 4);
+            ? (grouped ? BubbleOutGroupedRadius : BubbleOutRadius)
+            : (grouped ? BubbleInGroupedRadius : BubbleInRadius);
 
         var bubble = new Border
         {
             MaxWidth = 650,
             Background = isPureSticker ? Brushes.Transparent : (msg.IsOutgoing ? p.BgOutgoing : p.BgIncoming),
             BorderBrush = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
+            BorderThickness = BubbleBorderThickness,
             CornerRadius = radius,
-            Padding = isPureSticker ? new Thickness(4) : new Thickness(13, 8),
-            Margin = new Thickness(0, grouped ? 3 : 8, 0, 0),
+            Padding = isPureSticker ? BubblePaddingSticker : BubblePaddingRegular,
+            Margin = grouped ? BubbleMarginGrouped : BubbleMarginRegular,
             HorizontalAlignment = msg.IsOutgoing ? HorizontalAlignment.Right : HorizontalAlignment.Left,
             Child = content,
         };
 
-        messageBubbleBorders.Add(bubble);
-        messageBubbleIsSticker.Add(isPureSticker);
+        if (replaceAtIndex >= 0 && replaceAtIndex < messageBubbleBorders.Count)
+        {
+            messageBubbleBorders[replaceAtIndex] = bubble;
+            messageBubbleIsSticker[replaceAtIndex] = isPureSticker;
+        }
+        else
+        {
+            messageBubbleBorders.Add(bubble);
+            messageBubbleIsSticker.Add(isPureSticker);
+        }
 
         if (!activeChatIsGroup || msg.IsOutgoing)
             return bubble;
@@ -5717,7 +5794,9 @@ sealed partial class MainView : UserControl
                         if (string.IsNullOrWhiteSpace(last.Text) && !string.IsNullOrWhiteSpace(item.Text))
                             last.Text = item.Text;
                         last.MediaBadge = TelegramService.FormatAlbumBadge(last.AlbumItems);
-                        RebuildMessageViews(preserveScroll: false, scrollToBottom: wasAtBottom);
+                        UpdateSingleMessageView(loadedMessages.Count - 1);
+                        if (wasAtBottom)
+                            messagesScroll.ScrollToBottom();
                     }
                     else
                     {
