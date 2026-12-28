@@ -62,6 +62,14 @@ static class TextSanitizer
         return sb.ToString().Trim();
     }
 
+    public static string CleanMessageText(string? input)
+    {
+        string cleaned = Clean(input);
+        if (!string.IsNullOrEmpty(cleaned))
+            return cleaned;
+        return string.IsNullOrWhiteSpace(input) ? "" : EmojiCatalog.FormatEmojiFallback(input);
+    }
+
     public static string CleanName(string? rawName, string? username = null, string fallback = "Пользователь")
     {
         string cleaned = Clean(rawName);

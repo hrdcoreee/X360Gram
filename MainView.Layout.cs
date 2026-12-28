@@ -191,6 +191,12 @@ partial class MainView
         CornerRadius = new CornerRadius(18),
         Padding = new Thickness(14, 8),
     };
+    readonly TextBlock composeMediaHintText = new()
+    {
+        Text = "Стикеры · GIF · Эмодзи",
+        FontSize = 13,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
     readonly Border composeBar = new() { Padding = new Thickness(14, 8) };
 
     readonly Grid chatsScreen = new()
@@ -562,6 +568,7 @@ partial class MainView
         IsVisible = false,
     };
 
+    readonly MediaPickerOverlay mediaPickerOverlay = new();
     readonly PhotoViewerOverlay photoViewer = new();
     readonly MediaPlayerOverlay mediaPlayerOverlay = new();
     readonly OnScreenKeyboard keyboard = new();
@@ -599,17 +606,29 @@ partial class MainView
 
         Control startGlyph = ButtonGlyph.Make(GamePadButton.Start, 18);
         startGlyph.VerticalAlignment = VerticalAlignment.Center;
-        composeInputPill.Child = new StackPanel
+        Control rtGlyph = ButtonGlyph.Make("RT", 18);
+        rtGlyph.VerticalAlignment = VerticalAlignment.Center;
+        var composeLeft = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 10,
             VerticalAlignment = VerticalAlignment.Center,
-            Children =
-            {
-                startGlyph,
-                composeHintText,
-            },
+            Children = { startGlyph, composeHintText },
         };
+        var composeRight = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Children = { rtGlyph, composeMediaHintText },
+        };
+        var composeGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        Grid.SetColumn(composeLeft, 0);
+        Grid.SetColumn(composeRight, 1);
+        composeGrid.Children.Add(composeLeft);
+        composeGrid.Children.Add(composeRight);
+        composeInputPill.Child = composeGrid;
         composeBar.Child = composeInputPill;
 
         voiceBarTrack.Child = voiceBarFill;
@@ -862,6 +881,7 @@ partial class MainView
         overlayRoot.Children.Add(proxyOverlay);
         overlayRoot.Children.Add(actionOverlay);
         overlayRoot.Children.Add(profileOverlay);
+        overlayRoot.Children.Add(mediaPickerOverlay);
         overlayRoot.Children.Add(keyboard);
         overlayRoot.Children.Add(photoViewer);
         overlayRoot.Children.Add(mediaPlayerOverlay);
@@ -879,6 +899,8 @@ partial class MainView
         pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
         loadingOlderBanner.Text = Loc.T("Загрузка старых сообщений...", "Loading older messages...");
         composeHintText.Text = Loc.T("Написать сообщение...", "Write a message...");
+        composeMediaHintText.Text = Loc.T("Стикеры · GIF · Эмодзи", "Stickers · GIF · Emoji");
+        mediaPickerOverlay.ApplyLanguage();
         proxyTitleText.Text = Loc.T("Настройки прокси (SOCKS5)", "Proxy Settings (SOCKS5)");
         proxyStatusText.Text = Loc.T(
             "Укажите адрес SOCKS5 прокси для подключения к серверам Telegram.",
@@ -919,6 +941,8 @@ partial class MainView
         voiceBarFill.Background = p.Accent;
         composeBar.Background = p.BgHeader;
         composeInputPill.Background = p.BgRoot;
+        composeMediaHintText.Foreground = p.TextMuted;
+        mediaPickerOverlay.ApplyTheme();
 
         authScreen.Background = p.BgRoot;
         authCard.Background = p.BgPanel;

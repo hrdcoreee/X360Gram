@@ -107,6 +107,23 @@ sealed class ChatItem
     public bool CanSendMessages { get; set; } = true;
 }
 
+sealed class StickerPackInfo
+{
+    public long Id { get; set; }
+    public long AccessHash { get; set; }
+    public string Title { get; set; } = "";
+    public int Count { get; set; }
+    public bool IsRecent { get; set; }
+}
+
+sealed class PickerMediaItem
+{
+    public long DocumentId { get; set; }
+    public string AltLabel { get; set; } = "";
+    public bool IsGif { get; set; }
+    public bool IsAnimatedSticker { get; set; }
+}
+
 sealed class ChatFolder
 {
     public int Id { get; set; }

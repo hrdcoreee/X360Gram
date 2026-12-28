@@ -154,6 +154,7 @@ sealed class TelegramService : IDisposable
     readonly ConcurrentDictionary<long, ChatBase> chatsById = new();
     readonly ConcurrentDictionary<long, Photo> messagePhotosById = new();
     readonly ConcurrentDictionary<long, Document> messageDocumentsById = new();
+    readonly ConcurrentDictionary<long, Document> pickerDocumentsById = new();
     readonly ConcurrentDictionary<long, byte> noAvatarPeers = new();
     readonly ConcurrentDictionary<long, int> readOutboxMaxByChat = new();
     readonly ConcurrentDictionary<long, (int Members, int Online)> chatMemberCounts = new();
@@ -469,6 +470,8 @@ sealed class TelegramService : IDisposable
         messageDocumentsById.Clear();
     }
 
+    public void ClearPickerDocumentCache() => pickerDocumentsById.Clear();
+
     public void TrimChatMediaHandles()
     {
         TrimDictionary(messagePhotosById, MaxCachedMediaHandles, 25);
@@ -505,6 +508,7 @@ sealed class TelegramService : IDisposable
         chatsById.Clear();
         messagePhotosById.Clear();
         messageDocumentsById.Clear();
+        pickerDocumentsById.Clear();
         noAvatarPeers.Clear();
         readOutboxMaxByChat.Clear();
         chatMemberCounts.Clear();
@@ -1741,6 +1745,10 @@ sealed class TelegramService : IDisposable
         if (HasCachedFile(diskPath))
             return diskPath;
 
+        string pickerPath = Path.Combine(photoCacheDir, $"pk_{docId}.bin");
+        if (HasCachedFile(pickerPath))
+            return pickerPath;
+
         if (State != LoginState.Connected || client is null || !messageDocumentsById.TryGetValue(docId, out Document? doc))
             return null;
 
@@ -1797,6 +1805,284 @@ sealed class TelegramService : IDisposable
         finally
         {
             photoSemaphore.Release();
+        }
+    }
+
+    public async Task<string?> DownloadPickerThumbFileAsync(long docId, CancellationToken ct = default)
+    {
+        string diskPath = Path.Combine(photoCacheDir, $"pk_{docId}.bin");
+        if (HasCachedFile(diskPath))
+            return diskPath;
+
+        Document? doc = null;
+        if (!pickerDocumentsById.TryGetValue(docId, out doc))
+            messageDocumentsById.TryGetValue(docId, out doc);
+        if (State != LoginState.Connected || client is null || doc is null)
+            return null;
+
+        await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
+        try
+        {
+            if (HasCachedFile(diskPath))
+                return diskPath;
+
+            PhotoSizeBase? thumb = doc.thumbs?.OfType<PhotoSize>().OrderByDescending(s => s.w).FirstOrDefault();
+            bool isSmallStatic =
+                thumb is null
+                && doc.size > 0 && doc.size <= 256 * 1024
+                && (string.Equals(doc.mime_type, "image/webp", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(doc.mime_type, "image/png", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(doc.mime_type, "image/jpeg", StringComparison.OrdinalIgnoreCase));
+
+            if (thumb is null && !isSmallStatic)
+                return null;
+
+            Directory.CreateDirectory(photoCacheDir);
+            long written;
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+            {
+                if (thumb is not null)
+                    await client.DownloadFileAsync(doc, fs, thumb).ConfigureAwait(false);
+                else
+                    await client.DownloadFileAsync(doc, fs).ConfigureAwait(false);
+                written = fs.Length;
+            }
+
+            if (written == 0)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                return null;
+            }
+
+            return FinalizeTempFile(tmpPath, diskPath);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            return null;
+        }
+        finally
+        {
+            photoSemaphore.Release();
+        }
+    }
+
+    static PickerMediaItem ToPickerMediaItem(Document doc, bool isGif)
+    {
+        DocumentAttribute[] attrs = doc.attributes ?? Array.Empty<DocumentAttribute>();
+        string altLabel = "";
+        var st = attrs.OfType<DocumentAttributeSticker>().FirstOrDefault();
+        if (st is not null && !string.IsNullOrWhiteSpace(st.alt))
+            altLabel = FormatReactionLabel(st.alt);
+        if (altLabel == "*")
+            altLabel = "";
+
+        bool isAnimatedSticker = !isGif
+            && (string.Equals(doc.mime_type, "application/x-tgsticker", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(doc.mime_type, "video/webm", StringComparison.OrdinalIgnoreCase));
+
+        return new PickerMediaItem
+        {
+            DocumentId = doc.id,
+            AltLabel = altLabel,
+            IsGif = isGif,
+            IsAnimatedSticker = isAnimatedSticker,
+        };
+    }
+
+    public async Task<List<StickerPackInfo>> GetInstalledStickerPacksAsync(CancellationToken ct = default)
+    {
+        var packs = new List<StickerPackInfo>
+        {
+            new() { Id = 0, Title = Loc.T("Недавние", "Recent"), IsRecent = true },
+        };
+
+        if (State != LoginState.Connected || client is null)
+            return packs;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_AllStickers? res = await client.Messages_GetAllStickers(0).ConfigureAwait(false);
+            if (res is { sets: not null } all)
+            {
+                foreach (StickerSet s in all.sets)
+                {
+                    if (packs.Count >= 25)
+                        break;
+                    if (s.flags.HasFlag(StickerSet.Flags.masks) || s.flags.HasFlag(StickerSet.Flags.emojis))
+                        continue;
+                    packs.Add(new StickerPackInfo
+                    {
+                        Id = s.id,
+                        AccessHash = s.access_hash,
+                        Title = TextSanitizer.CleanName(s.title, fallback: "Pack"),
+                        Count = s.count,
+                        IsRecent = false,
+                    });
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+
+        return packs;
+    }
+
+    public async Task<List<PickerMediaItem>> GetRecentStickersAsync(CancellationToken ct = default)
+    {
+        var items = new List<PickerMediaItem>();
+        if (State != LoginState.Connected || client is null)
+            return items;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_RecentStickers? res = await client.Messages_GetRecentStickers(0, false).ConfigureAwait(false);
+            if (res is { stickers: not null } recent)
+            {
+                for (int i = 0; i < recent.stickers.Length && items.Count < 40; i++)
+                {
+                    if (recent.stickers[i] is Document doc)
+                    {
+                        pickerDocumentsById[doc.id] = doc;
+                        items.Add(ToPickerMediaItem(doc, isGif: false));
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+
+        return items;
+    }
+
+    public async Task<List<PickerMediaItem>> GetStickerPackItemsAsync(long setId, long accessHash, CancellationToken ct = default)
+    {
+        var items = new List<PickerMediaItem>();
+        if (State != LoginState.Connected || client is null || setId == 0)
+            return items;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_StickerSet? res = await client.Messages_GetStickerSet(
+                new InputStickerSetID { id = setId, access_hash = accessHash }, 0).ConfigureAwait(false);
+            if (res is { documents: not null } set)
+            {
+                for (int i = 0; i < set.documents.Length && items.Count < 60; i++)
+                {
+                    if (set.documents[i] is Document doc)
+                    {
+                        pickerDocumentsById[doc.id] = doc;
+                        items.Add(ToPickerMediaItem(doc, isGif: false));
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+
+        return items;
+    }
+
+    public async Task<List<PickerMediaItem>> GetSavedGifsAsync(CancellationToken ct = default)
+    {
+        var items = new List<PickerMediaItem>();
+        if (State != LoginState.Connected || client is null)
+            return items;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_SavedGifs? res = await client.Messages_GetSavedGifs(0).ConfigureAwait(false);
+            if (res is { gifs: not null } saved)
+            {
+                for (int i = 0; i < saved.gifs.Length && items.Count < 40; i++)
+                {
+                    if (saved.gifs[i] is Document doc)
+                    {
+                        pickerDocumentsById[doc.id] = doc;
+                        items.Add(ToPickerMediaItem(doc, isGif: true));
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+
+        return items;
+    }
+
+    public async Task<MessageItem?> SendDocumentMediaAsync(long chatId, long docId, int replyToMsgId = 0, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+        {
+            LastError = Loc.T("Нет активного подключения к Telegram.", "No active Telegram connection.");
+            return null;
+        }
+
+        if (!CanSendMessages(chatId))
+        {
+            LastError = Loc.T("Нет прав отправлять сообщения в этом чате.", "You don't have permission to send messages here.");
+            return null;
+        }
+
+        Document? doc = null;
+        if (!pickerDocumentsById.TryGetValue(docId, out doc))
+            messageDocumentsById.TryGetValue(docId, out doc);
+        if (doc is null)
+        {
+            LastError = Loc.T("Медиафайл недоступен.", "Media file unavailable.");
+            return null;
+        }
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            var media = new InputMediaDocument
+            {
+                id = new InputDocument
+                {
+                    id = doc.id,
+                    access_hash = doc.access_hash,
+                    file_reference = doc.file_reference,
+                },
+            };
+            Message sent = await client.SendMessageAsync(peer, "", media: media, reply_to_msg_id: replyToMsgId).ConfigureAwait(false);
+            LastError = "";
+            return MapMessage(sent, null, chatId);
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return null;
         }
     }
 
@@ -2320,7 +2606,7 @@ sealed class TelegramService : IDisposable
             Sender = sender,
             SenderInitials = TextSanitizer.BuildInitials(sender),
             SenderAccentHex = AvatarColorFor(senderId),
-            Text = TextSanitizer.Clean(m.message),
+            Text = TextSanitizer.CleanMessageText(m.message),
             LocalDate = localDate,
             Time = localDate.ToString("HH:mm"),
             IsOutgoing = isOutgoing,
@@ -2902,7 +3188,7 @@ sealed class TelegramService : IDisposable
     static string BuildPreviewText(Message m)
     {
         if (!string.IsNullOrWhiteSpace(m.message))
-            return m.message;
+            return TextSanitizer.CleanMessageText(m.message);
 
         return DescribeMediaShort(m.media);
     }
@@ -3030,7 +3316,7 @@ sealed class TelegramService : IDisposable
                 Sender = Loc.T("Вы", "You"),
                 SenderInitials = Loc.T("В", "Y"),
                 SenderAccentHex = AvatarColorFor(client.User?.id ?? 0),
-                Text = TextSanitizer.Clean(sent.message),
+                Text = TextSanitizer.CleanMessageText(sent.message),
                 LocalDate = localDate,
                 Time = localDate.ToString("HH:mm"),
                 IsOutgoing = true,

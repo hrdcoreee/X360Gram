@@ -275,6 +275,8 @@ sealed partial class MainView : UserControl
     int lastLeftStickDirX;
     long nextLeftStickRepeatMs;
     long nextVoiceSeekMs;
+    bool leftTriggerPressed;
+    bool rightTriggerPressed;
 
     public MainView(double seconds)
     {
@@ -329,6 +331,7 @@ sealed partial class MainView : UserControl
 
         chatTileTemplate = new ChatTileTemplate(GetCachedAvatarBrush, ParseBrush);
         InitializeLayout();
+        mediaPickerOverlay.Configure(service, DecodeBitmapFromFileAsync);
 
         chatListGrid.TileTemplate = chatTileTemplate;
         chatListGrid.TileKey = item => ((ChatItem)item).IdKey;
@@ -393,6 +396,7 @@ sealed partial class MainView : UserControl
         {
             attachedTopLevel.AddHandler(GamePad.ButtonDownEvent, OnGamePadButtonDown, handledEventsToo: false);
             attachedTopLevel.AddHandler(GamePad.ThumbStickMovedEvent, OnThumbStickMoved, handledEventsToo: false);
+            attachedTopLevel.AddHandler(GamePad.TriggerMovedEvent, OnTriggerMoved, handledEventsToo: false);
         }
         RestoreFocus();
     }
@@ -409,12 +413,14 @@ sealed partial class MainView : UserControl
         toastTimer.Stop();
         typingTimer.Stop();
         StopVoicePlayback();
+        mediaPickerOverlay.Close();
         mediaPlayerOverlay.Close();
 
         if (attachedTopLevel is not null)
         {
             attachedTopLevel.RemoveHandler(GamePad.ButtonDownEvent, OnGamePadButtonDown);
             attachedTopLevel.RemoveHandler(GamePad.ThumbStickMovedEvent, OnThumbStickMoved);
+            attachedTopLevel.RemoveHandler(GamePad.TriggerMovedEvent, OnTriggerMoved);
             attachedTopLevel = null;
         }
     }
@@ -435,7 +441,7 @@ sealed partial class MainView : UserControl
 
     void RestoreFocus()
     {
-        if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !photoViewer.IsOpen && !mediaPlayerOverlay.IsOpen && !focusOnMessages)
+        if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !photoViewer.IsOpen && !mediaPlayerOverlay.IsOpen && !focusOnMessages)
             FocusHelper.Focus(chatListGrid);
         else
             FocusHelper.Focus(this);
@@ -459,6 +465,12 @@ sealed partial class MainView : UserControl
         if (proxyOverlay.IsVisible || actionOverlay.IsVisible || profileOverlay.IsVisible)
         {
             footerLegend.Text = Loc.T("A Выбрать   B Закрыть", "A Select   B Close");
+            return;
+        }
+
+        if (mediaPickerOverlay.IsOpen)
+        {
+            footerLegend.Text = Loc.T("LB RB Вкладка   B Закрыть", "LB RB Tab   B Close");
             return;
         }
 
@@ -1287,6 +1299,7 @@ sealed partial class MainView : UserControl
         reconnectCts?.Cancel();
         globalSearchCts?.Cancel();
         connectionWatchTimer.Stop();
+        mediaPickerOverlay.Close();
         mediaPlayerOverlay.Close();
         ClosePhotoViewer();
         ResetPhotoState();
@@ -3393,6 +3406,12 @@ sealed partial class MainView : UserControl
             {
                 CloseActionModal();
                 OpenComposer(replyTo: msg);
+                return Task.CompletedTask;
+            }));
+            actionEntries.Add(new MenuRowEntry(Loc.T("Ответить стикером / GIF / эмодзи", "Reply with sticker / GIF / emoji"), false, () =>
+            {
+                CloseActionModal();
+                OpenMediaPicker(replyTo: msg);
                 return Task.CompletedTask;
             }));
         }
@@ -6597,7 +6616,7 @@ sealed partial class MainView : UserControl
         keyboard.Open(title, initialValue, onResult, RestoreFocus);
     }
 
-    void OpenComposer(MessageItem? replyTo)
+    void OpenComposer(MessageItem? replyTo, string initialText = "")
     {
         if (!activeChatCanSend || service.State != LoginState.Connected || activeChatId == 0)
             return;
@@ -6614,7 +6633,7 @@ sealed partial class MainView : UserControl
             _ = PromptTextAsync(
                 cTitle,
                 cDesc,
-                "",
+                initialText,
                 text =>
                 {
                     if (!string.IsNullOrWhiteSpace(text))
@@ -6637,12 +6656,145 @@ sealed partial class MainView : UserControl
         _ = PromptTextAsync(
             title,
             desc,
-            "",
+            initialText,
             text =>
             {
                 if (!string.IsNullOrWhiteSpace(text))
                     _ = SendMessageAndRefreshAsync(chat, text, replyTo);
             });
+    }
+
+    void OpenMediaPicker(MessageItem? replyTo)
+    {
+        if (!activeChatCanSend || service.State != LoginState.Connected || activeChatId == 0)
+            return;
+
+        TrimMemoryBeforeMediaPlayback();
+
+        string contextTitle;
+        if (replyTo is not null)
+            contextTitle = Loc.T($"Ответ: {replyTo.Sender}", $"Reply: {replyTo.Sender}");
+        else if (IsInCommentThread && activeCommentThread is { } thread)
+            contextTitle = Loc.T($"Коммент.: {thread.ChannelChat.Title}", $"Comment: {thread.ChannelChat.Title}");
+        else
+            contextTitle = chatHeaderTitle.Text ?? "";
+
+        mediaPickerOverlay.Open(
+            contextTitle,
+            sendEmoji: text =>
+            {
+                if (IsInCommentThread && activeCommentThread is { DiscussionChatId: > 0, DiscussionRootMsgId: > 0 } cThread)
+                {
+                    _ = SendCommentAndRefreshAsync(cThread, text, replyTo);
+                    return;
+                }
+                ChatItem? targetChat = chats.FirstOrDefault(c => c.Id == activeChatId);
+                if (targetChat is not null && targetChat.CanSendMessages)
+                    _ = SendMessageAndRefreshAsync(targetChat, text, replyTo);
+            },
+            sendDocument: docId => _ = SendMediaAndRefreshAsync(docId, replyTo),
+            composeWithText: draft => OpenComposer(replyTo, initialText: draft),
+            closed: () =>
+            {
+                UpdateFooterLegend();
+                RestoreFocus();
+            });
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    async Task SendMediaAndRefreshAsync(long docId, MessageItem? replyTo)
+    {
+        if (IsInCommentThread && activeCommentThread is { DiscussionChatId: > 0, DiscussionRootMsgId: > 0 } thread)
+        {
+            statusText.Text = Loc.T("Отправка...", "Sending...");
+            int replyId = replyTo is not null ? (int)replyTo.Id : thread.DiscussionRootMsgId;
+            MessageItem? sentComment = await service.SendDocumentMediaAsync(thread.DiscussionChatId, docId, replyId);
+            if (sentComment is not null)
+            {
+                if (replyTo is not null)
+                {
+                    sentComment.ReplySender = replyTo.Sender;
+                    sentComment.ReplySnippet = !string.IsNullOrWhiteSpace(replyTo.Text) ? replyTo.Text.Replace('\n', ' ') : replyTo.MediaBadge;
+                }
+                else
+                {
+                    sentComment.ReplyToMsgId = 0;
+                }
+
+                thread.PostMessage.RepliesCount++;
+                thread.TotalCount++;
+
+                if (ReferenceEquals(activeCommentThread, thread))
+                {
+                    baseChatSubtitle = FormatCommentsHeaderSubtitle(thread.ChannelChat.Title, thread.TotalCount);
+                    chatHeaderSubtitle.Text = baseChatSubtitle;
+                    if (!loadedMessages.Any(m => m.Id == sentComment.Id))
+                    {
+                        loadedMessages.Add(sentComment);
+                        selectedMessageIndex = loadedMessages.Count - 1;
+                        if (loadedMessages.Count == 1)
+                            RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
+                        else
+                            AppendSingleMessage(sentComment, scrollToBottom: true);
+                    }
+                }
+                UpdateStatusBadge();
+                UpdateFooterLegend();
+            }
+            else
+            {
+                string err = string.IsNullOrWhiteSpace(service.LastError)
+                    ? Loc.T("Не удалось отправить медиа", "Failed to send media")
+                    : service.LastError;
+                statusText.Text = err;
+                ShowToast(Loc.T("Ошибка", "Error"), err);
+            }
+            return;
+        }
+
+        ChatItem? chat = chats.FirstOrDefault(c => c.Id == activeChatId);
+        if (chat is null || !chat.CanSendMessages)
+            return;
+
+        statusText.Text = Loc.T("Отправка...", "Sending...");
+        int msgReplyId = replyTo is not null ? (int)replyTo.Id : 0;
+        MessageItem? sent = await service.SendDocumentMediaAsync(chat.Id, docId, msgReplyId);
+        if (sent is not null)
+        {
+            if (replyTo is not null)
+            {
+                sent.ReplySender = replyTo.Sender;
+                sent.ReplySnippet = !string.IsNullOrWhiteSpace(replyTo.Text) ? replyTo.Text.Replace('\n', ' ') : replyTo.MediaBadge;
+            }
+
+            if (activeChatId == chat.Id && !hasNewerHistory && !loadedMessages.Any(m => m.Id == sent.Id))
+            {
+                loadedMessages.Add(sent);
+                selectedMessageIndex = loadedMessages.Count - 1;
+                AppendSingleMessage(sent, scrollToBottom: true);
+                SyncActiveChatToCache(persistToDisk: true);
+            }
+
+            chat.LastMessage = !string.IsNullOrWhiteSpace(sent.MediaBadge) ? sent.MediaBadge : Loc.T("Стикер", "Sticker");
+            chat.Time = sent.Time;
+            chat.LastMessageId = sent.Id;
+            chat.LastMessageIsOutgoing = !chat.IsChannel;
+            if (sent.IsRead && sent.Id > chat.ReadOutboxMaxId)
+                chat.ReadOutboxMaxId = (int)sent.Id;
+            chatTileTemplate.UpdateChatRow(chat);
+            MoveChatToTopOfSection(chat);
+            UpdateStatusBadge();
+            UpdateFooterLegend();
+        }
+        else
+        {
+            string err = string.IsNullOrWhiteSpace(service.LastError)
+                ? Loc.T("Не удалось отправить медиа", "Failed to send media")
+                : service.LastError;
+            statusText.Text = err;
+            ShowToast(Loc.T("Ошибка", "Error"), err);
+        }
     }
 
     async Task SendMessageAndRefreshAsync(ChatItem chat, string text, MessageItem? replyTo)
@@ -6666,7 +6818,7 @@ sealed partial class MainView : UserControl
                 SyncActiveChatToCache(persistToDisk: true);
             }
 
-            chat.LastMessage = text.Replace('\n', ' ');
+            chat.LastMessage = TextSanitizer.CleanMessageText(text).Replace('\n', ' ');
             chat.Time = sent.Time;
             chat.LastMessageId = sent.Id;
             chat.LastMessageIsOutgoing = !chat.IsChannel;
@@ -6724,6 +6876,12 @@ sealed partial class MainView : UserControl
         if (keyboard.IsOpen)
         {
             keyboard.HandleButton(dir);
+            return;
+        }
+
+        if (mediaPickerOverlay.IsOpen)
+        {
+            mediaPickerOverlay.HandleButton(dir);
             return;
         }
 
@@ -6885,7 +7043,11 @@ sealed partial class MainView : UserControl
             {
                 double mag = Math.Abs(e.YPosition);
                 double delta = -Math.Sign(e.YPosition) * (0.25 * mag + 0.75 * mag * mag) * 44.0;
-                if (actionOverlay.IsVisible)
+                if (mediaPickerOverlay.IsOpen)
+                {
+                    mediaPickerOverlay.SmoothScrollBy(delta);
+                }
+                else if (actionOverlay.IsVisible)
                 {
                     actionModalScroll.SmoothScrollBy(delta);
                 }
@@ -6914,7 +7076,7 @@ sealed partial class MainView : UserControl
 
         if (e.Side == GamePadSide.Left)
         {
-            if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !focusOnMessages)
+            if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !focusOnMessages)
                 return;
 
             int dirY = Math.Abs(e.YPosition) >= Math.Abs(e.XPosition) && Math.Abs(e.YPosition) > 0.15
@@ -6950,6 +7112,52 @@ sealed partial class MainView : UserControl
             else if (dirX > 0) NavigateDirection(GamePadButton.DPadRight);
             else if (dirX < 0) NavigateDirection(GamePadButton.DPadLeft);
 
+            e.Handled = true;
+        }
+    }
+
+    void OnTriggerMoved(object? sender, GamePadTriggerMovedEventArgs e)
+    {
+        bool pressed = e.Position >= 0.55;
+        bool released = e.Position < 0.25;
+
+        bool wasPressed = e.Side == GamePadSide.Left ? leftTriggerPressed : rightTriggerPressed;
+        if (released)
+        {
+            if (e.Side == GamePadSide.Left)
+                leftTriggerPressed = false;
+            else
+                rightTriggerPressed = false;
+            return;
+        }
+
+        if (!pressed || wasPressed)
+            return;
+
+        if (e.Side == GamePadSide.Left)
+            leftTriggerPressed = true;
+        else
+            rightTriggerPressed = true;
+
+        if (mediaPickerOverlay.IsOpen)
+        {
+            if (mediaPickerOverlay.HandleTrigger(e.Side))
+                e.Handled = true;
+            return;
+        }
+
+        if (e.Side == GamePadSide.Right
+            && currentScreen == ScreenMode.Chats
+            && !keyboard.IsOpen
+            && !proxyOverlay.IsVisible
+            && !actionOverlay.IsVisible
+            && !profileOverlay.IsVisible
+            && !photoViewer.IsOpen
+            && !mediaPlayerOverlay.IsOpen
+            && activeChatCanSend
+            && activeChatId != 0)
+        {
+            OpenMediaPicker(replyTo: null);
             e.Handled = true;
         }
     }
@@ -7008,6 +7216,13 @@ sealed partial class MainView : UserControl
         if (keyboard.IsOpen)
         {
             if (keyboard.HandleButton(e.Button))
+                e.Handled = true;
+            return;
+        }
+
+        if (mediaPickerOverlay.IsOpen)
+        {
+            if (mediaPickerOverlay.HandleButton(e.Button))
                 e.Handled = true;
             return;
         }
