@@ -6493,18 +6493,19 @@ sealed partial class MainView : UserControl
 
             if (Math.Abs(e.YPosition) > 0.05)
             {
-                double delta = -e.YPosition * 28.0;
+                double mag = Math.Abs(e.YPosition);
+                double delta = -Math.Sign(e.YPosition) * (0.25 * mag + 0.75 * mag * mag) * 44.0;
                 if (actionOverlay.IsVisible)
                 {
-                    actionModalScroll.ScrollBy(delta);
+                    actionModalScroll.SmoothScrollBy(delta);
                 }
                 else if (currentScreen == ScreenMode.Settings)
                 {
-                    settingsScroll.ScrollBy(delta);
+                    settingsScroll.SmoothScrollBy(delta);
                 }
                 else
                 {
-                    messagesScroll.ScrollBy(delta);
+                    messagesScroll.SmoothScrollBy(delta);
                     if (loadedMessages.Count > 0 && pendingMediaLoads.Count > 0)
                     {
                         double ratio = Math.Clamp(messagesScroll.Offset / Math.Max(1.0, messagesScroll.MaxOffset), 0, 1);

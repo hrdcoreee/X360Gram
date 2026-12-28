@@ -2,6 +2,7 @@ using System;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Threading;
 
 namespace X360Gram;
 
@@ -11,10 +12,13 @@ sealed class VerticalScrollBox : Panel
     static readonly IBrush TrackBrush = new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF));
 
     readonly ScrollbarOverlay scrollbar;
+    readonly DispatcherTimer smoothTimer;
     Control? content;
     Control? pendingVisibleTarget;
     double pendingPadding = 8;
     double offset;
+    double targetOffset;
+    bool hasSmoothTarget;
     bool stickToBottom;
     bool preserveBottomDistance;
     double savedBottomDistance;
@@ -29,6 +33,43 @@ sealed class VerticalScrollBox : Panel
         ClipToBounds = true;
         scrollbar = new ScrollbarOverlay(this);
         Children.Add(scrollbar);
+
+        smoothTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+        smoothTimer.Tick += OnSmoothTick;
+        DetachedFromVisualTree += (_, _) => CancelSmoothScroll();
+    }
+
+    void CancelSmoothScroll()
+    {
+        hasSmoothTarget = false;
+        smoothTimer.Stop();
+    }
+
+    void OnSmoothTick(object? sender, EventArgs e)
+    {
+        if (!hasSmoothTarget)
+        {
+            smoothTimer.Stop();
+            return;
+        }
+
+        double max = MaxOffset;
+        targetOffset = Math.Clamp(targetOffset, 0, max);
+        double diff = targetOffset - offset;
+        if (Math.Abs(diff) < 0.5)
+        {
+            offset = targetOffset;
+            hasSmoothTarget = false;
+            smoothTimer.Stop();
+        }
+        else
+        {
+            offset += diff * 0.32;
+        }
+
+        stickToBottom = max > 0 && offset >= max - 2;
+        InvalidateArrange();
+        scrollbar.InvalidateVisual();
     }
 
     public Control? Content
@@ -55,6 +96,7 @@ sealed class VerticalScrollBox : Panel
 
     public void ScrollToTop()
     {
+        CancelSmoothScroll();
         stickToBottom = false;
         pendingVisibleTarget = null;
         offset = 0;
@@ -64,6 +106,7 @@ sealed class VerticalScrollBox : Panel
 
     public void ScrollToBottom()
     {
+        CancelSmoothScroll();
         stickToBottom = true;
         preserveBottomDistance = false;
         pendingVisibleTarget = null;
@@ -75,6 +118,7 @@ sealed class VerticalScrollBox : Panel
 
     public void PreserveScrollAfterPrepend()
     {
+        CancelSmoothScroll();
         stickToBottom = false;
         pendingVisibleTarget = null;
         savedBottomDistance = Math.Max(0, ContentHeight - offset);
@@ -89,6 +133,7 @@ sealed class VerticalScrollBox : Panel
         if (Math.Abs(deltaY) < 0.01)
             return;
 
+        CancelSmoothScroll();
         pendingVisibleTarget = null;
         double max = MaxOffset;
         double next = Math.Clamp(offset + deltaY, 0, max);
@@ -102,8 +147,32 @@ sealed class VerticalScrollBox : Panel
         }
     }
 
+    public void SmoothScrollBy(double deltaY)
+    {
+        if (Math.Abs(deltaY) < 0.01)
+            return;
+
+        double max = MaxOffset;
+        if (max <= 0.5)
+            return;
+
+        pendingVisibleTarget = null;
+        double baseTarget = hasSmoothTarget ? targetOffset : offset;
+        double next = Math.Clamp(baseTarget + deltaY, 0, max);
+        targetOffset = next;
+        stickToBottom = next >= max - 2;
+
+        if (Math.Abs(targetOffset - offset) >= 0.5)
+        {
+            hasSmoothTarget = true;
+            if (!smoothTimer.IsEnabled)
+                smoothTimer.Start();
+        }
+    }
+
     public void EnsureChildVisible(Control target, double padding = 8)
     {
+        CancelSmoothScroll();
         stickToBottom = false;
         pendingVisibleTarget = target;
         pendingPadding = padding;
