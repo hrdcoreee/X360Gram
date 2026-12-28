@@ -540,6 +540,14 @@ sealed partial class MainView : UserControl
             return;
         }
 
+        if (isMultiSelectMode && focusOnMessages)
+        {
+            footerLegend.Text = Loc.T(
+                $"A Выбрать/снять   START/Y Действия ({selectedMessageIds.Count})   B Отмена",
+                $"A Toggle   START/Y Actions ({selectedMessageIds.Count})   B Cancel");
+            return;
+        }
+
         string aAction = activeChatCanSend ? Loc.T("Ответить", "Reply") : "";
         bool showStartComments = false;
         bool hasJumpableReply = false;
@@ -1329,6 +1337,8 @@ sealed partial class MainView : UserControl
         service.ClearDiskCache();
         DisposeAllPhotoBitmaps();
         ClearChatHistoryCache();
+        isMultiSelectMode = false;
+        selectedMessageIds.Clear();
         revealedSpoilerMsgIds.Clear();
         RenderSettingsScreen();
         return Task.CompletedTask;
@@ -1350,6 +1360,8 @@ sealed partial class MainView : UserControl
         DisposeAllPhotoBitmaps();
         ResetAvatarBitmaps();
         ClearChatHistoryCache();
+        isMultiSelectMode = false;
+        selectedMessageIds.Clear();
         revealedSpoilerMsgIds.Clear();
         folderChatCache.Clear();
         folderSelectedChatIds.Clear();
@@ -3746,6 +3758,13 @@ sealed partial class MainView : UserControl
             }));
         }
 
+        actionEntries.Add(new MenuRowEntry(Loc.T("Выбрать несколько", "Select messages"), false, () =>
+        {
+            CloseActionModal();
+            EnterMultiSelectMode(msg);
+            return Task.CompletedTask;
+        }));
+
         actionEntries.Add(new MenuRowEntry(Loc.T("В Избранное", "Save to Saved Messages"), false, async () =>
         {
             CloseActionModal();
@@ -4395,6 +4414,147 @@ sealed partial class MainView : UserControl
         SetFocusOnMessages(true);
     }
 
+    bool isMultiSelectMode;
+    readonly HashSet<long> selectedMessageIds = new();
+
+    void EnterMultiSelectMode(MessageItem initialMsg)
+    {
+        isMultiSelectMode = true;
+        selectedMessageIds.Clear();
+        selectedMessageIds.Add(initialMsg.Id);
+        RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+        UpdateFooterLegend();
+    }
+
+    void ExitMultiSelectMode()
+    {
+        if (!isMultiSelectMode)
+            return;
+        isMultiSelectMode = false;
+        selectedMessageIds.Clear();
+        RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+        UpdateFooterLegend();
+    }
+
+    void OpenMultiSelectActionsModal()
+    {
+        int count = selectedMessageIds.Count;
+        if (count == 0)
+        {
+            ExitMultiSelectMode();
+            return;
+        }
+
+        int[] ids = selectedMessageIds.Select(id => (int)id).OrderBy(id => id).ToArray();
+        int[] deletableIds = loadedMessages
+            .Where(m => selectedMessageIds.Contains(m.Id) && m.IsOutgoing)
+            .Select(m => (int)m.Id)
+            .ToArray();
+
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = Loc.T($"Выбрано сообщений: {count}", $"Selected messages: {count}");
+        actionModalSubtitle.Text = Loc.T("Пакетное действие", "Batch action");
+
+        actionEntries.Add(new MenuRowEntry(
+            Loc.T($"Переслать ({count})...", $"Forward ({count})..."),
+            true,
+            () =>
+            {
+                OpenBatchForwardPicker(ids);
+                return Task.CompletedTask;
+            }));
+
+        actionEntries.Add(new MenuRowEntry(
+            Loc.T($"В Избранное ({count})", $"Save to Saved Messages ({count})"),
+            false,
+            async () =>
+            {
+                CloseActionModal();
+                bool ok = await service.ForwardMessagesAsync(activeChatId, ids, 0);
+                ExitMultiSelectMode();
+                ShowToast(ok ? "X360Gram" : Loc.T("Ошибка", "Error"), ok ? Loc.T($"Сохранено: {count}", $"Saved: {count}") : service.LastError);
+            }));
+
+        if (deletableIds.Length > 0)
+        {
+            actionEntries.Add(new MenuRowEntry(
+                Loc.T($"Удалить свои ({deletableIds.Length})", $"Delete mine ({deletableIds.Length})"),
+                false,
+                async () =>
+                {
+                    CloseActionModal();
+                    bool ok = await service.DeleteMessagesAsync(activeChatId, deletableIds);
+                    if (ok)
+                    {
+                        var delSet = new HashSet<long>(deletableIds.Select(i => (long)i));
+                        loadedMessages.RemoveAll(m => delSet.Contains(m.Id));
+                        if (selectedMessageIndex >= loadedMessages.Count)
+                            selectedMessageIndex = Math.Max(0, loadedMessages.Count - 1);
+                        isMultiSelectMode = false;
+                        selectedMessageIds.Clear();
+                        RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                        SyncActiveChatToCache(persistToDisk: true);
+                        UpdateFooterLegend();
+                        ShowToast("X360Gram", Loc.T($"Удалено: {deletableIds.Length}", $"Deleted: {deletableIds.Length}"));
+                    }
+                    else
+                    {
+                        ShowToast(Loc.T("Ошибка", "Error"), service.LastError);
+                    }
+                },
+                isDanger: true));
+        }
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Выйти из выбора", "Exit selection"), false, () =>
+        {
+            CloseActionModal();
+            ExitMultiSelectMode();
+            return Task.CompletedTask;
+        }));
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    void OpenBatchForwardPicker(int[] ids)
+    {
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = Loc.T($"Переслать ({ids.Length})", $"Forward ({ids.Length})");
+        actionModalSubtitle.Text = Loc.T("Выберите чат", "Choose target chat");
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Избранное", "Saved Messages"), true, async () =>
+        {
+            CloseActionModal();
+            bool ok = await service.ForwardMessagesAsync(activeChatId, ids, 0);
+            ExitMultiSelectMode();
+            ShowToast(ok ? "X360Gram" : Loc.T("Ошибка", "Error"), ok ? Loc.T("Переслано", "Forwarded") : service.LastError);
+        }));
+
+        int maxTargets = Math.Min(allChats.Count, 25);
+        for (int i = 0; i < maxTargets; i++)
+        {
+            ChatItem target = allChats[i];
+            if (!target.CanSendMessages)
+                continue;
+            actionEntries.Add(new MenuRowEntry(target.Title, false, async () =>
+            {
+                CloseActionModal();
+                bool ok = await service.ForwardMessagesAsync(activeChatId, ids, target.Id);
+                ExitMultiSelectMode();
+                ShowToast(ok ? "X360Gram" : Loc.T("Ошибка", "Error"), ok ? Loc.T($"Переслано в {target.Title}", $"Forwarded to {target.Title}") : service.LastError);
+            }));
+        }
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
     bool activeChatNotMember;
 
     async Task JoinChatAndRefreshAsync(ChatItem chat)
@@ -4514,6 +4674,8 @@ sealed partial class MainView : UserControl
         activeChatNotMember = chat.IsNotMember;
         activeChatIsForum = chat.IsForum;
         activeForumTopic = null;
+        isMultiSelectMode = false;
+        selectedMessageIds.Clear();
         composeBar.IsVisible = activeChatCanSend && !activeChatNotMember;
         joinChannelBar.IsVisible = activeChatNotMember && (chat.IsChannel || chat.IsGroup);
         if (joinChannelBar.IsVisible)
@@ -5457,16 +5619,6 @@ sealed partial class MainView : UserControl
         if (msg.InlineButtons is { Count: > 0 } inlineRows)
             content.Children.Add(BuildInlineButtonsPreview(inlineRows));
 
-        if (activeChatIsForum && chats.FirstOrDefault(c => c.Id == activeChatId) is { } forumChat)
-        {
-            actionEntries.Add(new MenuRowEntry(Loc.T("Топики форума", "Forum topics"), false, () =>
-            {
-                CloseActionModal();
-                _ = OpenForumTopicsPickerAsync(forumChat);
-                return Task.CompletedTask;
-            }));
-        }
-
         if (activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
         {
             string btnHint = GetPostCommentsButtonHint(msg);
@@ -5497,7 +5649,7 @@ sealed partial class MainView : UserControl
         {
             MaxWidth = 650,
             Background = isPureSticker ? Brushes.Transparent : (msg.IsOutgoing ? p.BgOutgoing : p.BgIncoming),
-            BorderBrush = Brushes.Transparent,
+            BorderBrush = isMultiSelectMode && selectedMessageIds.Contains(msg.Id) ? p.Accent : Brushes.Transparent,
             BorderThickness = BubbleBorderThickness,
             CornerRadius = radius,
             Padding = isPureSticker ? BubblePaddingSticker : BubblePaddingRegular,
@@ -5505,6 +5657,62 @@ sealed partial class MainView : UserControl
             HorizontalAlignment = msg.IsOutgoing ? HorizontalAlignment.Right : HorizontalAlignment.Left,
             Child = content,
         };
+
+        if (isMultiSelectMode)
+        {
+            bool isChecked = selectedMessageIds.Contains(msg.Id);
+            var badge = new Border
+            {
+                Width = 22,
+                Height = 22,
+                CornerRadius = new CornerRadius(11),
+                Background = isChecked ? p.Accent : p.ReplyBg,
+                BorderBrush = isChecked ? p.Accent : p.TextMuted,
+                BorderThickness = new Thickness(1.5),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = msg.IsOutgoing ? new Thickness(8, 0, 0, 0) : new Thickness(0, 0, 8, 0),
+                Child = new TextBlock
+                {
+                    Text = isChecked ? "\u2713" : "",
+                    FontSize = 13,
+                    FontWeight = FontWeight.Bold,
+                    Foreground = Brushes.White,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            var multiRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = msg.IsOutgoing ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+            };
+            if (msg.IsOutgoing)
+            {
+                multiRow.Children.Add(bubble);
+                multiRow.Children.Add(badge);
+            }
+            else
+            {
+                multiRow.Children.Add(badge);
+                multiRow.Children.Add(bubble);
+            }
+            bubble.HorizontalAlignment = HorizontalAlignment.Left;
+
+            if (replaceAtIndex >= 0 && replaceAtIndex < messageBubbleBorders.Count)
+            {
+                messageBubbleBorders[replaceAtIndex] = bubble;
+                messageBubbleIsSticker[replaceAtIndex] = isPureSticker;
+                if (replaceAtIndex < messageReplyBorders.Count)
+                    messageReplyBorders[replaceAtIndex] = jumpableReplyBorder;
+            }
+            else
+            {
+                messageBubbleBorders.Add(bubble);
+                messageReplyBorders.Add(jumpableReplyBorder);
+                messageBubbleIsSticker.Add(isPureSticker);
+            }
+            return multiRow;
+        }
 
         if (replaceAtIndex >= 0 && replaceAtIndex < messageBubbleBorders.Count)
         {
@@ -8926,13 +9134,28 @@ sealed partial class MainView : UserControl
             case GamePadButton.A:
                 if (focusOnMessages)
                 {
-                    ActivateSelectedMessage();
+                    if (isMultiSelectMode && selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count)
+                    {
+                        MessageItem m = loadedMessages[selectedMessageIndex];
+                        if (!selectedMessageIds.Add(m.Id))
+                            selectedMessageIds.Remove(m.Id);
+                        UpdateSingleMessageView(selectedMessageIndex);
+                        UpdateFooterLegend();
+                    }
+                    else
+                    {
+                        ActivateSelectedMessage();
+                    }
                     e.Handled = true;
                 }
                 break;
 
             case GamePadButton.Start:
-                if (activeChatNotMember && activeChatId != 0)
+                if (focusOnMessages && isMultiSelectMode)
+                {
+                    OpenMultiSelectActionsModal();
+                }
+                else if (activeChatNotMember && activeChatId != 0)
                 {
                     ChatItem? target = chats.FirstOrDefault(c => c.Id == activeChatId);
                     if (target is not null)
@@ -8954,7 +9177,11 @@ sealed partial class MainView : UserControl
             case GamePadButton.B:
                 if (focusOnMessages)
                 {
-                    if (focusOnReplyQuote)
+                    if (isMultiSelectMode)
+                    {
+                        ExitMultiSelectMode();
+                    }
+                    else if (focusOnReplyQuote)
                     {
                         focusOnReplyQuote = false;
                         HighlightSelectedMessage();
@@ -8996,7 +9223,12 @@ sealed partial class MainView : UserControl
 
             case GamePadButton.Y:
                 if (focusOnMessages)
-                    OpenMessageActionMenu();
+                {
+                    if (isMultiSelectMode)
+                        OpenMultiSelectActionsModal();
+                    else
+                        OpenMessageActionMenu();
+                }
                 else
                     OpenChatActionMenu();
                 e.Handled = true;

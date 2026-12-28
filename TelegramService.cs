@@ -4720,6 +4720,55 @@ sealed class TelegramService : IDisposable
         }
     }
 
+    public async Task<bool> ForwardMessagesAsync(long fromChatId, int[] messageIds, long toChatId)
+    {
+        if (State != LoginState.Connected || client is null || messageIds.Length == 0 || !peersById.TryGetValue(fromChatId, out InputPeer? fromPeer))
+            return false;
+
+        InputPeer? toPeer = toChatId == 0
+            ? InputPeer.Self
+            : peersById.TryGetValue(toChatId, out InputPeer? target) ? target : null;
+        if (toPeer is null)
+            return false;
+
+        try
+        {
+            long[] randomIds = new long[messageIds.Length];
+            for (int i = 0; i < randomIds.Length; i++)
+                randomIds[i] = Helpers.RandomLong();
+            await client.Messages_ForwardMessages(fromPeer, messageIds, randomIds, toPeer).ConfigureAwait(false);
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public async Task<bool> DeleteMessagesAsync(long chatId, int[] messageIds)
+    {
+        if (State != LoginState.Connected || client is null || messageIds.Length == 0)
+            return false;
+
+        try
+        {
+            if (chatsById.TryGetValue(chatId, out ChatBase? cb) && cb is Channel ch)
+                await client.Channels_DeleteMessages(new InputChannel(ch.id, ch.access_hash), messageIds).ConfigureAwait(false);
+            else
+                await client.Messages_DeleteMessages(messageIds, revoke: true).ConfigureAwait(false);
+
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
     public async Task<bool> ForwardMessageAsync(long fromChatId, int messageId, long toChatId)
     {
         if (State != LoginState.Connected || client is null || !peersById.TryGetValue(fromChatId, out InputPeer? fromPeer))
