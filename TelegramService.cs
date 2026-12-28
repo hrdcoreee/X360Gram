@@ -1458,6 +1458,7 @@ sealed class TelegramService : IDisposable
                     ParticipantsCount = participantsCount,
                     CanSendMessages = ComputeCanSendMessages(info),
                     IsNotMember = ComputeIsNotMember(info),
+                    IsForum = info is Channel fch0 && fch0.flags.HasFlag(Channel.Flags.forum),
                 });
             }
 
@@ -2904,6 +2905,7 @@ sealed class TelegramService : IDisposable
                 ParticipantsCount = members,
                 CanSendMessages = ComputeCanSendMessages(info),
                 IsNotMember = ComputeIsNotMember(info),
+                IsForum = info is Channel fch1 && fch1.flags.HasFlag(Channel.Flags.forum),
             };
         }
         catch (OperationCanceledException)
@@ -3001,6 +3003,7 @@ sealed class TelegramService : IDisposable
                         ParticipantsCount = members,
                         CanSendMessages = ComputeCanSendMessages(info),
                         IsNotMember = ComputeIsNotMember(info),
+                        IsForum = info is Channel fch2 && fch2.flags.HasFlag(Channel.Flags.forum),
                     });
                 }
             }
@@ -3017,6 +3020,118 @@ sealed class TelegramService : IDisposable
         }
 
         return results;
+    }
+
+    public async Task<List<ForumTopicItem>> GetForumTopicsAsync(long chatId, int limit = 40, CancellationToken ct = default)
+    {
+        var result = new List<ForumTopicItem>();
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return result;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_ForumTopics res = await client.Messages_GetForumTopics(peer, default, 0, 0, limit).ConfigureAwait(false);
+            IngestUsersAndChats(res.users, res.chats);
+
+            var msgById = new Dictionary<int, Message>();
+            if (res.messages is not null)
+            {
+                foreach (MessageBase mb in res.messages)
+                {
+                    if (mb is Message m)
+                        msgById[m.ID] = m;
+                }
+            }
+
+            if (res.topics is not null)
+            {
+                foreach (ForumTopicBase tb in res.topics)
+                {
+                    if (tb is not ForumTopic ft)
+                        continue;
+
+                    string preview = "";
+                    string time = "";
+                    if (msgById.TryGetValue(ft.top_message, out Message? topMsg))
+                    {
+                        preview = TextSanitizer.Clean(BuildPreviewText(topMsg)).Replace('\n', ' ');
+                        if (preview.Length > 48)
+                            preview = preview[..48] + "...";
+                        DateTime localTop = topMsg.date.ToLocalTime();
+                        time = localTop.Date == DateTime.Today ? localTop.ToString("HH:mm") : localTop.ToString("dd.MM");
+                    }
+
+                    result.Add(new ForumTopicItem
+                    {
+                        Id = ft.id,
+                        Title = TextSanitizer.CleanName(ft.title, fallback: $"#{ft.id}"),
+                        UnreadCount = ft.unread_count,
+                        IsPinned = ft.flags.HasFlag(ForumTopic.Flags.pinned),
+                        IsClosed = ft.flags.HasFlag(ForumTopic.Flags.closed),
+                        LastMessage = preview,
+                        Time = time,
+                    });
+                }
+            }
+
+            result.Sort((a, b) =>
+            {
+                if (a.IsPinned != b.IsPinned)
+                    return a.IsPinned ? -1 : 1;
+                return 0;
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+        }
+
+        return result;
+    }
+
+    public async Task<List<MessageItem>> GetTopicMessagesAsync(long chatId, int topicId, int offsetId = 0, int limit = 20, CancellationToken ct = default)
+    {
+        var items = new List<MessageItem>();
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return items;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_MessagesBase res = await client.Messages_GetReplies(peer, topicId, offset_id: offsetId, limit: limit).ConfigureAwait(false);
+            IngestMessagesResult(res);
+
+            var pageLookup = new Dictionary<int, Message>();
+            if (res.Messages is not null)
+            {
+                foreach (MessageBase mb in res.Messages)
+                {
+                    if (mb is Message m)
+                        pageLookup[m.ID] = m;
+                }
+
+                for (int i = res.Messages.Length - 1; i >= 0; i--)
+                {
+                    if (res.Messages[i] is Message m)
+                        items.Add(MapMessage(m, pageLookup, chatId, repliesResolved: true));
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+        }
+
+        return items;
     }
 
     public async Task<List<MessageItem>> GetSharedMediaAsync(long chatId, SharedMediaTab tab, int offsetId = 0, int limit = 25, CancellationToken ct = default)

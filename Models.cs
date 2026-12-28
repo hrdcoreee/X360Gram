@@ -106,6 +106,18 @@ sealed class ChatItem
     public int OnlineCount { get; set; }
     public bool CanSendMessages { get; set; } = true;
     public bool IsNotMember { get; set; }
+    public bool IsForum { get; set; }
+}
+
+sealed class ForumTopicItem
+{
+    public int Id { get; set; }
+    public string Title { get; set; } = "";
+    public int UnreadCount { get; set; }
+    public bool IsPinned { get; set; }
+    public bool IsClosed { get; set; }
+    public string LastMessage { get; set; } = "";
+    public string Time { get; set; } = "";
 }
 
 sealed class StickerPackInfo

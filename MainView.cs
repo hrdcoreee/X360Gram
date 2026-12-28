@@ -1370,6 +1370,8 @@ sealed partial class MainView : UserControl
         activeChatNotMember = false;
         activePinnedMessageId = 0;
         activeCommentThread = null;
+        activeForumTopic = null;
+        activeChatIsForum = false;
         pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
         composeBar.IsVisible = false;
         joinChannelBar.IsVisible = false;
@@ -1850,6 +1852,8 @@ sealed partial class MainView : UserControl
             return;
 
         activeCommentThread = null;
+        activeForumTopic = null;
+        activeChatIsForum = false;
         pinnedBarLabel.Text = Loc.T("Закреплено", "Pinned");
         ++chatOpenRequestSeq;
 
@@ -3387,6 +3391,16 @@ sealed partial class MainView : UserControl
             }));
         }
 
+        if (chat.IsForum)
+        {
+            actionEntries.Add(new MenuRowEntry(Loc.T("Топики форума", "Forum topics"), true, () =>
+            {
+                CloseActionModal();
+                _ = OpenForumTopicsPickerAsync(chat);
+                return Task.CompletedTask;
+            }));
+        }
+
         if (chat.IsNotMember && (chat.IsChannel || chat.IsGroup))
         {
             actionEntries.Add(new MenuRowEntry(
@@ -3579,6 +3593,16 @@ sealed partial class MainView : UserControl
                     _ = JumpToBottomAsync();
                     return Task.CompletedTask;
                 }));
+        }
+
+        if (activeChatIsForum && chats.FirstOrDefault(c => c.Id == activeChatId) is { } forumChat)
+        {
+            actionEntries.Add(new MenuRowEntry(Loc.T("Топики форума", "Forum topics"), false, () =>
+            {
+                CloseActionModal();
+                _ = OpenForumTopicsPickerAsync(forumChat);
+                return Task.CompletedTask;
+            }));
         }
 
         if (activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
@@ -4141,7 +4165,7 @@ sealed partial class MainView : UserControl
 
     void SyncActiveChatToCache(bool persistToDisk = false)
     {
-        if (IsInCommentThread || hasNewerHistory || activeChatId == 0 || loadedMessages.Count == 0)
+        if (IsInCommentThread || activeForumTopic is not null || hasNewerHistory || activeChatId == 0 || loadedMessages.Count == 0)
             return;
 
         string pinnedText = pinnedBar.IsVisible ? pinnedBarText.Text ?? "" : "";
@@ -4258,6 +4282,118 @@ sealed partial class MainView : UserControl
     }
 
     // ==================== MESSAGES & MEDIA ====================
+
+    ForumTopicItem? activeForumTopic;
+    bool activeChatIsForum;
+
+    async Task OpenForumTopicsPickerAsync(ChatItem chat)
+    {
+        ShowToast(Loc.T("Форум", "Forum"), Loc.T("Загрузка топиков...", "Loading topics..."));
+        List<ForumTopicItem> topics = await service.GetForumTopicsAsync(chat.Id);
+
+        actionEntries.Clear();
+        selectedActionIndex = 0;
+        actionModalTitle.Text = chat.Title;
+        actionModalSubtitle.Text = Loc.T($"Топики форума ({topics.Count})", $"Forum topics ({topics.Count})");
+
+        actionEntries.Add(new MenuRowEntry(
+            Loc.T("Все сообщения (общая лента)", "All messages (main feed)"),
+            activeForumTopic is null,
+            async () =>
+            {
+                CloseActionModal();
+                activeForumTopic = null;
+                await OpenSelectedChatAsync(forceRefresh: true);
+                SetFocusOnMessages(true);
+            }));
+
+        for (int i = 0; i < topics.Count; i++)
+        {
+            ForumTopicItem topic = topics[i];
+            string title = (topic.IsPinned ? "\U0001F4CC " : "") + (topic.IsClosed ? "\U0001F512 " : "") + topic.Title;
+            string meta = topic.UnreadCount > 0 ? $"{topic.UnreadCount}" : topic.Time;
+            actionEntries.Add(new MenuRowEntry(title, () => meta, async () =>
+            {
+                CloseActionModal();
+                await OpenForumTopicAsync(chat, topic);
+            }));
+        }
+
+        actionEntries.Add(new MenuRowEntry(Loc.T("Закрыть", "Close"), false, () =>
+        {
+            CloseActionModal();
+            return Task.CompletedTask;
+        }));
+
+        RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+        actionOverlay.IsVisible = true;
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    async Task OpenForumTopicAsync(ChatItem chat, ForumTopicItem topic)
+    {
+        if (activeChatId != chat.Id)
+        {
+            int idx = chats.FindIndex(c => c.Id == chat.Id);
+            if (idx >= 0)
+            {
+                chatListGrid.SelectedIndex = idx;
+                selectedChatIndex = idx;
+            }
+            activeChatId = chat.Id;
+        }
+
+        activeForumTopic = topic;
+        activeChatIsForum = true;
+        activeChatIsGroup = true;
+        activeChatIsChannel = false;
+        activeChatCanSend = chat.CanSendMessages && !topic.IsClosed;
+        composeBar.IsVisible = activeChatCanSend;
+        joinChannelBar.IsVisible = false;
+        baseChatSubtitle = Loc.T($"Форум · {topic.Title}", $"Forum · {topic.Title}");
+        chatHeaderTitle.Text = topic.Title;
+        chatHeaderSubtitle.Text = chat.Title;
+        chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
+        pinnedBar.IsVisible = false;
+
+        int reqSeq = ++chatOpenRequestSeq;
+        loadedMessages.Clear();
+        ClearMessageVisualTree();
+        ResetPhotoState(disposeBitmaps: true);
+        photoLoadCts = new CancellationTokenSource();
+        messagesPanel.Children.Add(loadingOlderBanner);
+        messagesPanel.Children.Add(new TextBlock
+        {
+            Text = Loc.T("Загрузка топика...", "Loading topic..."),
+            FontSize = AppTheme.Fs(15),
+            Foreground = AppTheme.Current.TextMuted,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 24, 0, 0),
+        });
+
+        List<MessageItem> msgs = await service.GetTopicMessagesAsync(chat.Id, topic.Id, 0, HistoryPageSize);
+        if (reqSeq != chatOpenRequestSeq || !ReferenceEquals(activeForumTopic, topic))
+            return;
+
+        loadedMessages.AddRange(msgs);
+        if (msgs.Count > 0)
+        {
+            selectedMessageIndex = msgs.Count - 1;
+            oldestLoadedMessageId = (int)msgs[0].Id;
+            hasMoreHistory = msgs.Count >= HistoryPageSize && oldestLoadedMessageId > 1;
+        }
+        else
+        {
+            selectedMessageIndex = -1;
+            oldestLoadedMessageId = 0;
+            hasMoreHistory = false;
+        }
+
+        hasNewerHistory = false;
+        RebuildMessageViews(preserveScroll: false, scrollToBottom: true);
+        SetFocusOnMessages(true);
+    }
 
     bool activeChatNotMember;
 
@@ -4376,6 +4512,8 @@ sealed partial class MainView : UserControl
         activeChatIsChannel = chat.IsChannel;
         activeChatCanSend = chat.CanSendMessages;
         activeChatNotMember = chat.IsNotMember;
+        activeChatIsForum = chat.IsForum;
+        activeForumTopic = null;
         composeBar.IsVisible = activeChatCanSend && !activeChatNotMember;
         joinChannelBar.IsVisible = activeChatNotMember && (chat.IsChannel || chat.IsGroup);
         if (joinChannelBar.IsVisible)
@@ -4629,12 +4767,15 @@ sealed partial class MainView : UserControl
 
         int fetchOffsetId = oldestLoadedMessageId;
         CommentThreadContext? thread = activeCommentThread;
+        ForumTopicItem? topic = activeForumTopic;
         List<MessageItem> older = thread is not null
             ? await service.GetPostCommentsPageAsync(thread.ChannelId, (int)thread.PostMessage.Id, thread.DiscussionChatId, thread.DiscussionRootMsgId, fetchOffsetId, HistoryPageSize)
-            : await service.GetMessagesAsync(chatId, offsetId: fetchOffsetId, limit: HistoryPageSize);
+            : (topic is not null
+                ? await service.GetTopicMessagesAsync(chatId, topic.Id, fetchOffsetId, HistoryPageSize)
+                : await service.GetMessagesAsync(chatId, offsetId: fetchOffsetId, limit: HistoryPageSize));
 
         loadingOlderBanner.IsVisible = false;
-        if (activeChatId != chatId || !ReferenceEquals(activeCommentThread, thread))
+        if (activeChatId != chatId || !ReferenceEquals(activeCommentThread, thread) || !ReferenceEquals(activeForumTopic, topic))
         {
             isLoadingOlderMessages = false;
             return;
@@ -5315,6 +5456,16 @@ sealed partial class MainView : UserControl
 
         if (msg.InlineButtons is { Count: > 0 } inlineRows)
             content.Children.Add(BuildInlineButtonsPreview(inlineRows));
+
+        if (activeChatIsForum && chats.FirstOrDefault(c => c.Id == activeChatId) is { } forumChat)
+        {
+            actionEntries.Add(new MenuRowEntry(Loc.T("Топики форума", "Forum topics"), false, () =>
+            {
+                CloseActionModal();
+                _ = OpenForumTopicsPickerAsync(forumChat);
+                return Task.CompletedTask;
+            }));
+        }
 
         if (activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
         {
@@ -7976,7 +8127,7 @@ sealed partial class MainView : UserControl
 
         ShowToast(Loc.T("Отправка", "Uploading"), fileName);
         statusText.Text = Loc.T("Отправка...", "Uploading...");
-        int msgReplyId = replyTo is not null ? (int)replyTo.Id : 0;
+        int msgReplyId = replyTo is not null ? (int)replyTo.Id : (activeForumTopic?.Id ?? 0);
         MessageItem? sent = await service.SendLocalFileAsync(chat.Id, filePath, caption, msgReplyId, OnProgress);
         if (sent is not null)
         {
@@ -8072,7 +8223,7 @@ sealed partial class MainView : UserControl
             return;
 
         statusText.Text = Loc.T("Отправка...", "Sending...");
-        int msgReplyId = replyTo is not null ? (int)replyTo.Id : 0;
+        int msgReplyId = replyTo is not null ? (int)replyTo.Id : (activeForumTopic?.Id ?? 0);
         MessageItem? sent = await service.SendDocumentMediaAsync(chat.Id, docId, msgReplyId);
         if (sent is not null)
         {
@@ -8114,7 +8265,7 @@ sealed partial class MainView : UserControl
     async Task SendMessageAndRefreshAsync(ChatItem chat, string text, MessageItem? replyTo)
     {
         statusText.Text = Loc.T("Отправка...", "Sending...");
-        int replyId = replyTo is not null ? (int)replyTo.Id : 0;
+        int replyId = replyTo is not null ? (int)replyTo.Id : (activeForumTopic?.Id ?? 0);
         MessageItem? sent = await service.SendMessageAsync(chat.Id, text, replyId);
         if (sent is not null)
         {
@@ -8816,6 +8967,11 @@ sealed partial class MainView : UserControl
                     else if (IsInCommentThread)
                     {
                         CloseCommentThread();
+                    }
+                    else if (activeForumTopic is not null)
+                    {
+                        activeForumTopic = null;
+                        _ = OpenSelectedChatAsync(forceRefresh: true);
                     }
                     else
                     {
