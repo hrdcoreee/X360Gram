@@ -172,6 +172,23 @@ partial class MainView
     };
     readonly StackPanel messagesPanel = new() { Spacing = 0, Margin = new Thickness(12, 8, 20, 12) };
     readonly VerticalScrollBox messagesScroll = new();
+    readonly TextBlock jumpToBottomText = new()
+    {
+        FontSize = 13,
+        FontWeight = FontWeight.Bold,
+        Foreground = Brushes.White,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    readonly Border jumpToBottomPill = new()
+    {
+        CornerRadius = new CornerRadius(18),
+        Padding = new Thickness(12, 7),
+        HorizontalAlignment = HorizontalAlignment.Right,
+        VerticalAlignment = VerticalAlignment.Bottom,
+        Margin = new Thickness(0, 0, 18, 14),
+        IsVisible = false,
+    };
+    readonly Grid messagesViewportGrid = new();
     readonly Border messagesContainer = new()
     {
         CornerRadius = new CornerRadius(10),
@@ -678,18 +695,22 @@ partial class MainView
         pinnedGrid.Children.Add(pinnedStack);
         pinnedBar.Child = pinnedGrid;
 
+        jumpToBottomPill.Child = jumpToBottomText;
+        messagesViewportGrid.Children.Add(messagesScroll);
+        messagesViewportGrid.Children.Add(jumpToBottomPill);
+
         var rightGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,*,Auto") };
         Grid.SetRow(messagesFocusBar, 0);
         Grid.SetRow(chatHeaderBorder, 1);
         Grid.SetRow(pinnedBar, 2);
         Grid.SetRow(voicePlayerBar, 3);
-        Grid.SetRow(messagesScroll, 4);
+        Grid.SetRow(messagesViewportGrid, 4);
         Grid.SetRow(composeBar, 5);
         rightGrid.Children.Add(messagesFocusBar);
         rightGrid.Children.Add(chatHeaderBorder);
         rightGrid.Children.Add(pinnedBar);
         rightGrid.Children.Add(voicePlayerBar);
-        rightGrid.Children.Add(messagesScroll);
+        rightGrid.Children.Add(messagesViewportGrid);
         rightGrid.Children.Add(composeBar);
         messagesContainer.Child = rightGrid;
 
@@ -987,6 +1008,7 @@ partial class MainView
         peerBioBorder.Background = p.FieldBg;
 
         searchBadge.Background = p.Accent;
+        jumpToBottomPill.Background = p.Accent;
         statusText.Foreground = p.TextMuted;
         voiceBarTime.Foreground = p.TextMuted;
         chatHeaderSubtitle.Foreground = p.TextMuted;

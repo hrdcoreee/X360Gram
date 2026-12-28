@@ -333,6 +333,11 @@ sealed partial class MainView : UserControl
         InitializeLayout();
         mediaPickerOverlay.Configure(service, DecodeBitmapFromFileAsync);
         fileBrowserOverlay.Configure(PromptTextAsync);
+        jumpToBottomPill.PointerPressed += (_, e) =>
+        {
+            _ = JumpToBottomAsync();
+            e.Handled = true;
+        };
 
         chatListGrid.TileTemplate = chatTileTemplate;
         chatListGrid.TileKey = item => ((ChatItem)item).IdKey;
@@ -3509,6 +3514,21 @@ sealed partial class MainView : UserControl
         string preview = !string.IsNullOrWhiteSpace(msg.Text) ? msg.Text : msg.MediaBadge;
         actionModalSubtitle.Text = string.IsNullOrWhiteSpace(msg.Sender) ? preview : $"{msg.Sender}: {preview}";
 
+        if (jumpToBottomPill.IsVisible)
+        {
+            actionEntries.Add(new MenuRowEntry(
+                unreadBelowCount > 0
+                    ? Loc.T($"↓ В самый низ ({unreadBelowCount})", $"↓ Jump to bottom ({unreadBelowCount})")
+                    : Loc.T("↓ В самый низ", "↓ Jump to bottom"),
+                true,
+                () =>
+                {
+                    CloseActionModal();
+                    _ = JumpToBottomAsync();
+                    return Task.CompletedTask;
+                }));
+        }
+
         if (activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
         {
             string commentsLabel = msg.RepliesCount > 0
@@ -4161,6 +4181,8 @@ sealed partial class MainView : UserControl
         int reqSeq = ++chatOpenRequestSeq;
 
         activeChatId = chat.Id;
+        unreadBelowCount = 0;
+        jumpToBottomPill.IsVisible = false;
         activeChatIsGroup = chat.IsGroup;
         activeChatIsChannel = chat.IsChannel;
         activeChatCanSend = chat.CanSendMessages;
@@ -4573,6 +4595,7 @@ sealed partial class MainView : UserControl
 
         if (scrollToBottom)
             messagesScroll.ScrollToBottom();
+        UpdateJumpToBottomIndicator();
     }
 
     void UpdateSingleMessageView(int msgIndex)
@@ -4692,6 +4715,71 @@ sealed partial class MainView : UserControl
 
         if (scrollToBottom)
             messagesScroll.ScrollToBottom();
+        UpdateJumpToBottomIndicator();
+    }
+
+    int unreadBelowCount;
+
+    void UpdateJumpToBottomIndicator()
+    {
+        if (activeChatId == 0 || loadedMessages.Count == 0 || currentScreen != ScreenMode.Chats)
+        {
+            if (jumpToBottomPill.IsVisible)
+                jumpToBottomPill.IsVisible = false;
+            return;
+        }
+
+        bool scrolledUp = hasNewerHistory
+            || (messagesScroll.MaxOffset - messagesScroll.Offset > 140)
+            || (selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count - 2);
+
+        if (!scrolledUp)
+            unreadBelowCount = 0;
+
+        if (jumpToBottomPill.IsVisible != scrolledUp)
+            jumpToBottomPill.IsVisible = scrolledUp;
+
+        if (scrolledUp)
+        {
+            string label = unreadBelowCount > 0
+                ? Loc.T($"↓ Вниз ({unreadBelowCount})", $"↓ Bottom ({unreadBelowCount})")
+                : Loc.T("↓ Вниз", "↓ Bottom");
+            if (jumpToBottomText.Text != label)
+                jumpToBottomText.Text = label;
+        }
+    }
+
+    async Task JumpToBottomAsync()
+    {
+        if (activeChatId == 0)
+            return;
+
+        jumpReturnStack.Clear();
+        unreadBelowCount = 0;
+        focusOnReplyQuote = false;
+
+        if (hasNewerHistory)
+        {
+            if (IsInCommentThread && activeCommentThread is { } thread)
+            {
+                await OpenCommentsThreadAsync(thread.PostMessage);
+                return;
+            }
+            await OpenSelectedChatAsync(forceRefresh: true);
+            return;
+        }
+
+        if (loadedMessages.Count > 0)
+        {
+            selectedMessageIndex = loadedMessages.Count - 1;
+            HighlightSelectedMessage();
+            messagesScroll.ScrollToBottom();
+            if (!IsInCommentThread && chats.FirstOrDefault(c => c.Id == activeChatId) is { HasUnread: true } chat)
+                _ = MarkChatReadAsync(chat, (int)loadedMessages[^1].Id);
+        }
+
+        UpdateJumpToBottomIndicator();
+        UpdateFooterLegend();
     }
 
     void LoadVisibleMediaAround(int centerIndex, int radius = 12)
@@ -6673,6 +6761,12 @@ sealed partial class MainView : UserControl
                     }
                 }
             }
+            else if (chatId == activeChatId && hasNewerHistory)
+            {
+                if (!item.IsOutgoing)
+                    unreadBelowCount++;
+                UpdateJumpToBottomIndicator();
+            }
             else if (chatId == activeChatId && !hasNewerHistory)
             {
                 bool exists = false;
@@ -6712,11 +6806,19 @@ sealed partial class MainView : UserControl
                     {
                         loadedMessages.Add(item);
                         if (wasAtBottom)
+                        {
                             selectedMessageIndex = loadedMessages.Count - 1;
+                            unreadBelowCount = 0;
+                        }
+                        else if (!item.IsOutgoing)
+                        {
+                            unreadBelowCount++;
+                        }
                         AppendSingleMessage(item, scrollToBottom: wasAtBottom);
                         if (needReplyFetch)
                             _ = ResolveIncomingReplyPreviewAsync(chatId, item);
                     }
+                    UpdateJumpToBottomIndicator();
                     SyncActiveChatToCache();
                     UpdateFooterLegend();
                 }
@@ -7627,6 +7729,7 @@ sealed partial class MainView : UserControl
             TryLoadOlderMessages();
         if (hasNewerHistory && selectedMessageIndex >= loadedMessages.Count - 4)
             TryLoadNewerMessages();
+        UpdateJumpToBottomIndicator();
     }
 
     void NavigateDirection(GamePadButton dir)
@@ -7846,6 +7949,7 @@ sealed partial class MainView : UserControl
                         TryLoadOlderMessages();
                     if (delta > 0 && hasNewerHistory && messagesScroll.MaxOffset - messagesScroll.Offset <= 120)
                         TryLoadNewerMessages();
+                    UpdateJumpToBottomIndicator();
                 }
                 e.Handled = true;
             }
