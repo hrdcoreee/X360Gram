@@ -171,9 +171,20 @@ sealed partial class MainView : UserControl
     readonly LinkedList<long> chatCacheOrder = new();
     readonly List<MessageItem> loadedMessages = new();
     readonly List<Border> messageBubbleBorders = new();
+    readonly List<Border?> messageReplyBorders = new();
     readonly List<bool> messageBubbleIsSticker = new();
     readonly List<int> messagePanelChildIndices = new();
     int highlightedMessageIndex = -1;
+    int highlightedReplyIndex = -1;
+    bool highlightedReplyFocused;
+    bool focusOnReplyQuote;
+    readonly Stack<long> jumpReturnStack = new();
+    bool hasNewerHistory;
+    bool isLoadingNewerMessages;
+    readonly DispatcherTimer jumpFlashTimer = new() { Interval = TimeSpan.FromMilliseconds(480) };
+    Border? jumpFlashBorder;
+    IBrush? jumpFlashRestoreBg;
+    static readonly Thickness ReplyBorderThickness = new(1.5);
 
     readonly List<MenuRowEntry> authEntries = new();
     readonly List<MenuRowEntry> settingsEntries = new();
@@ -290,6 +301,8 @@ sealed partial class MainView : UserControl
             chatHeaderSubtitle.Text = baseChatSubtitle;
             chatHeaderSubtitle.Foreground = AppTheme.Current.TextMuted;
         };
+
+        jumpFlashTimer.Tick += (_, _) => ClearJumpFlash();
 
         connectionWatchTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         connectionWatchTimer.Tick += (_, _) =>
@@ -431,6 +444,7 @@ sealed partial class MainView : UserControl
     void SetFocusOnMessages(bool onMessages)
     {
         focusOnMessages = onMessages;
+        focusOnReplyQuote = false;
         if (onMessages && loadedMessages.Count > 0 && (selectedMessageIndex < 0 || selectedMessageIndex >= loadedMessages.Count))
             selectedMessageIndex = loadedMessages.Count - 1;
 
@@ -483,11 +497,21 @@ sealed partial class MainView : UserControl
             return;
         }
 
+        if (focusOnReplyQuote)
+        {
+            footerLegend.Text = Loc.T(
+                "A К оригиналу   LEFT B К сообщению",
+                "A Go to original   LEFT B Back to message");
+            return;
+        }
+
         string aAction = activeChatCanSend ? Loc.T("Ответить", "Reply") : "";
         bool showStartComments = false;
+        bool hasJumpableReply = false;
         if (selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count)
         {
             MessageItem sel = loadedMessages[selectedMessageIndex];
+            hasJumpableReply = sel.ReplyToMsgId > 0;
             showStartComments = activeChatIsChannel && !activeChatCanSend && (sel.HasComments || sel.RepliesCount > 0) && HasDirectMediaOrButtonAction(sel);
             if (sel.AlbumItems is { Count: >= 2 } selAlbum)
             {
@@ -521,15 +545,19 @@ sealed partial class MainView : UserControl
             }
         }
 
-        var parts = new List<string>(5);
+        var parts = new List<string>(6);
         if (!string.IsNullOrEmpty(aAction))
             parts.Add($"A {aAction}");
+        if (hasJumpableReply)
+            parts.Add(Loc.T("RIGHT Цитата", "RIGHT Quote"));
         parts.Add(Loc.T("Y Действия", "Y Actions"));
         if (activeChatCanSend)
             parts.Add(IsInCommentThread ? Loc.T("START Комментировать", "START Comment") : Loc.T("START Написать", "START Write"));
         else if (showStartComments)
             parts.Add(Loc.T("START Комментарии", "START Comments"));
-        parts.Add(IsInCommentThread ? Loc.T("B К каналу", "B Back to channel") : Loc.T("B К чатам", "B Chats"));
+        parts.Add(jumpReturnStack.Count > 0
+            ? Loc.T("B Вернуться", "B Return")
+            : (IsInCommentThread ? Loc.T("B К каналу", "B Back to channel") : Loc.T("B К чатам", "B Chats")));
         parts.Add(Loc.T("X Настройки", "X Settings"));
         footerLegend.Text = string.Join("   ", parts);
     }
@@ -1668,9 +1696,14 @@ sealed partial class MainView : UserControl
         composeBar.IsVisible = false;
         outgoingReadIndicators.Clear();
         selectedMessageIndex = -1;
+        focusOnReplyQuote = false;
+        jumpReturnStack.Clear();
         oldestLoadedMessageId = 0;
         hasMoreHistory = false;
+        hasNewerHistory = false;
         isLoadingOlderMessages = false;
+        isLoadingNewerMessages = false;
+        ClearJumpFlash();
         typingTimer.Stop();
 
         ResetPhotoState();
@@ -1772,7 +1805,12 @@ sealed partial class MainView : UserControl
         ResetPhotoState();
         photoLoadCts = new CancellationTokenSource();
         typingTimer.Stop();
+        focusOnReplyQuote = false;
+        jumpReturnStack.Clear();
+        hasNewerHistory = false;
         isLoadingOlderMessages = false;
+        isLoadingNewerMessages = false;
+        ClearJumpFlash();
         loadingOlderBanner.IsVisible = false;
 
         if (chatCache.TryGetValue(thread.ChannelId, out CachedChatState? cached) && cached.Messages.Count > 0)
@@ -2890,34 +2928,136 @@ sealed partial class MainView : UserControl
         FocusHelper.Focus(this);
     }
 
-    async Task JumpToMessageAsync(long targetMsgId)
+    void ClearJumpFlash()
+    {
+        jumpFlashTimer.Stop();
+        if (jumpFlashBorder is not null)
+        {
+            if (jumpFlashRestoreBg is not null)
+                jumpFlashBorder.Background = jumpFlashRestoreBg;
+            jumpFlashBorder = null;
+            jumpFlashRestoreBg = null;
+        }
+    }
+
+    void TriggerJumpFlash(int msgIndex)
+    {
+        ClearJumpFlash();
+        if (msgIndex < 0 || msgIndex >= messageBubbleBorders.Count || msgIndex >= messageBubbleIsSticker.Count)
+            return;
+        if (messageBubbleIsSticker[msgIndex])
+            return;
+
+        Border bubble = messageBubbleBorders[msgIndex];
+        jumpFlashBorder = bubble;
+        jumpFlashRestoreBg = bubble.Background;
+        bubble.Background = AppTheme.Current.BgSelectedUnfocused;
+        jumpFlashTimer.Start();
+    }
+
+    long GetChatLastMessageId(long chatId)
+    {
+        long maxId = 0;
+        for (int i = 0; i < allChats.Count; i++)
+        {
+            if (allChats[i].Id == chatId)
+            {
+                maxId = Math.Max(maxId, allChats[i].LastMessageId);
+                break;
+            }
+        }
+        if (chatCache.TryGetValue(chatId, out CachedChatState? cached) && cached.Messages.Count > 0)
+            maxId = Math.Max(maxId, cached.Messages[^1].Id);
+        return maxId;
+    }
+
+    void PushJumpReturn(long originId, long targetMsgId)
+    {
+        if (originId <= 0 || originId == targetMsgId)
+            return;
+        if (jumpReturnStack.Count > 0 && jumpReturnStack.Peek() == originId)
+            return;
+        if (jumpReturnStack.Count >= 16)
+        {
+            var items = jumpReturnStack.ToArray();
+            jumpReturnStack.Clear();
+            for (int i = Math.Min(items.Length - 1, 14); i >= 0; i--)
+                jumpReturnStack.Push(items[i]);
+        }
+        jumpReturnStack.Push(originId);
+    }
+
+    async Task JumpToMessageAsync(long targetMsgId, long returnToMsgId = 0, bool recordReturn = true)
     {
         if (activeChatId == 0 || targetMsgId <= 0)
             return;
+
+        focusOnReplyQuote = false;
+        if (recordReturn)
+        {
+            long originId = returnToMsgId > 0
+                ? returnToMsgId
+                : (selectedMessageIndex >= 0 && selectedMessageIndex < loadedMessages.Count ? loadedMessages[selectedMessageIndex].Id : 0);
+            PushJumpReturn(originId, targetMsgId);
+        }
 
         int existingIdx = FindLoadedMessageIndexById(targetMsgId);
         if (existingIdx >= 0)
         {
             selectedMessageIndex = existingIdx;
             SetFocusOnMessages(true);
-            HighlightSelectedMessage();
             if (existingIdx < messageBubbleBorders.Count)
                 messagesScroll.EnsureChildVisible(messageBubbleBorders[existingIdx], padding: 48);
+            TriggerJumpFlash(existingIdx);
+            UpdateFooterLegend();
             return;
         }
 
         if (IsInCommentThread)
         {
             ShowToast(Loc.T("Переход", "Jump"), Loc.T("Сообщение не найдено", "Message not found"));
+            UpdateFooterLegend();
             return;
         }
 
         long chatId = activeChatId;
+        if (chatCache.TryGetValue(chatId, out CachedChatState? liveCached) && liveCached.Messages.Count > 0)
+        {
+            int cacheIdx = -1;
+            for (int i = 0; i < liveCached.Messages.Count; i++)
+            {
+                MessageItem cm = liveCached.Messages[i];
+                if (cm.Id == targetMsgId || (cm.AlbumItems is not null && cm.AlbumItems.Any(a => a.Id == targetMsgId)))
+                {
+                    cacheIdx = i;
+                    break;
+                }
+            }
+
+            if (cacheIdx >= 0)
+            {
+                loadedMessages.Clear();
+                loadedMessages.AddRange(liveCached.Messages);
+                oldestLoadedMessageId = liveCached.OldestLoadedMessageId;
+                hasMoreHistory = liveCached.HasMoreHistory;
+                hasNewerHistory = false;
+                selectedMessageIndex = cacheIdx;
+                RebuildMessageViews(preserveScroll: false, scrollToBottom: false);
+                SetFocusOnMessages(true);
+                if (selectedMessageIndex >= 0 && selectedMessageIndex < messageBubbleBorders.Count)
+                    messagesScroll.EnsureChildVisible(messageBubbleBorders[selectedMessageIndex], padding: 48);
+                TriggerJumpFlash(selectedMessageIndex);
+                UpdateFooterLegend();
+                return;
+            }
+        }
+
         ShowToast(Loc.T("Переход", "Jump"), Loc.T("Загрузка сообщения...", "Loading message..."));
         List<MessageItem> around = await service.GetMessagesAroundAsync(chatId, (int)targetMsgId, halfWindow: 12);
         if (activeChatId != chatId || around.Count == 0)
         {
             ShowToast(Loc.T("Переход", "Jump"), Loc.T("Сообщение не найдено", "Message not found"));
+            UpdateFooterLegend();
             return;
         }
 
@@ -2925,7 +3065,10 @@ sealed partial class MainView : UserControl
         loadedMessages.AddRange(around);
         oldestLoadedMessageId = (int)loadedMessages[0].Id;
         hasMoreHistory = true;
-        SyncActiveChatToCache();
+        long latestKnownId = GetChatLastMessageId(chatId);
+        hasNewerHistory = latestKnownId > 0 && loadedMessages[^1].Id < latestKnownId;
+        if (!hasNewerHistory)
+            SyncActiveChatToCache();
 
         int newIdx = FindLoadedMessageIndexById(targetMsgId);
         selectedMessageIndex = newIdx >= 0 ? newIdx : loadedMessages.Count - 1;
@@ -2933,6 +3076,8 @@ sealed partial class MainView : UserControl
         SetFocusOnMessages(true);
         if (selectedMessageIndex >= 0 && selectedMessageIndex < messageBubbleBorders.Count)
             messagesScroll.EnsureChildVisible(messageBubbleBorders[selectedMessageIndex], padding: 48);
+        TriggerJumpFlash(selectedMessageIndex);
+        UpdateFooterLegend();
     }
 
     int FindLoadedMessageIndexById(long messageId)
@@ -3677,7 +3822,7 @@ sealed partial class MainView : UserControl
 
     void SyncActiveChatToCache(bool persistToDisk = false)
     {
-        if (IsInCommentThread || activeChatId == 0 || loadedMessages.Count == 0)
+        if (IsInCommentThread || hasNewerHistory || activeChatId == 0 || loadedMessages.Count == 0)
             return;
 
         string pinnedText = pinnedBar.IsVisible ? pinnedBarText.Text ?? "" : "";
@@ -3835,9 +3980,14 @@ sealed partial class MainView : UserControl
         outgoingReadIndicators.Clear();
         baseChatSubtitle = chat.Subtitle;
         selectedMessageIndex = -1;
+        focusOnReplyQuote = false;
+        jumpReturnStack.Clear();
         oldestLoadedMessageId = 0;
         hasMoreHistory = false;
+        hasNewerHistory = false;
         isLoadingOlderMessages = false;
+        isLoadingNewerMessages = false;
+        ClearJumpFlash();
         typingTimer.Stop();
         activePinnedMessageId = 0;
         pinnedBar.IsVisible = false;
@@ -4101,6 +4251,51 @@ sealed partial class MainView : UserControl
         isLoadingOlderMessages = false;
     }
 
+    void TryLoadNewerMessages()
+    {
+        if (isLoadingNewerMessages || !hasNewerHistory || IsInCommentThread || activeChatId == 0 || loadedMessages.Count == 0)
+            return;
+
+        _ = LoadNewerMessagesAsync(activeChatId);
+    }
+
+    async Task LoadNewerMessagesAsync(long chatId)
+    {
+        if (isLoadingNewerMessages || !hasNewerHistory || IsInCommentThread || loadedMessages.Count == 0)
+            return;
+
+        isLoadingNewerMessages = true;
+        long afterId = loadedMessages[^1].Id;
+        List<MessageItem> newer = await service.GetMessagesNewerAsync(chatId, (int)afterId, HistoryPageSize);
+
+        if (activeChatId != chatId || IsInCommentThread)
+        {
+            isLoadingNewerMessages = false;
+            return;
+        }
+
+        int appended = 0;
+        for (int i = 0; i < newer.Count; i++)
+        {
+            MessageItem m = newer[i];
+            if (m.Id <= loadedMessages[^1].Id)
+                continue;
+            loadedMessages.Add(m);
+            AppendSingleMessage(m, scrollToBottom: false);
+            appended++;
+        }
+
+        long latestKnownId = GetChatLastMessageId(chatId);
+        if (appended == 0 || newer.Count < HistoryPageSize || (latestKnownId > 0 && loadedMessages[^1].Id >= latestKnownId))
+        {
+            hasNewerHistory = false;
+            SyncActiveChatToCache();
+        }
+
+        UpdateFooterLegend();
+        isLoadingNewerMessages = false;
+    }
+
     void AppendSingleMessage(MessageItem msg, bool scrollToBottom)
     {
         DateTime msgDate = msg.LocalDate == default ? DateTime.Today : msg.LocalDate.Date;
@@ -4175,6 +4370,11 @@ sealed partial class MainView : UserControl
 
         if (highlightedMessageIndex == msgIndex)
             highlightedMessageIndex = -1;
+        if (highlightedReplyIndex == msgIndex)
+        {
+            highlightedReplyIndex = -1;
+            highlightedReplyFocused = false;
+        }
         HighlightSelectedMessage();
         UpdateVoiceProgress();
         LoadVisibleMediaAround(msgIndex);
@@ -4185,6 +4385,7 @@ sealed partial class MainView : UserControl
         if (preserveScroll)
             messagesScroll.PreserveScrollAfterPrepend();
 
+        ClearJumpFlash();
         photoTargets.Clear();
         docThumbTargets.Clear();
         pendingMediaLoads.Clear();
@@ -4192,9 +4393,12 @@ sealed partial class MainView : UserControl
         voiceBubbleUis.Clear();
         outgoingReadIndicators.Clear();
         messageBubbleBorders.Clear();
+        messageReplyBorders.Clear();
         messageBubbleIsSticker.Clear();
         messagePanelChildIndices.Clear();
         highlightedMessageIndex = -1;
+        highlightedReplyIndex = -1;
+        highlightedReplyFocused = false;
         messagesPanel.Children.Clear();
         messagesPanel.Children.Add(loadingOlderBanner);
 
@@ -4283,17 +4487,48 @@ sealed partial class MainView : UserControl
         int nextIdx = focusOnMessages && selectedMessageIndex >= 0 && selectedMessageIndex < messageBubbleBorders.Count
             ? selectedMessageIndex
             : -1;
+        bool nextReplyFocused = focusOnReplyQuote
+            && nextIdx >= 0
+            && nextIdx < messageReplyBorders.Count
+            && messageReplyBorders[nextIdx] is not null;
 
-        if (nextIdx == highlightedMessageIndex)
+        if (focusOnReplyQuote && !nextReplyFocused)
+            focusOnReplyQuote = false;
+
+        if (nextIdx == highlightedMessageIndex && nextReplyFocused == highlightedReplyFocused)
             return;
 
         if (highlightedMessageIndex >= 0 && highlightedMessageIndex < messageBubbleBorders.Count)
             messageBubbleBorders[highlightedMessageIndex].BorderBrush = Brushes.Transparent;
 
+        if (highlightedReplyIndex >= 0 && highlightedReplyIndex < messageReplyBorders.Count && messageReplyBorders[highlightedReplyIndex] is { } prevReply)
+        {
+            prevReply.BorderBrush = Brushes.Transparent;
+            prevReply.Background = AppTheme.Current.ReplyBg;
+        }
+
         if (nextIdx >= 0)
-            messageBubbleBorders[nextIdx].BorderBrush = AppTheme.Current.Accent;
+        {
+            if (nextReplyFocused && messageReplyBorders[nextIdx] is { } nextReply)
+            {
+                messageBubbleBorders[nextIdx].BorderBrush = AppTheme.Current.BorderSubtle;
+                nextReply.BorderBrush = AppTheme.Current.Accent;
+                nextReply.Background = AppTheme.Current.BgSelectedUnfocused;
+                highlightedReplyIndex = nextIdx;
+            }
+            else
+            {
+                messageBubbleBorders[nextIdx].BorderBrush = AppTheme.Current.Accent;
+                highlightedReplyIndex = -1;
+            }
+        }
+        else
+        {
+            highlightedReplyIndex = -1;
+        }
 
         highlightedMessageIndex = nextIdx;
+        highlightedReplyFocused = nextReplyFocused;
     }
 
     static Control BuildDateSeparator(DateTime date)
@@ -4347,6 +4582,7 @@ sealed partial class MainView : UserControl
             });
         }
 
+        Border? jumpableReplyBorder = null;
         if (hasReply)
         {
             var replyContent = new StackPanel { Spacing = 1 };
@@ -4383,15 +4619,20 @@ sealed partial class MainView : UserControl
             replyGrid.Children.Add(bar);
             replyGrid.Children.Add(replyContent);
 
-            content.Children.Add(new Border
+            var replyBorder = new Border
             {
                 Background = p.ReplyBg,
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = ReplyBorderThickness,
                 CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(8, 5, 11, 5),
+                Padding = new Thickness(7, 4, 10, 4),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 MaxWidth = 520,
                 Child = replyGrid,
-            });
+            };
+            if (msg.ReplyToMsgId > 0)
+                jumpableReplyBorder = replyBorder;
+            content.Children.Add(replyBorder);
         }
 
         Control? mediaControl = BuildMediaControl(msg);
@@ -4576,10 +4817,13 @@ sealed partial class MainView : UserControl
         {
             messageBubbleBorders[replaceAtIndex] = bubble;
             messageBubbleIsSticker[replaceAtIndex] = isPureSticker;
+            if (replaceAtIndex < messageReplyBorders.Count)
+                messageReplyBorders[replaceAtIndex] = jumpableReplyBorder;
         }
         else
         {
             messageBubbleBorders.Add(bubble);
+            messageReplyBorders.Add(jumpableReplyBorder);
             messageBubbleIsSticker.Add(isPureSticker);
         }
 
@@ -5207,6 +5451,15 @@ sealed partial class MainView : UserControl
         }
 
         MessageItem msg = loadedMessages[selectedMessageIndex];
+        if (focusOnReplyQuote && msg.ReplyToMsgId > 0)
+        {
+            focusOnReplyQuote = false;
+            HighlightSelectedMessage();
+            UpdateFooterLegend();
+            _ = JumpToMessageAsync(msg.ReplyToMsgId, returnToMsgId: msg.Id);
+            return;
+        }
+
         if (msg.AlbumItems is { Count: >= 2 } album)
         {
             if (AlbumHasVideo(album))
@@ -5822,7 +6075,7 @@ sealed partial class MainView : UserControl
                     }
                 }
             }
-            else if (chatId == activeChatId)
+            else if (chatId == activeChatId && !hasNewerHistory)
             {
                 bool exists = false;
                 for (int i = loadedMessages.Count - 1; i >= 0; i--)
@@ -6428,6 +6681,7 @@ sealed partial class MainView : UserControl
         else
             selectedMessageIndex = Math.Clamp(selectedMessageIndex + delta, 0, loadedMessages.Count - 1);
 
+        focusOnReplyQuote = false;
         HighlightSelectedMessage();
         UpdateFooterLegend();
 
@@ -6438,6 +6692,8 @@ sealed partial class MainView : UserControl
 
         if (selectedMessageIndex <= 3)
             TryLoadOlderMessages();
+        if (hasNewerHistory && selectedMessageIndex >= loadedMessages.Count - 4)
+            TryLoadNewerMessages();
     }
 
     void NavigateDirection(GamePadButton dir)
@@ -6547,7 +6803,28 @@ sealed partial class MainView : UserControl
                 break;
 
             case GamePadButton.DPadLeft:
-                SetFocusOnMessages(false);
+                if (focusOnReplyQuote)
+                {
+                    focusOnReplyQuote = false;
+                    HighlightSelectedMessage();
+                    UpdateFooterLegend();
+                }
+                else
+                {
+                    SetFocusOnMessages(false);
+                }
+                break;
+
+            case GamePadButton.DPadRight:
+                if (!focusOnReplyQuote
+                    && selectedMessageIndex >= 0
+                    && selectedMessageIndex < loadedMessages.Count
+                    && loadedMessages[selectedMessageIndex].ReplyToMsgId > 0)
+                {
+                    focusOnReplyQuote = true;
+                    HighlightSelectedMessage();
+                    UpdateFooterLegend();
+                }
                 break;
         }
     }
@@ -6604,6 +6881,8 @@ sealed partial class MainView : UserControl
                     }
                     if (delta < 0 && messagesScroll.Offset <= 120)
                         TryLoadOlderMessages();
+                    if (delta > 0 && hasNewerHistory && messagesScroll.MaxOffset - messagesScroll.Offset <= 120)
+                        TryLoadNewerMessages();
                 }
                 e.Handled = true;
             }
@@ -6785,7 +7064,10 @@ sealed partial class MainView : UserControl
                 break;
 
             case GamePadButton.DPadRight:
-                SetFocusOnMessages(true);
+                if (focusOnMessages)
+                    NavigateDirection(GamePadButton.DPadRight);
+                else
+                    SetFocusOnMessages(true);
                 e.Handled = true;
                 break;
 
@@ -6838,10 +7120,24 @@ sealed partial class MainView : UserControl
             case GamePadButton.B:
                 if (focusOnMessages)
                 {
-                    if (IsInCommentThread)
+                    if (focusOnReplyQuote)
+                    {
+                        focusOnReplyQuote = false;
+                        HighlightSelectedMessage();
+                        UpdateFooterLegend();
+                    }
+                    else if (jumpReturnStack.Count > 0)
+                    {
+                        _ = JumpToMessageAsync(jumpReturnStack.Pop(), recordReturn: false);
+                    }
+                    else if (IsInCommentThread)
+                    {
                         CloseCommentThread();
+                    }
                     else
+                    {
                         SetFocusOnMessages(false);
+                    }
                     e.Handled = true;
                 }
                 else if (!string.IsNullOrEmpty(searchQuery))

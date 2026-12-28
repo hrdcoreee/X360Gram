@@ -2035,6 +2035,45 @@ sealed class TelegramService : IDisposable
         return CollapsePhotoAlbums(items);
     }
 
+    public async Task<List<MessageItem>> GetMessagesNewerAsync(long chatId, int afterMsgId, int limit = 25, CancellationToken ct = default)
+    {
+        var items = new List<MessageItem>();
+        if (State != LoginState.Connected || client is null || afterMsgId <= 0 || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return items;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_MessagesBase history = await client.Messages_GetHistory(
+                peer,
+                offset_id: afterMsgId,
+                add_offset: -limit,
+                limit: limit).ConfigureAwait(false);
+            IngestMessagesResult(history);
+
+            var pageLookup = new Dictionary<int, Message>();
+            foreach (MessageBase mb in history.Messages)
+            {
+                if (mb is Message msg)
+                    pageLookup[msg.ID] = msg;
+            }
+
+            await FillMissingReplyPreviewsAsync(chatId, history.Messages, pageLookup, skipMsgId: 0, ct).ConfigureAwait(false);
+
+            foreach (MessageBase mb in history.Messages.Reverse())
+            {
+                if (mb is Message m && m.ID > afterMsgId)
+                    items.Add(MapMessage(m, pageLookup, chatId, repliesResolved: true));
+            }
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+        }
+
+        return CollapsePhotoAlbums(items);
+    }
+
     public static bool IsAlbumMedia(MessageItem m) =>
         (m.HasPhotoMedia && m.PhotoMediaId != 0)
         || ((m.MediaKind == MediaKind.Video || m.MediaKind == MediaKind.Gif) && m.DocumentId != 0);
