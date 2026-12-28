@@ -2922,8 +2922,31 @@ sealed partial class MainView : UserControl
         if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(body))
             return;
 
-        toastTitleText.Text = string.IsNullOrWhiteSpace(title) ? "X360Gram" : title;
-        toastBodyText.Text = body;
+        string cleanTitle = (title ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+        string cleanBody = (body ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+
+        if (Guide.IsAvailable)
+        {
+            string notificationText =
+                string.IsNullOrWhiteSpace(cleanTitle) || string.Equals(cleanTitle, "X360Gram", StringComparison.OrdinalIgnoreCase)
+                    ? cleanBody
+                    : (string.IsNullOrWhiteSpace(cleanBody) ? cleanTitle : $"{cleanTitle}: {cleanBody}");
+
+            if (notificationText.Length > 96)
+                notificationText = notificationText[..93] + "...";
+
+            try
+            {
+                Guide.ShowNotification(notificationText);
+                return;
+            }
+            catch
+            {
+            }
+        }
+
+        toastTitleText.Text = string.IsNullOrWhiteSpace(cleanTitle) ? "X360Gram" : cleanTitle;
+        toastBodyText.Text = cleanBody;
         toastOverlay.IsVisible = true;
         toastTimer.Stop();
         toastTimer.Start();

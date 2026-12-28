@@ -1,4 +1,4 @@
-# Build on every push/PR, and publish a GitHub Release (with Silverdash360 store assets) when pushing a tag.
+# Build on every push/PR with AOT compilation, and publish a GitHub Release (with Silverdash360 store assets) when pushing a tag.
 # Example: git tag v1.0.0 && git push origin v1.0.0
 # Docs: https://digiex.github.io/Xbox360ADK/store/
 name: Build & Release
@@ -25,19 +25,21 @@ jobs:
 
       - uses: actions/cache@v4
         with:
-          path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          path: |
+            ~/.nuget/packages
+            ~/.local/share/Adk360
+          key: ${{ runner.os }}-adk360-${{ hashFiles('**/*.csproj', 'aot-assemblies.txt') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-adk360-
 
-      - name: Build Xbox 360 package
-        run: dotnet build X360Gram.csproj -c Release
+      - name: Build Xbox 360 package (AOT)
+        run: dotnet publish X360Gram.csproj -c Release -p:Adk360Aot=true -o package
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: X360Gram-xbox
-          path: bin/Release/xbox
+          path: package
           retention-days: 14
           if-no-files-found: error
 
@@ -57,12 +59,14 @@ jobs:
 
       - uses: actions/cache@v4
         with:
-          path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          path: |
+            ~/.nuget/packages
+            ~/.local/share/Adk360
+          key: ${{ runner.os }}-adk360-${{ hashFiles('**/*.csproj', 'aot-assemblies.txt') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-adk360-
 
-      - name: Build the store's assets
+      - name: Build the store's assets (AOT)
         shell: bash
         run: |
           RAW_VERSION="${GITHUB_REF_NAME#v}"
@@ -72,7 +76,7 @@ jobs:
             VERSION="0.0.0-${GITHUB_RUN_NUMBER}"
           fi
           echo "Using package version: $VERSION"
-          dotnet publish X360Gram.csproj -c Release -p:Adk360Store=true -p:Version="$VERSION"
+          dotnet publish X360Gram.csproj -c Release -p:Adk360Store=true -p:Adk360Aot=true -p:Version="$VERSION"
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
@@ -92,15 +96,10 @@ jobs:
         shell: bash
         # A draft first, published once every asset is up: the store reads only published releases.
         run: |
-          EXTRA_ARGS=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            EXTRA_ARGS+=(--prerelease)
-          fi
-
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" bin/Release/store/* --clobber
-            gh release edit "$GITHUB_REF_NAME" --draft=false "${EXTRA_ARGS[@]}"
+            gh release edit "$GITHUB_REF_NAME" --draft=false
           else
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${EXTRA_ARGS[@]}" bin/Release/store/*
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes bin/Release/store/*
             gh release edit "$GITHUB_REF_NAME" --draft=false
           fi

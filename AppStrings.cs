@@ -1,6 +1,5 @@
 using System;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using Adk360.Platform;
 
 namespace X360Gram;
@@ -13,8 +12,6 @@ enum AppLanguage
 
 static class Loc
 {
-    const uint XcLanguageRussian = 12u;
-
     static readonly string[] RuMonths =
     {
         "января", "февраля", "марта", "апреля", "мая", "июня",
@@ -26,9 +23,6 @@ static class Loc
         "January", "February", "March", "April", "May", "June",
         "July", "August", "September", "October", "November", "December",
     };
-
-    [DllImport("xam.xex", EntryPoint = "#973")]
-    static extern uint XGetLanguage();
 
     public static AppLanguage Current { get; private set; } = AppLanguage.En;
     public static AppLanguage SystemDefault { get; private set; } = AppLanguage.En;
@@ -42,7 +36,9 @@ static class Loc
         {
             try
             {
-                return XGetLanguage() == XcLanguageRussian ? AppLanguage.Ru : AppLanguage.En;
+                return string.Equals(ConsoleLanguage.Language, "ru", StringComparison.OrdinalIgnoreCase)
+                    ? AppLanguage.Ru
+                    : AppLanguage.En;
             }
             catch
             {

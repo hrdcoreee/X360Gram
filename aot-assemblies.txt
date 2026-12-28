@@ -1,0 +1,11 @@
+X360Gram
+WTelegramClient
+Adk360.Platform
+Adk360.Controls
+Avalonia.Base
+Avalonia.Controls
+Avalonia.Skia
+SkiaSharp
+System.Private.CoreLib
+System.Linq
+System.Collections
