@@ -3019,6 +3019,48 @@ sealed class TelegramService : IDisposable
         return results;
     }
 
+    public async Task<List<MessageItem>> GetSharedMediaAsync(long chatId, SharedMediaTab tab, int offsetId = 0, int limit = 25, CancellationToken ct = default)
+    {
+        var items = new List<MessageItem>();
+        if (State != LoginState.Connected || client is null || !peersById.TryGetValue(chatId, out InputPeer? peer))
+            return items;
+
+        MessagesFilter filter = tab switch
+        {
+            SharedMediaTab.Photos => new InputMessagesFilterPhotos(),
+            SharedMediaTab.Videos => new InputMessagesFilterVideo(),
+            SharedMediaTab.Audio => new InputMessagesFilterMusic(),
+            SharedMediaTab.Links => new InputMessagesFilterUrl(),
+            _ => new InputMessagesFilterDocument(),
+        };
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Messages_MessagesBase res = await client.Messages_Search(peer, "", filter, offset_id: offsetId, limit: limit)
+                .ConfigureAwait(false);
+            IngestMessagesResult(res);
+            if (res.Messages is not null)
+            {
+                foreach (MessageBase mb in res.Messages)
+                {
+                    if (mb is Message m)
+                        items.Add(MapMessage(m, null, chatId));
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+        }
+
+        return items;
+    }
+
     public async Task<List<MessageItem>> SearchMessagesInChatAsync(long chatId, string query, int limit = 25, CancellationToken ct = default)
     {
         var items = new List<MessageItem>();

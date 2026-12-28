@@ -332,6 +332,7 @@ sealed partial class MainView : UserControl
         chatTileTemplate = new ChatTileTemplate(GetCachedAvatarBrush, ParseBrush, IsChatPinnedInActiveFolder);
         InitializeLayout();
         mediaPickerOverlay.Configure(service, DecodeBitmapFromFileAsync);
+        sharedMediaOverlay.Configure(service, OnOpenSharedMediaItem, OnJumpToSharedMediaItem, OnSaveSharedMediaItem);
         fileBrowserOverlay.Configure(PromptTextAsync);
         jumpToBottomPill.PointerPressed += (_, e) =>
         {
@@ -420,6 +421,7 @@ sealed partial class MainView : UserControl
         typingTimer.Stop();
         StopVoicePlayback();
         mediaPickerOverlay.Close();
+        sharedMediaOverlay.Close();
         mediaPlayerOverlay.Close();
         fileBrowserOverlay.Close();
 
@@ -448,7 +450,7 @@ sealed partial class MainView : UserControl
 
     void RestoreFocus()
     {
-        if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !fileBrowserOverlay.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !photoViewer.IsOpen && !mediaPlayerOverlay.IsOpen && !focusOnMessages)
+        if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !fileBrowserOverlay.IsOpen && !sharedMediaOverlay.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !photoViewer.IsOpen && !mediaPlayerOverlay.IsOpen && !focusOnMessages)
             FocusHelper.Focus(chatListGrid);
         else
             FocusHelper.Focus(this);
@@ -472,6 +474,14 @@ sealed partial class MainView : UserControl
         if (proxyOverlay.IsVisible || actionOverlay.IsVisible || profileOverlay.IsVisible)
         {
             footerLegend.Text = Loc.T("A Выбрать   B Закрыть", "A Select   B Close");
+            return;
+        }
+
+        if (sharedMediaOverlay.IsOpen)
+        {
+            footerLegend.Text = Loc.T(
+                "A Открыть   X К сообщению   Y Сохранить   LB RB Вкладка   B Закрыть",
+                "A Open   X Jump   Y Save   LB RB Tab   B Close");
             return;
         }
 
@@ -1332,6 +1342,7 @@ sealed partial class MainView : UserControl
         globalSearchCts?.Cancel();
         connectionWatchTimer.Stop();
         mediaPickerOverlay.Close();
+        sharedMediaOverlay.Close();
         mediaPlayerOverlay.Close();
         fileBrowserOverlay.Close();
         ClosePhotoViewer();
@@ -3498,6 +3509,15 @@ sealed partial class MainView : UserControl
             }
         }));
 
+        actionEntries.Add(new MenuRowEntry(Loc.T("Общие медиа", "Shared media"), false, () =>
+        {
+            CloseActionModal();
+            sharedMediaOverlay.Open(chat.Id, chat.Title, RestoreFocus);
+            UpdateFooterLegend();
+            FocusHelper.Focus(this);
+            return Task.CompletedTask;
+        }));
+
         actionEntries.Add(new MenuRowEntry(Loc.T("Инфо о чате", "Chat info"), false, () =>
         {
             CloseActionModal();
@@ -3941,6 +3961,15 @@ sealed partial class MainView : UserControl
                 RenderMenuList(peerActionsPanel, profileEntries, selectedProfileIndex);
                 ShowToast("X360Gram", nextMuted ? Loc.T("Уведомления отключены", "Notifications muted") : Loc.T("Уведомления включены", "Notifications unmuted"));
             }
+        }));
+
+        profileEntries.Add(new MenuRowEntry(Loc.T("Общие медиа", "Shared media"), false, () =>
+        {
+            CloseProfileModal();
+            sharedMediaOverlay.Open(peerId, info.Title, RestoreFocus);
+            UpdateFooterLegend();
+            FocusHelper.Focus(this);
+            return Task.CompletedTask;
         }));
 
         if (existingChat is not null && (existingChat.IsChannel || existingChat.IsGroup))
@@ -6933,6 +6962,64 @@ sealed partial class MainView : UserControl
             ShowToast(Loc.T("Ошибка сохранения", "Save failed"), string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Не удалось сохранить альбом", "Failed to save album") : service.LastError);
     }
 
+    void OnOpenSharedMediaItem(long cid, MessageItem msg)
+    {
+        if (msg.HasPhotoMedia && msg.PhotoMediaId != 0)
+        {
+            viewerPhotos = new List<MessageItem> { msg };
+            viewerPhotoIndex = 0;
+            TrimMemoryBeforeMediaPlayback();
+            ShowViewerPhotoAtIndex();
+            return;
+        }
+
+        if (msg.MediaKind == MediaKind.Video || msg.MediaKind == MediaKind.Gif || msg.MediaKind == MediaKind.VideoNote)
+        {
+            _ = OpenVideoOverlayAsync(msg);
+            return;
+        }
+
+        if (msg.MediaKind == MediaKind.Audio || msg.MediaKind == MediaKind.Voice)
+        {
+            _ = ToggleVoicePlaybackAsync(msg);
+            return;
+        }
+
+        OnSaveSharedMediaItem(cid, msg);
+    }
+
+    void OnJumpToSharedMediaItem(long cid, MessageItem msg)
+    {
+        _ = JumpToSharedMediaItemAsync(cid, msg);
+    }
+
+    async Task JumpToSharedMediaItemAsync(long cid, MessageItem msg)
+    {
+        if (cid != activeChatId)
+        {
+            int idx = chats.FindIndex(c => c.Id == cid);
+            if (idx >= 0)
+            {
+                chatListGrid.SelectedIndex = idx;
+                selectedChatIndex = idx;
+                await OpenSelectedChatAsync();
+            }
+        }
+        SetFocusOnMessages(true);
+        await JumpToMessageAsync(msg.Id);
+    }
+
+    void OnSaveSharedMediaItem(long cid, MessageItem msg)
+    {
+        fileBrowserOverlay.OpenSaveFolder(
+            TelegramService.SuggestSaveFileName(msg),
+            null,
+            (dir, fileName) => _ = SaveSingleMediaAsync(cid, msg, dir, fileName),
+            RestoreFocus);
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
     void OpenPhotoViewer(long targetPhotoId = 0)
     {
         viewerPhotos = new List<MessageItem>();
@@ -8113,6 +8200,12 @@ sealed partial class MainView : UserControl
             return;
         }
 
+        if (sharedMediaOverlay.IsOpen)
+        {
+            sharedMediaOverlay.HandleButton(dir);
+            return;
+        }
+
         if (mediaPickerOverlay.IsOpen)
         {
             mediaPickerOverlay.HandleButton(dir);
@@ -8291,6 +8384,10 @@ sealed partial class MainView : UserControl
                 {
                     fileBrowserOverlay.SmoothScrollBy(delta);
                 }
+                else if (sharedMediaOverlay.IsOpen)
+                {
+                    sharedMediaOverlay.SmoothScrollBy(delta);
+                }
                 else if (mediaPickerOverlay.IsOpen)
                 {
                     mediaPickerOverlay.SmoothScrollBy(delta);
@@ -8325,7 +8422,7 @@ sealed partial class MainView : UserControl
 
         if (e.Side == GamePadSide.Left)
         {
-            if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !fileBrowserOverlay.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !focusOnMessages)
+            if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !fileBrowserOverlay.IsOpen && !sharedMediaOverlay.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !focusOnMessages)
                 return;
 
             int dirY = Math.Abs(e.YPosition) >= Math.Abs(e.XPosition) && Math.Abs(e.YPosition) > 0.15
@@ -8400,6 +8497,13 @@ sealed partial class MainView : UserControl
         if (fileBrowserOverlay.IsOpen)
         {
             if (fileBrowserOverlay.HandleTrigger(e.Side))
+                e.Handled = true;
+            return;
+        }
+
+        if (sharedMediaOverlay.IsOpen)
+        {
+            if (sharedMediaOverlay.HandleTrigger(e.Side))
                 e.Handled = true;
             return;
         }
@@ -8545,6 +8649,13 @@ sealed partial class MainView : UserControl
                     e.Handled = true;
                     break;
             }
+            return;
+        }
+
+        if (sharedMediaOverlay.IsOpen)
+        {
+            if (sharedMediaOverlay.HandleButton(e.Button))
+                e.Handled = true;
             return;
         }
 

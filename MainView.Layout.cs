@@ -603,6 +603,7 @@ partial class MainView
     };
 
     readonly MediaPickerOverlay mediaPickerOverlay = new();
+    readonly SharedMediaOverlay sharedMediaOverlay = new();
     readonly PhotoViewerOverlay photoViewer = new();
     readonly MediaPlayerOverlay mediaPlayerOverlay = new();
     readonly FileBrowserOverlay fileBrowserOverlay = new();
@@ -939,6 +940,7 @@ partial class MainView
         overlayRoot.Children.Add(actionOverlay);
         overlayRoot.Children.Add(profileOverlay);
         overlayRoot.Children.Add(mediaPickerOverlay);
+        overlayRoot.Children.Add(sharedMediaOverlay);
         overlayRoot.Children.Add(photoViewer);
         overlayRoot.Children.Add(mediaPlayerOverlay);
         overlayRoot.Children.Add(fileBrowserOverlay);
@@ -961,6 +963,7 @@ partial class MainView
         composeAttachHintText.Text = Loc.T("Файл", "File");
         composeMediaHintText.Text = Loc.T("Стикеры · GIF · Эмодзи", "Stickers · GIF · Emoji");
         mediaPickerOverlay.ApplyLanguage();
+        sharedMediaOverlay.ApplyLanguage();
         fileBrowserOverlay.ApplyLanguage();
         proxyTitleText.Text = Loc.T("Настройки прокси (SOCKS5)", "Proxy Settings (SOCKS5)");
         proxyStatusText.Text = Loc.T(
@@ -1007,6 +1010,7 @@ partial class MainView
         composeAttachHintText.Foreground = p.TextMuted;
         composeMediaHintText.Foreground = p.TextMuted;
         mediaPickerOverlay.ApplyTheme();
+        sharedMediaOverlay.ApplyTheme();
         fileBrowserOverlay.ApplyTheme();
 
         authScreen.Background = p.BgRoot;
