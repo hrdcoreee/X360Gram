@@ -334,6 +334,7 @@ sealed partial class MainView : UserControl
         mediaPickerOverlay.Configure(service, DecodeBitmapFromFileAsync);
         sharedMediaOverlay.Configure(service, OnOpenSharedMediaItem, OnJumpToSharedMediaItem, OnSaveSharedMediaItem);
         fileBrowserOverlay.Configure(PromptTextAsync);
+        _ = LoadChatWallpaperAsync();
         jumpToBottomPill.PointerPressed += (_, e) =>
         {
             _ = JumpToBottomAsync();
@@ -424,6 +425,9 @@ sealed partial class MainView : UserControl
         sharedMediaOverlay.Close();
         mediaPlayerOverlay.Close();
         fileBrowserOverlay.Close();
+        chatWallpaperImage.Source = null;
+        chatWallpaperBitmap?.Dispose();
+        chatWallpaperBitmap = null;
 
         if (attachedTopLevel is not null)
         {
@@ -1147,6 +1151,103 @@ sealed partial class MainView : UserControl
         ShowToast("X360Gram", Loc.T($"Лимит кэша: {FormatCacheLimitLabel(service.Config.CacheLimitMb)}", $"Cache limit: {FormatCacheLimitLabel(service.Config.CacheLimitMb)}"));
     }
 
+    Bitmap? chatWallpaperBitmap;
+
+    void ApplyWallpaperDim()
+    {
+        int pct = Math.Clamp(service.Config.WallpaperDimPercent, 20, 90);
+        byte alpha = (byte)(pct * 255 / 100);
+        chatWallpaperScrim.Background = new SolidColorBrush(Color.FromArgb(alpha, 0, 0, 0));
+    }
+
+    async Task LoadChatWallpaperAsync()
+    {
+        string path = service.Config.ChatWallpaperPath;
+        chatWallpaperImage.Source = null;
+        chatWallpaperBitmap?.Dispose();
+        chatWallpaperBitmap = null;
+
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            chatWallpaperImage.IsVisible = false;
+            chatWallpaperScrim.IsVisible = false;
+            return;
+        }
+
+        try
+        {
+            Bitmap? bmp = await DecodeBitmapFromFileAsync(path, 1280);
+            if (bmp is null)
+            {
+                chatWallpaperImage.IsVisible = false;
+                chatWallpaperScrim.IsVisible = false;
+                return;
+            }
+            if (service.Config.ChatWallpaperPath != path)
+            {
+                bmp.Dispose();
+                return;
+            }
+            chatWallpaperBitmap = bmp;
+            chatWallpaperImage.Source = bmp;
+            ApplyWallpaperDim();
+            chatWallpaperImage.IsVisible = true;
+            chatWallpaperScrim.IsVisible = true;
+        }
+        catch
+        {
+            chatWallpaperImage.IsVisible = false;
+            chatWallpaperScrim.IsVisible = false;
+        }
+    }
+
+    Task PickChatWallpaperAsync()
+    {
+        fileBrowserOverlay.OpenPickFile(
+            filePath =>
+            {
+                var (kind, _) = FileBrowserOverlay.ClassifyAttachment(filePath);
+                if (kind != AttachmentKind.Photo)
+                {
+                    ShowToast(Loc.T("Ошибка", "Error"), Loc.T("Выберите изображение (JPG, PNG, WEBP, BMP)", "Please choose an image (JPG, PNG, WEBP, BMP)"));
+                    return;
+                }
+                service.Config.ChatWallpaperPath = filePath;
+                service.SaveConfig(service.Config, resetClient: false);
+                _ = LoadChatWallpaperAsync();
+                RenderSettingsScreen();
+                ShowToast("X360Gram", Loc.T("Обои обновлены", "Wallpaper updated"));
+            },
+            RestoreFocus);
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+        return Task.CompletedTask;
+    }
+
+    Task CycleWallpaperDimAsync()
+    {
+        service.Config.WallpaperDimPercent = service.Config.WallpaperDimPercent switch
+        {
+            < 50 => 55,
+            < 65 => 70,
+            < 80 => 85,
+            _ => 40,
+        };
+        service.SaveConfig(service.Config, resetClient: false);
+        ApplyWallpaperDim();
+        RenderSettingsScreen();
+        return Task.CompletedTask;
+    }
+
+    async Task ClearChatWallpaperAsync()
+    {
+        service.Config.ChatWallpaperPath = "";
+        service.SaveConfig(service.Config, resetClient: false);
+        await LoadChatWallpaperAsync();
+        RenderSettingsScreen();
+        ShowToast("X360Gram", Loc.T("Обои сброшены", "Wallpaper removed"));
+    }
+
     async Task ClearMediaCacheFromSettingsAsync()
     {
         DisposeAllPhotoBitmaps();
@@ -1226,6 +1327,23 @@ sealed partial class MainView : UserControl
         AddEntry(new MenuRowEntry(Loc.T("Язык", "Language"), () => Loc.LanguageLabel(service.Config.Language), CycleLanguageAsync));
         AddEntry(new MenuRowEntry(Loc.T("Тема оформления", "Theme"), () => AppTheme.ThemeLabel(service.Config.Theme), CycleThemeAsync));
         AddEntry(new MenuRowEntry(Loc.T("Размер шрифта", "Font size"), () => AppTheme.FontScaleLabel(service.Config.FontScale), CycleFontScaleAsync));
+        AddEntry(new MenuRowEntry(
+            Loc.T("Обои чата", "Chat wallpaper"),
+            () => string.IsNullOrWhiteSpace(service.Config.ChatWallpaperPath)
+                ? Loc.T("По умолчанию", "Default")
+                : Path.GetFileName(service.Config.ChatWallpaperPath),
+            PickChatWallpaperAsync));
+        if (!string.IsNullOrWhiteSpace(service.Config.ChatWallpaperPath))
+        {
+            AddEntry(new MenuRowEntry(
+                Loc.T("Затемнение обоев", "Wallpaper dim"),
+                () => $"{Math.Clamp(service.Config.WallpaperDimPercent, 20, 90)}%",
+                CycleWallpaperDimAsync));
+            AddEntry(new MenuRowEntry(
+                Loc.T("Убрать обои", "Remove wallpaper"),
+                () => Loc.T("Сброс", "Reset"),
+                ClearChatWallpaperAsync));
+        }
 
         AddSection(Loc.T("СЕТЬ И ДАННЫЕ", "NETWORK & DATA"));
         AddEntry(new MenuRowEntry(Loc.T("Автозагрузка фото", "Auto-load photos"), () => service.Config.AutoLoadPhotos ? Loc.T("Включена", "On") : Loc.T("Только по A", "Manual (A)"), () =>
@@ -1385,6 +1503,9 @@ sealed partial class MainView : UserControl
         sharedMediaOverlay.Close();
         mediaPlayerOverlay.Close();
         fileBrowserOverlay.Close();
+        chatWallpaperImage.Source = null;
+        chatWallpaperBitmap?.Dispose();
+        chatWallpaperBitmap = null;
         ClosePhotoViewer();
         ResetPhotoState();
         DisposeAllPhotoBitmaps();

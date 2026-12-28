@@ -69,6 +69,12 @@ sealed class TelegramConfig
     [JsonPropertyName("cacheLimitMb")]
     public int CacheLimitMb { get; set; } = 100;
 
+    [JsonPropertyName("chatWallpaperPath")]
+    public string ChatWallpaperPath { get; set; } = "";
+
+    [JsonPropertyName("wallpaperDimPercent")]
+    public int WallpaperDimPercent { get; set; } = 65;
+
     [JsonPropertyName("userId")]
     public long UserId { get; set; }
 }

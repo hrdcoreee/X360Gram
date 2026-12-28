@@ -188,6 +188,15 @@ partial class MainView
         Margin = new Thickness(0, 0, 18, 14),
         IsVisible = false,
     };
+    readonly Image chatWallpaperImage = new()
+    {
+        Stretch = Stretch.UniformToFill,
+        IsVisible = false,
+    };
+    readonly Border chatWallpaperScrim = new()
+    {
+        IsVisible = false,
+    };
     readonly Grid messagesViewportGrid = new();
     readonly Border messagesContainer = new()
     {
@@ -728,6 +737,8 @@ partial class MainView
         pinnedBar.Child = pinnedGrid;
 
         jumpToBottomPill.Child = jumpToBottomText;
+        messagesViewportGrid.Children.Add(chatWallpaperImage);
+        messagesViewportGrid.Children.Add(chatWallpaperScrim);
         messagesViewportGrid.Children.Add(messagesScroll);
         messagesViewportGrid.Children.Add(jumpToBottomPill);
 
