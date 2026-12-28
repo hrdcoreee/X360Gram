@@ -73,43 +73,29 @@ sealed class TelegramService : IDisposable
 
     public static (string Emoticon, string DisplayName)[] GetQuickReactions() => new[]
     {
-        ("\U0001F44D", Loc.T("Нравится (+1)", "Like (+1)")),
-        ("\u2764", Loc.T("Сердце (<3)", "Heart (<3)")),
-        ("\U0001F525", Loc.T("Огонь", "Fire")),
-        ("\U0001F602", Loc.T("Ха-ха", "Haha")),
-        ("\U0001F44F", Loc.T("Аплодисменты", "Clap")),
-        ("\U0001F62E", Loc.T("Шок", "Wow")),
-        ("\U0001F622", Loc.T("Грусть", "Sad")),
-        ("\U0001F44E", Loc.T("Не нравится (-1)", "Dislike (-1)")),
+        ("\U0001F44D", "\U0001F44D " + Loc.T("Нравится", "Like")),
+        ("\u2764", "\u2764\uFE0F " + Loc.T("Сердце", "Heart")),
+        ("\U0001F525", "\U0001F525 " + Loc.T("Огонь", "Fire")),
+        ("\U0001F602", "\U0001F602 " + Loc.T("Ха-ха", "Haha")),
+        ("\U0001F44F", "\U0001F44F " + Loc.T("Браво", "Clap")),
+        ("\U0001F62E", "\U0001F62E " + Loc.T("Шок", "Wow")),
+        ("\U0001F622", "\U0001F622 " + Loc.T("Грусть", "Sad")),
+        ("\U0001F44E", "\U0001F44E " + Loc.T("Дизлайк", "Dislike")),
     };
 
     public static string FormatReactionLabel(string emoticon)
     {
-        if (string.IsNullOrEmpty(emoticon))
-            return "*";
-        string normalized = emoticon.Replace("\uFE0F", "");
-        return normalized switch
+        if (string.IsNullOrWhiteSpace(emoticon))
+            return "";
+        string trimmed = emoticon.Trim();
+        return trimmed switch
         {
-            "\U0001F44D" => "+1",
-            "\U0001F44E" => "-1",
-            "\u2764" => "<3",
-            "\U0001F494" => "</3",
-            "\U0001F525" => Loc.T("Огонь", "Fire"),
-            "\U0001F602" or "\U0001F923" or "\U0001F604" => Loc.T("Ха-ха", "Haha"),
-            "\U0001F622" or "\U0001F62D" or "\U0001F61E" => Loc.T("Грусть", "Sad"),
-            "\U0001F62E" or "\U0001F631" or "\U0001F92F" => Loc.T("Шок", "Wow"),
-            "\U0001F44F" => Loc.T("Хлоп", "Clap"),
-            "\U0001F389" => Loc.T("Ура", "Party"),
-            "\U0001F64F" => Loc.T("Спс", "Thanks"),
-            "\U0001F44C" => Loc.T("Ок", "OK"),
-            "\U0001F929" or "\U0001F60D" => Loc.T("Вау", "Love"),
-            "\U0001F4AF" => "100",
-            "\U0001F921" => Loc.T("Клоун", "Clown"),
-            "\u26A1" => Loc.T("Молния", "Zap"),
-            "\U0001F440" => Loc.T("Глаза", "Eyes"),
-            "\U0001F914" => Loc.T("Хм", "Hmm"),
-            "\U0001F51D" or "\U0001F451" => Loc.T("Топ", "Top"),
-            _ => "*",
+            "\u2764" => "\u2764\uFE0F",
+            "\u26A1" => "\u26A1\uFE0F",
+            "\u270C" => "\u270C\uFE0F",
+            "\u2B50" => "\u2B50\uFE0F",
+            "\u2600" => "\u2600\uFE0F",
+            _ => trimmed,
         };
     }
 
@@ -1880,8 +1866,6 @@ sealed class TelegramService : IDisposable
         var st = attrs.OfType<DocumentAttributeSticker>().FirstOrDefault();
         if (st is not null && !string.IsNullOrWhiteSpace(st.alt))
             altLabel = FormatReactionLabel(st.alt);
-        if (altLabel == "*")
-            altLabel = "";
 
         bool isAnimatedSticker = !isGif
             && (string.Equals(doc.mime_type, "application/x-tgsticker", StringComparison.OrdinalIgnoreCase)

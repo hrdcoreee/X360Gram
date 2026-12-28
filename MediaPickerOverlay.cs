@@ -472,7 +472,7 @@ sealed class MediaPickerOverlay : Border
 
         var parts = new string[draftEmojis.Count];
         for (int i = 0; i < draftEmojis.Count; i++)
-            parts[i] = $"[{draftEmojis[i].Label}]";
+            parts[i] = draftEmojis[i].Unicode;
         emojiDraftText.Text = Loc.T("Выбрано: ", "Selected: ") + string.Join(" ", parts);
         emojiDraftText.Foreground = Brushes.White;
     }
@@ -523,26 +523,6 @@ sealed class MediaPickerOverlay : Border
             }
 
             EmojiEntry entry = items[i];
-            var badgeCircle = new Border
-            {
-                Width = 44,
-                Height = 44,
-                CornerRadius = new CornerRadius(22),
-                Background = Color.TryParse(entry.AccentHex, out Color ac)
-                    ? new SolidColorBrush(ac)
-                    : p.Accent,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = entry.Badge,
-                    FontSize = entry.Badge.Length >= 4 ? 11 : 14,
-                    FontWeight = FontWeight.Bold,
-                    Foreground = Brushes.White,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                },
-            };
-
             var cell = new Border
             {
                 Width = cellWidth,
@@ -551,15 +531,21 @@ sealed class MediaPickerOverlay : Border
                 Background = p.BgRoot,
                 BorderBrush = Brushes.Transparent,
                 BorderThickness = SelectedBorderThickness,
-                Padding = new Thickness(6, 8),
+                Padding = new Thickness(6, 6),
                 Child = new StackPanel
                 {
-                    Spacing = 5,
+                    Spacing = 4,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center,
                     Children =
                     {
-                        badgeCircle,
+                        new TextBlock
+                        {
+                            Text = entry.Unicode,
+                            FontSize = 32,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        },
                         new TextBlock
                         {
                             Text = entry.Label,

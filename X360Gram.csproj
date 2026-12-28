@@ -15,5 +15,6 @@
     <Content Include="telegram.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <None Include="Fonts\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

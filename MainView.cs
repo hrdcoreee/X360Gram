@@ -3900,6 +3900,7 @@ sealed partial class MainView : UserControl
         && a.Views == b.Views
         && a.RepliesCount == b.RepliesCount
         && (a.Reactions?.Count ?? 0) == (b.Reactions?.Count ?? 0)
+        && ((a.Reactions?.Count ?? 0) == 0 || a.Reactions![0].Label == b.Reactions![0].Label)
         && (a.Poll?.TotalVoters ?? 0) == (b.Poll?.TotalVoters ?? 0)
         && (a.AlbumItems?.Count ?? 0) == (b.AlbumItems?.Count ?? 0);
 
@@ -4664,12 +4665,17 @@ sealed partial class MainView : UserControl
             content.Children.Add(mediaControl);
 
         TextBlock? messageTextBlock = null;
+        bool isJumboEmoji = false;
         if (!string.IsNullOrWhiteSpace(msg.Text))
         {
+            isJumboEmoji = mediaControl is null
+                && !hasReply
+                && string.IsNullOrWhiteSpace(msg.ForwardedFrom)
+                && IsJumboEmojiMessage(msg.Text);
             messageTextBlock = new TextBlock
             {
                 Text = msg.Text,
-                FontSize = AppTheme.Fs(17),
+                FontSize = isJumboEmoji ? AppTheme.Fs(32) : AppTheme.Fs(17),
                 Foreground = Brushes.White,
                 TextWrapping = TextWrapping.Wrap,
             };
@@ -4742,6 +4748,7 @@ sealed partial class MainView : UserControl
         }
 
         bool useInlineMeta = !isPureSticker
+            && !isJumboEmoji
             && mediaControl is null
             && !hasReply
             && string.IsNullOrWhiteSpace(msg.ForwardedFrom)
@@ -5353,6 +5360,37 @@ sealed partial class MainView : UserControl
     {
         int total = Math.Max(0, (int)Math.Round(seconds));
         return $"{total / 60}:{total % 60:00}";
+    }
+
+    static bool IsJumboEmojiMessage(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 16)
+            return false;
+
+        int emojiCount = 0;
+        int i = 0;
+        while (i < text.Length)
+        {
+            char c = text[i];
+            if (char.IsWhiteSpace(c) || c == '\uFE0F' || c == '\uFE0E' || c == '\u200D' || c == '\u20E3')
+            {
+                i++;
+                continue;
+            }
+            if (char.IsLetterOrDigit(c) || char.IsPunctuation(c))
+                return false;
+
+            if (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                i += 2;
+            else
+                i++;
+
+            emojiCount++;
+            if (emojiCount > 3)
+                return false;
+        }
+
+        return emojiCount >= 1;
     }
 
     void TrimMemoryBeforeMediaPlayback()

@@ -3,8 +3,8 @@ using System.Text;
 namespace X360Gram;
 
 /// <summary>
-/// Strips emoji, variation selectors, ZWJ, and symbols missing from Xbox 360's bundled Inter font
-/// so the UI renders clean text instead of tofu boxes.
+/// Preserves real Unicode emoji (rendered via bundled Twemoji Mozilla COLRv0 fallback font)
+/// while normalizing whitespace and stripping invisible broken characters.
 /// </summary>
 static class TextSanitizer
 {
@@ -20,27 +20,8 @@ static class TextSanitizer
         {
             char c = input[i];
 
-            if (char.IsSurrogate(c)
-                || c == '\uFE0E'
-                || c == '\uFE0F'
-                || c == '\u200D'
-                || c == '\u20E3'
-                || c == '\u200B'
-                || c == '\u200C'
-                || c == '\uFFFD'
-                || (c >= '\u2600' && c <= '\u27BF')
-                || (c >= '\u2B00' && c <= '\u2BFF')
-                || (c >= '\u2300' && c <= '\u23FF')
-                || (c >= '\u25A0' && c <= '\u25FF')
-                || c == '\u203C'
-                || c == '\u2049'
-                || c == '\u2122'
-                || c == '\u2139'
-                || c == '\u00A9'
-                || c == '\u00AE')
-            {
+            if (c == '\u200B' || c == '\uFFFD' || c == '\r')
                 continue;
-            }
 
             if (c == ' ' || c == '\t')
             {
@@ -52,9 +33,6 @@ static class TextSanitizer
                 continue;
             }
 
-            if (c == '\r')
-                continue;
-
             sb.Append(c);
             lastWasSpace = c == '\n';
         }
@@ -62,13 +40,7 @@ static class TextSanitizer
         return sb.ToString().Trim();
     }
 
-    public static string CleanMessageText(string? input)
-    {
-        string cleaned = Clean(input);
-        if (!string.IsNullOrEmpty(cleaned))
-            return cleaned;
-        return string.IsNullOrWhiteSpace(input) ? "" : EmojiCatalog.FormatEmojiFallback(input);
-    }
+    public static string CleanMessageText(string? input) => Clean(input);
 
     public static string CleanName(string? rawName, string? username = null, string fallback = "Пользователь")
     {
