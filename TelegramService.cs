@@ -149,6 +149,7 @@ sealed class TelegramService : IDisposable
     readonly ConcurrentDictionary<long, int> readOutboxMaxByChat = new();
     readonly ConcurrentDictionary<long, (int Members, int Online)> chatMemberCounts = new();
     readonly ConcurrentDictionary<long, (int Id, string Preview, DateTime FetchedUtc)> pinnedByChat = new();
+    readonly ConcurrentDictionary<int, DialogFilterBase> dialogFiltersById = new();
     readonly SemaphoreSlim avatarSemaphore = new(1, 1);
     readonly SemaphoreSlim photoSemaphore = new(1, 1);
     readonly SemaphoreSlim docSemaphore = new(1, 1);
@@ -503,6 +504,7 @@ sealed class TelegramService : IDisposable
         readOutboxMaxByChat.Clear();
         chatMemberCounts.Clear();
         pinnedByChat.Clear();
+        dialogFiltersById.Clear();
         defaultUsersMuted = false;
         defaultChatsMuted = false;
         defaultBroadcastsMuted = false;
@@ -1243,6 +1245,7 @@ sealed class TelegramService : IDisposable
     {
         noAvatarPeers.Clear();
         pinnedByChat.Clear();
+        dialogFiltersById.Clear();
         try { if (File.Exists(dialogsCachePath)) File.Delete(dialogsCachePath); } catch { }
         foreach (string dir in new[] { avatarCacheDir, photoCacheDir, mediaCacheDir, messagesCacheDir })
             ClearDirectoryFiles(dir);
@@ -1484,6 +1487,7 @@ sealed class TelegramService : IDisposable
             ct.ThrowIfCancellationRequested();
             Messages_DialogFilters res = await client.Messages_GetDialogFilters().ConfigureAwait(false);
             long selfId = client.User?.id ?? 0;
+            dialogFiltersById.Clear();
 
             foreach (DialogFilterBase fb in res.filters)
             {
@@ -1512,6 +1516,7 @@ sealed class TelegramService : IDisposable
                             AddPeerIds(f.pinned_peers, selfId, folder.PinnedPeerIds);
                             AddPeerIds(f.include_peers, selfId, folder.IncludedPeerIds);
                             AddPeerIds(f.exclude_peers, selfId, folder.ExcludedPeerIds);
+                            dialogFiltersById[f.id] = f;
                             folders.Add(folder);
                             break;
                         }
@@ -1526,6 +1531,7 @@ sealed class TelegramService : IDisposable
                             };
                             AddPeerIds(cl.pinned_peers, selfId, folder.PinnedPeerIds);
                             AddPeerIds(cl.include_peers, selfId, folder.IncludedPeerIds);
+                            dialogFiltersById[cl.id] = cl;
                             folders.Add(folder);
                             break;
                         }
@@ -3797,6 +3803,65 @@ sealed class TelegramService : IDisposable
         }
         catch (Exception ex)
         {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public async Task<bool> ToggleFolderChatPinnedAsync(int folderId, long chatId, bool pinned)
+    {
+        if (State != LoginState.Connected
+            || client is null
+            || !peersById.TryGetValue(chatId, out InputPeer? peer)
+            || !dialogFiltersById.TryGetValue(folderId, out DialogFilterBase? fb))
+        {
+            return false;
+        }
+
+        long selfId = client.User?.id ?? 0;
+        InputPeer[]? previous = null;
+        try
+        {
+            InputPeer[] BuildUpdated(InputPeer[]? existing)
+            {
+                var list = new List<InputPeer>((existing?.Length ?? 0) + 1);
+                if (pinned)
+                    list.Add(peer);
+                if (existing is not null)
+                {
+                    for (int i = 0; i < existing.Length; i++)
+                    {
+                        if (ExtractPeerId(existing[i], selfId) != chatId)
+                            list.Add(existing[i]);
+                    }
+                }
+                return list.ToArray();
+            }
+
+            switch (fb)
+            {
+                case DialogFilter f:
+                    previous = f.pinned_peers;
+                    f.pinned_peers = BuildUpdated(f.pinned_peers);
+                    break;
+                case DialogFilterChatlist cl:
+                    previous = cl.pinned_peers;
+                    cl.pinned_peers = BuildUpdated(cl.pinned_peers);
+                    break;
+                default:
+                    return false;
+            }
+
+            await client.Messages_UpdateDialogFilter(folderId, fb).ConfigureAwait(false);
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (fb is DialogFilter f2)
+                f2.pinned_peers = previous;
+            else if (fb is DialogFilterChatlist cl2)
+                cl2.pinned_peers = previous;
             LastError = ex.Message;
             return false;
         }

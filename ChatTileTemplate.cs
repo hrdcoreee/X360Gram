@@ -14,7 +14,7 @@ sealed class ChatTileControl : Border
     static readonly IBrush MutedBadgeBrush = new SolidColorBrush(Color.FromRgb(0x3A, 0x4A, 0x5A));
     public static readonly StreamGeometry SingleCheckGeometry = StreamGeometry.Parse("M 1 4.8 L 4.0 7.8 L 10.5 1.2");
     public static readonly StreamGeometry DoubleCheckGeometry = StreamGeometry.Parse("M 0.8 4.8 L 3.8 7.8 L 10.2 1.2 M 5.2 4.8 L 8.2 7.8 L 14.6 1.2");
-    public static readonly StreamGeometry PinIconGeometry = StreamGeometry.Parse("M 7 1 L 11 5 L 8.5 7.5 L 9.5 11 L 6.5 8 L 2.5 12 L 1.5 11 L 5.5 7 L 2.5 4 L 6 5 Z");
+    public static readonly StreamGeometry PinIconGeometry = StreamGeometry.Parse("M 7.5 1 L 11 4.5 L 9.8 5.7 L 8.8 5.2 L 6.8 7.2 L 7.4 9.5 L 6.4 10.5 L 4.3 8.4 L 1.8 11 L 1 10.2 L 3.6 7.7 L 1.5 5.6 L 2.5 4.6 L 4.8 5.2 L 6.8 3.2 L 6.3 2.2 Z");
     public static readonly StreamGeometry MutedIconGeometry = StreamGeometry.Parse("M 2 5 L 4.5 5 L 7.5 2 L 7.5 10 L 4.5 7 L 2 7 Z M 1 1 L 11 11");
     public static readonly StreamGeometry ChannelIconGeometry = StreamGeometry.Parse("M 1 5 L 4 5 L 9 2 L 9 10 L 4 7 L 1 7 Z M 11 4 C 12 5 12 7 11 8");
     public static readonly StreamGeometry GroupIconGeometry = StreamGeometry.Parse("M 4.5 5.5 A 2 2 0 1 0 4.5 1.5 A 2 2 0 1 0 4.5 5.5 M 1 10.5 C 1 8.2 2.6 7 4.5 7 C 6.4 7 8 8.2 8 10.5 M 9.2 5.3 A 1.6 1.6 0 1 0 9.2 2.1 M 9.5 7.4 C 11 7.6 12 8.7 12 10.5");
@@ -34,6 +34,7 @@ sealed class ChatTileControl : Border
     public Avalonia.Controls.Shapes.Path ReadCheckIcon { get; }
     public Avalonia.Controls.Shapes.Path MutedIcon { get; }
     public TextBlock LastMessageBlock { get; }
+    public Border PinBadge { get; }
     public Avalonia.Controls.Shapes.Path PinIcon { get; }
     public Border UnreadBadge { get; }
     public TextBlock UnreadText { get; }
@@ -163,16 +164,26 @@ sealed class ChatTileControl : Border
 
         PinIcon = new Avalonia.Controls.Shapes.Path
         {
-            Width = 12,
-            Height = 12,
+            Width = 11,
+            Height = 11,
             Data = PinIconGeometry,
-            Stroke = AppTheme.Current.TextMuted,
-            StrokeThickness = 1.2,
-            StrokeLineCap = PenLineCap.Round,
-            StrokeJoin = PenLineJoin.Round,
+            Fill = AppTheme.Current.Accent,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        PinBadge = new Border
+        {
+            Background = AppTheme.Current.ReplyBg,
+            BorderBrush = AppTheme.Current.BorderSubtle,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(5, 3),
             Margin = new Thickness(6, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
             IsVisible = false,
+            Child = PinIcon,
         };
 
         LastMessageBlock = new TextBlock
@@ -184,9 +195,9 @@ sealed class ChatTileControl : Border
 
         var bottomLine = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(UnreadBadge, Dock.Right);
-        DockPanel.SetDock(PinIcon, Dock.Right);
+        DockPanel.SetDock(PinBadge, Dock.Right);
         bottomLine.Children.Add(UnreadBadge);
-        bottomLine.Children.Add(PinIcon);
+        bottomLine.Children.Add(PinBadge);
         bottomLine.Children.Add(LastMessageBlock);
 
         var textCol = new StackPanel
@@ -218,7 +229,9 @@ sealed class ChatTileControl : Border
         AccentBar.Background = p.Accent;
         ChatTypeIcon.Stroke = p.TextMuted;
         MutedIcon.Stroke = p.TextMuted;
-        PinIcon.Stroke = p.TextMuted;
+        PinBadge.Background = p.ReplyBg;
+        PinBadge.BorderBrush = p.BorderSubtle;
+        PinIcon.Fill = IsSelected && IsFocusedState ? Brushes.White : p.Accent;
         UpdateUnreadBadgeBrush();
         UpdateReadCheckBrush();
         TitleBlock.FontSize = AppTheme.Fs(17);
@@ -228,7 +241,7 @@ sealed class ChatTileControl : Border
         InitialsBlock.FontSize = AppTheme.Fs(17);
     }
 
-    public void ApplyChatBadges(ChatItem chat)
+    public void ApplyChatBadges(ChatItem chat, bool isPinnedInFolder)
     {
         bool showType = chat.IsChannel || chat.IsGroup;
         if (ChatTypeIcon.IsVisible != showType)
@@ -242,8 +255,8 @@ sealed class ChatTileControl : Border
 
         if (MutedIcon.IsVisible != chat.IsMuted)
             MutedIcon.IsVisible = chat.IsMuted;
-        if (PinIcon.IsVisible != chat.IsPinned)
-            PinIcon.IsVisible = chat.IsPinned;
+        if (PinBadge.IsVisible != isPinnedInFolder)
+            PinBadge.IsVisible = isPinnedInFolder;
     }
 
     public void UpdateUnreadBadgeBrush()
@@ -285,13 +298,15 @@ sealed class ChatTileTemplate : IReusableTileTemplate
 {
     readonly Func<long, ImageBrush?> getAvatarBrush;
     readonly Func<string, string, IBrush> parseBrush;
+    readonly Func<long, bool> isChatPinned;
     readonly List<ChatTileControl> realizedTiles = new();
     int themeVersion;
 
-    public ChatTileTemplate(Func<long, ImageBrush?> getAvatarBrush, Func<string, string, IBrush> parseBrush)
+    public ChatTileTemplate(Func<long, ImageBrush?> getAvatarBrush, Func<string, string, IBrush> parseBrush, Func<long, bool> isChatPinned)
     {
         this.getAvatarBrush = getAvatarBrush;
         this.parseBrush = parseBrush;
+        this.isChatPinned = isChatPinned;
     }
 
     public object? Kind(object item) => "chat";
@@ -337,6 +352,7 @@ sealed class ChatTileTemplate : IReusableTileTemplate
         }
 
         t.UpdateReadCheckBrush();
+        t.PinIcon.Fill = selected && focused ? Brushes.White : p.Accent;
         Marquee.Select(t, selected && focused);
     }
 
@@ -373,7 +389,7 @@ sealed class ChatTileTemplate : IReusableTileTemplate
             {
                 tile.IsMuted = chat.IsMuted;
                 tile.UpdateUnreadBadgeBrush();
-                tile.ApplyChatBadges(chat);
+                tile.ApplyChatBadges(chat, isChatPinned(chat.Id));
                 if (tile.TimeBlock.Text != chat.Time)
                     tile.TimeBlock.Text = chat.Time;
                 if (tile.LastMessageBlock.Text != chat.LastMessage)
@@ -389,6 +405,19 @@ sealed class ChatTileTemplate : IReusableTileTemplate
                         tile.UnreadText.Text = formatted;
                 }
             }
+        }
+    }
+
+    public void RefreshPinnedBadges()
+    {
+        for (int i = 0; i < realizedTiles.Count; i++)
+        {
+            ChatTileControl tile = realizedTiles[i];
+            if (tile.BoundChatId == 0)
+                continue;
+            bool pinned = isChatPinned(tile.BoundChatId);
+            if (tile.PinBadge.IsVisible != pinned)
+                tile.PinBadge.IsVisible = pinned;
         }
     }
 
@@ -417,7 +446,7 @@ sealed class ChatTileTemplate : IReusableTileTemplate
             tile.TimeBlock.Text = chat.Time;
         if (tile.LastMessageBlock.Text != chat.LastMessage)
             tile.LastMessageBlock.Text = chat.LastMessage;
-        tile.ApplyChatBadges(chat);
+        tile.ApplyChatBadges(chat, isChatPinned(chat.Id));
         tile.ApplyReadIndicator(chat);
 
         if (chat.Unread > 0)

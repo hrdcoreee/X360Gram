@@ -329,7 +329,7 @@ sealed partial class MainView : UserControl
                 QueueAvatarsForRange(pendingAvatarStartIndex, pendingAvatarCount, avatarLoadCts.Token);
         };
 
-        chatTileTemplate = new ChatTileTemplate(GetCachedAvatarBrush, ParseBrush);
+        chatTileTemplate = new ChatTileTemplate(GetCachedAvatarBrush, ParseBrush, IsChatPinnedInActiveFolder);
         InitializeLayout();
         mediaPickerOverlay.Configure(service, DecodeBitmapFromFileAsync);
 
@@ -2503,8 +2503,68 @@ sealed partial class MainView : UserControl
         isBusy = false;
     }
 
+    static bool IsChatPinnedInFolder(ChatFolder folder, long chatId, bool chatIsPinned) =>
+        folder.PinnedPeerIds.Contains(chatId)
+        || ((folder.IsAllChats || folder.IsArchive) && chatIsPinned);
+
+    bool IsChatPinnedInActiveFolder(long chatId)
+    {
+        if (folders.Count > 0 && selectedFolderIndex >= 0 && selectedFolderIndex < folders.Count)
+        {
+            ChatFolder f = folders[selectedFolderIndex];
+            if (f.PinnedPeerIds.Contains(chatId))
+                return true;
+            if (!f.IsAllChats && !f.IsArchive)
+                return false;
+        }
+
+        for (int i = 0; i < chats.Count; i++)
+        {
+            if (chats[i].Id == chatId)
+                return chats[i].IsPinned;
+        }
+        for (int i = 0; i < allChats.Count; i++)
+        {
+            if (allChats[i].Id == chatId)
+                return allChats[i].IsPinned;
+        }
+        return false;
+    }
+
+    void SyncSystemFolderPins()
+    {
+        for (int i = 0; i < folders.Count; i++)
+        {
+            ChatFolder folder = folders[i];
+            if (!folder.IsAllChats && !folder.IsArchive)
+                continue;
+
+            var validPinned = new HashSet<long>();
+            for (int j = 0; j < allChats.Count; j++)
+            {
+                ChatItem c = allChats[j];
+                if (c.IsPinned && c.IsArchived == folder.IsArchive)
+                    validPinned.Add(c.Id);
+            }
+
+            for (int p = folder.PinnedPeerIds.Count - 1; p >= 0; p--)
+            {
+                if (!validPinned.Contains(folder.PinnedPeerIds[p]))
+                    folder.PinnedPeerIds.RemoveAt(p);
+            }
+
+            for (int j = 0; j < allChats.Count; j++)
+            {
+                ChatItem c = allChats[j];
+                if (c.IsPinned && c.IsArchived == folder.IsArchive && !folder.PinnedPeerIds.Contains(c.Id))
+                    folder.PinnedPeerIds.Add(c.Id);
+            }
+        }
+    }
+
     void RebuildFolderCaches()
     {
+        SyncSystemFolderPins();
         folderChatCache.Clear();
         folderUnreadCounts.Clear();
 
@@ -2686,6 +2746,7 @@ sealed partial class MainView : UserControl
         chatListGrid.Items = gridItems;
         if (chats.Count > 0)
             chatListGrid.SelectedIndex = selectedChatIndex;
+        chatTileTemplate.RefreshPinnedBadges();
 
         UpdateStatusBadge();
         UpdateFooterLegend();
@@ -3293,29 +3354,54 @@ sealed partial class MainView : UserControl
             }
         }));
 
-        actionEntries.Add(new MenuRowEntry(chat.IsPinned ? Loc.T("Открепить чат", "Unpin chat") : Loc.T("Закрепить чат", "Pin chat"), false, async () =>
+        ChatFolder? activeFolder = folders.Count > 0 && selectedFolderIndex >= 0 && selectedFolderIndex < folders.Count
+            ? folders[selectedFolderIndex]
+            : null;
+        bool isPinnedHere = activeFolder is not null
+            ? IsChatPinnedInFolder(activeFolder, chat.Id, chat.IsPinned)
+            : chat.IsPinned;
+
+        actionEntries.Add(new MenuRowEntry(isPinnedHere ? Loc.T("Открепить чат", "Unpin chat") : Loc.T("Закрепить чат", "Pin chat"), false, async () =>
         {
             CloseActionModal();
-            bool nextPinned = !chat.IsPinned;
-            bool ok = await service.ToggleChatPinnedAsync(chat.Id, nextPinned);
+            bool nextPinned = !isPinnedHere;
+            bool isSystemFolder = activeFolder is null || activeFolder.IsAllChats || activeFolder.IsArchive;
+            bool ok = isSystemFolder
+                ? await service.ToggleChatPinnedAsync(chat.Id, nextPinned)
+                : await service.ToggleFolderChatPinnedAsync(activeFolder!.Id, chat.Id, nextPinned);
+
             if (ok)
             {
-                chat.IsPinned = nextPinned;
-                if (folders.Count > 0 && selectedFolderIndex >= 0 && selectedFolderIndex < folders.Count)
+                if (isSystemFolder)
                 {
-                    ChatFolder f = folders[selectedFolderIndex];
+                    chat.IsPinned = nextPinned;
+                    if (activeFolder is not null)
+                    {
+                        activeFolder.PinnedPeerIds.Remove(chat.Id);
+                        if (nextPinned)
+                            activeFolder.PinnedPeerIds.Insert(0, chat.Id);
+                    }
                     if (nextPinned)
                     {
-                        if (!f.PinnedPeerIds.Contains(chat.Id))
-                            f.PinnedPeerIds.Insert(0, chat.Id);
-                    }
-                    else
-                    {
-                        f.PinnedPeerIds.Remove(chat.Id);
+                        int cur = allChats.IndexOf(chat);
+                        if (cur > 0)
+                        {
+                            allChats.RemoveAt(cur);
+                            allChats.Insert(0, chat);
+                        }
                     }
                 }
+                else if (activeFolder is not null)
+                {
+                    activeFolder.PinnedPeerIds.Remove(chat.Id);
+                    if (nextPinned)
+                        activeFolder.PinnedPeerIds.Insert(0, chat.Id);
+                }
+
                 RebuildFolderCaches();
                 await ApplyActiveFolderAsync(openFirstChat: false);
+                chatTileTemplate.RefreshPinnedBadges();
+                service.SaveCachedDialogs(allChats, folders);
                 ShowToast("X360Gram", nextPinned ? Loc.T("Чат закреплён", "Chat pinned") : Loc.T("Чат откреплён", "Chat unpinned"));
             }
             else
@@ -6622,10 +6708,16 @@ sealed partial class MainView : UserControl
     void MoveChatToTopOfSection(ChatItem chat)
     {
         int allIdx = allChats.IndexOf(chat);
-        if (allIdx > 0)
+        if (allIdx > 0 && !chat.IsPinned)
         {
-            allChats.RemoveAt(allIdx);
-            allChats.Insert(0, chat);
+            int allInsertAt = 0;
+            while (allInsertAt < allChats.Count && allChats[allInsertAt].IsPinned && allChats[allInsertAt].IsArchived == chat.IsArchived)
+                allInsertAt++;
+            if (allIdx > allInsertAt)
+            {
+                allChats.RemoveAt(allIdx);
+                allChats.Insert(allInsertAt, chat);
+            }
         }
 
         if (folders.Count == 0)
@@ -6637,21 +6729,18 @@ sealed partial class MainView : UserControl
             int fIdx = kv.Key;
             if (fIdx < 0 || fIdx >= folders.Count)
                 continue;
+            ChatFolder folder = folders[fIdx];
             FolderCacheEntry entry = kv.Value;
             int idxInFolder = entry.Chats.IndexOf(chat);
             if (idxInFolder <= 0)
                 continue;
 
-            List<long> pinnedIds = folders[fIdx].PinnedPeerIds;
-            if (pinnedIds.Contains(chat.Id))
+            if (IsChatPinnedInFolder(folder, chat.Id, chat.IsPinned))
                 continue;
 
             int insertAt = 0;
-            if (pinnedIds.Count > 0)
-            {
-                while (insertAt < entry.Chats.Count && pinnedIds.Contains(entry.Chats[insertAt].Id))
-                    insertAt++;
-            }
+            while (insertAt < entry.Chats.Count && IsChatPinnedInFolder(folder, entry.Chats[insertAt].Id, entry.Chats[insertAt].IsPinned))
+                insertAt++;
 
             if (idxInFolder > insertAt)
             {
@@ -6666,16 +6755,13 @@ sealed partial class MainView : UserControl
         if (currentIdx <= 0)
             return;
 
-        List<long> activePinned = folders[selectedFolderIndex].PinnedPeerIds;
-        if (activePinned.Contains(chat.Id))
+        ChatFolder activeFolder = folders[selectedFolderIndex];
+        if (IsChatPinnedInFolder(activeFolder, chat.Id, chat.IsPinned))
             return;
 
         int targetIdx = 0;
-        if (activePinned.Count > 0)
-        {
-            while (targetIdx < chats.Count && activePinned.Contains(chats[targetIdx].Id))
-                targetIdx++;
-        }
+        while (targetIdx < chats.Count && IsChatPinnedInFolder(activeFolder, chats[targetIdx].Id, chats[targetIdx].IsPinned))
+            targetIdx++;
 
         if (currentIdx <= targetIdx)
             return;
