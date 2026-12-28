@@ -23,11 +23,12 @@ sealed partial class MainView : UserControl
     enum ScreenMode { Auth, Chats, Settings }
     enum AuthStep { ApiKeys, Method, QrCode, Phone, Code, Password2FA }
 
-    const int MaxCachedAvatarBitmaps = 96;
-    const int MaxCachedPhotoBitmaps = 14;
-    const int MaxCachedChatHistories = 20;
+    const int MaxCachedAvatarBitmaps = 48;
+    const int MaxCachedPhotoBitmaps = 8;
+    const int MaxCachedChatHistories = 10;
+    const int MaxCachedMessagesPerChat = 30;
     const int HistoryPageSize = 25;
-    const int MaxLoadedMessages = 75;
+    const int MaxLoadedMessages = 50;
 
     static readonly StreamGeometry PlayTriangleGeometry = StreamGeometry.Parse("M 0 0 L 12 7 L 0 14 Z");
     static readonly StreamGeometry SingleCheckGeometry = StreamGeometry.Parse("M 1 4.8 L 4.0 7.8 L 10.5 1.2");
@@ -175,6 +176,7 @@ sealed partial class MainView : UserControl
     readonly Dictionary<long, (Image Img, TextBlock? Status)> docThumbTargets = new();
     readonly HashSet<long> photosInFlight = new();
     readonly HashSet<long> docThumbsInFlight = new();
+    readonly SemaphoreSlim bitmapDecodeSemaphore = new(1, 1);
 
     readonly Dictionary<long, VoiceBubbleUi> voiceBubbleUis = new();
     readonly Dictionary<long, Avalonia.Controls.Shapes.Path> outgoingReadIndicators = new();
@@ -1143,6 +1145,29 @@ sealed partial class MainView : UserControl
         EnsureSelectedSettingVisible();
     }
 
+    async Task<Bitmap?> DecodeBitmapAsync(byte[] bytes, int targetWidth, CancellationToken ct = default)
+    {
+        await bitmapDecodeSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            using var ms = new MemoryStream(bytes);
+            return Bitmap.DecodeToWidth(ms, targetWidth, BitmapInterpolationMode.MediumQuality);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            bitmapDecodeSemaphore.Release();
+        }
+    }
+
     async Task LoadProfileAvatarAsync(long userId, long photoId)
     {
         try
@@ -1151,8 +1176,9 @@ sealed partial class MainView : UserControl
             if (bytes is null || bytes.Length == 0)
                 return;
 
-            using var ms = new MemoryStream(bytes);
-            Bitmap bmp = Bitmap.DecodeToWidth(ms, 84, BitmapInterpolationMode.MediumQuality);
+            Bitmap? bmp = await DecodeBitmapAsync(bytes, 76);
+            if (bmp is null)
+                return;
             Dispatcher.UIThread.Post(() =>
             {
                 ImageBrush brush = CacheAvatarBitmap(userId, bmp);
@@ -2922,31 +2948,8 @@ sealed partial class MainView : UserControl
         if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(body))
             return;
 
-        string cleanTitle = (title ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
-        string cleanBody = (body ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
-
-        if (Guide.IsAvailable)
-        {
-            string notificationText =
-                string.IsNullOrWhiteSpace(cleanTitle) || string.Equals(cleanTitle, "X360Gram", StringComparison.OrdinalIgnoreCase)
-                    ? cleanBody
-                    : (string.IsNullOrWhiteSpace(cleanBody) ? cleanTitle : $"{cleanTitle}: {cleanBody}");
-
-            if (notificationText.Length > 96)
-                notificationText = notificationText[..93] + "...";
-
-            try
-            {
-                Guide.ShowNotification(notificationText);
-                return;
-            }
-            catch
-            {
-            }
-        }
-
-        toastTitleText.Text = string.IsNullOrWhiteSpace(cleanTitle) ? "X360Gram" : cleanTitle;
-        toastBodyText.Text = cleanBody;
+        toastTitleText.Text = string.IsNullOrWhiteSpace(title) ? "X360Gram" : title;
+        toastBodyText.Text = body;
         toastOverlay.IsVisible = true;
         toastTimer.Stop();
         toastTimer.Start();
@@ -3455,8 +3458,9 @@ sealed partial class MainView : UserControl
             if (bytes is null || bytes.Length == 0 || !profileOverlay.IsVisible)
                 return;
 
-            using var ms = new MemoryStream(bytes);
-            Bitmap bmp = Bitmap.DecodeToWidth(ms, 84, BitmapInterpolationMode.MediumQuality);
+            Bitmap? bmp = await DecodeBitmapAsync(bytes, 76);
+            if (bmp is null)
+                return;
             Dispatcher.UIThread.Post(() =>
             {
                 ImageBrush brush = CacheAvatarBitmap(peerId, bmp);
@@ -3557,9 +3561,11 @@ sealed partial class MainView : UserControl
             state = new CachedChatState { ChatId = chatId };
             chatCache[chatId] = state;
         }
-        state.Messages = new List<MessageItem>(messages);
-        state.OldestLoadedMessageId = oldestId;
-        state.HasMoreHistory = hasMore;
+        int start = Math.Max(0, messages.Count - MaxCachedMessagesPerChat);
+        var capped = messages.GetRange(start, messages.Count - start);
+        state.Messages = capped;
+        state.OldestLoadedMessageId = capped.Count > 0 ? (int)capped[0].Id : oldestId;
+        state.HasMoreHistory = start > 0 || hasMore;
         if (pinnedId != 0 || !string.IsNullOrWhiteSpace(pinnedText) || !isFromDiskOnly)
         {
             state.PinnedMessageId = pinnedId;
@@ -3585,9 +3591,11 @@ sealed partial class MainView : UserControl
             state = new CachedChatState { ChatId = activeChatId };
             chatCache[activeChatId] = state;
         }
-        state.Messages = new List<MessageItem>(loadedMessages);
-        state.OldestLoadedMessageId = oldestLoadedMessageId;
-        state.HasMoreHistory = hasMoreHistory;
+        int start = Math.Max(0, loadedMessages.Count - MaxCachedMessagesPerChat);
+        var capped = loadedMessages.GetRange(start, loadedMessages.Count - start);
+        state.Messages = capped;
+        state.OldestLoadedMessageId = capped.Count > 0 ? (int)capped[0].Id : oldestLoadedMessageId;
+        state.HasMoreHistory = start > 0 || hasMoreHistory;
         state.PinnedMessageId = activePinnedMessageId;
         state.PinnedText = pinnedText;
         state.LastSyncedTopMsgId = loadedMessages[^1].Id;
@@ -4849,7 +4857,7 @@ sealed partial class MainView : UserControl
     void TrimMemoryBeforeMediaPlayback()
     {
         LinkedListNode<long>? node = avatarBitmapOrder.First;
-        while (node is not null && avatarBitmapOrder.Count > 24)
+        while (node is not null && avatarBitmapOrder.Count > 18)
         {
             LinkedListNode<long>? next = node.Next;
             long id = node.Value;
@@ -4864,7 +4872,7 @@ sealed partial class MainView : UserControl
         }
 
         LinkedListNode<long>? photoNode = photoThumbOrder.First;
-        while (photoNode is not null && photoThumbOrder.Count > 6)
+        while (photoNode is not null && photoThumbOrder.Count > 4)
         {
             LinkedListNode<long>? next = photoNode.Next;
             long oldId = photoNode.Value;
@@ -4877,7 +4885,7 @@ sealed partial class MainView : UserControl
             photoNode = next;
         }
 
-        TrimChatHistoryCache(8);
+        TrimChatHistoryCache(6);
         GC.Collect(1, GCCollectionMode.Optimized, false);
     }
 
@@ -5208,16 +5216,9 @@ sealed partial class MainView : UserControl
             if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
                 return;
 
-            Bitmap? bitmap = null;
-            try
-            {
-                using var ms = new MemoryStream(bytes);
-                bitmap = Bitmap.DecodeToWidth(ms, 44, BitmapInterpolationMode.MediumQuality);
-            }
-            catch
-            {
+            Bitmap? bitmap = await DecodeBitmapAsync(bytes, 44, ct);
+            if (bitmap is null)
                 return;
-            }
 
             if (ct.IsCancellationRequested)
             {
@@ -5266,16 +5267,9 @@ sealed partial class MainView : UserControl
             if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
                 return;
 
-            Bitmap? bitmap = null;
-            try
-            {
-                using var ms = new MemoryStream(bytes);
-                bitmap = Bitmap.DecodeToWidth(ms, targetWidth, BitmapInterpolationMode.MediumQuality);
-            }
-            catch
-            {
+            Bitmap? bitmap = await DecodeBitmapAsync(bytes, Math.Min(targetWidth, 220), ct);
+            if (bitmap is null)
                 return;
-            }
 
             if (ct.IsCancellationRequested)
             {
@@ -5327,16 +5321,9 @@ sealed partial class MainView : UserControl
                 return;
             }
 
-            Bitmap? bitmap = null;
-            try
-            {
-                using var ms = new MemoryStream(bytes);
-                bitmap = Bitmap.DecodeToWidth(ms, 320, BitmapInterpolationMode.MediumQuality);
-            }
-            catch
-            {
+            Bitmap? bitmap = await DecodeBitmapAsync(bytes, 260, ct);
+            if (bitmap is null)
                 return;
-            }
 
             if (ct.IsCancellationRequested)
             {
@@ -5481,8 +5468,9 @@ sealed partial class MainView : UserControl
 
         try
         {
-            using var ms = new MemoryStream(bytes);
-            Bitmap bmp = Bitmap.DecodeToWidth(ms, 960, BitmapInterpolationMode.MediumQuality);
+            Bitmap? bmp = await DecodeBitmapAsync(bytes, 720);
+            if (bmp is null)
+                return;
             Dispatcher.UIThread.Post(() =>
             {
                 if (!photoViewer.IsOpen || viewerPhotos[viewerPhotoIndex].PhotoMediaId != photoId)
@@ -5881,16 +5869,9 @@ sealed partial class MainView : UserControl
             if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0)
                 return;
 
-            Bitmap? bitmap = null;
-            try
-            {
-                using var ms = new MemoryStream(bytes);
-                bitmap = Bitmap.DecodeToWidth(ms, 44, BitmapInterpolationMode.MediumQuality);
-            }
-            catch
-            {
+            Bitmap? bitmap = await DecodeBitmapAsync(bytes, 44, ct);
+            if (bitmap is null)
                 return;
-            }
 
             if (ct.IsCancellationRequested)
             {

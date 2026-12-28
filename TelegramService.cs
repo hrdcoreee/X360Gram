@@ -34,8 +34,8 @@ enum SyncPhase
 sealed class TelegramService : IDisposable
 {
     const long MaxDownloadBytes = 15L * 1024 * 1024;
-    const int MaxCachedEntities = 1500;
-    const int MaxCachedMediaHandles = 350;
+    const int MaxCachedEntities = 800;
+    const int MaxCachedMediaHandles = 120;
     const int MaxDiskCachedChats = 15;
     const int MaxDiskCachedMessagesPerChat = 25;
 
@@ -181,8 +181,8 @@ sealed class TelegramService : IDisposable
         {
             if (!File.Exists(dialogsCachePath))
                 return null;
-            string json = File.ReadAllText(dialogsCachePath);
-            DialogsCacheSnapshot? snap = JsonSerializer.Deserialize<DialogsCacheSnapshot>(json);
+            using var fs = File.OpenRead(dialogsCachePath);
+            DialogsCacheSnapshot? snap = JsonSerializer.Deserialize<DialogsCacheSnapshot>(fs);
             if (snap is null)
                 return null;
             if (string.IsNullOrWhiteSpace(AccountName) && !string.IsNullOrWhiteSpace(snap.AccountName))
@@ -216,10 +216,9 @@ sealed class TelegramService : IDisposable
         {
             try
             {
-                string json = JsonSerializer.Serialize(snap);
                 lock (FileWriteLock)
                 {
-                    WriteFileSafely(dialogsCachePath, json, keepBackup: false);
+                    WriteJsonSafely(dialogsCachePath, snap, keepBackup: false);
                 }
             }
             catch
@@ -237,8 +236,8 @@ sealed class TelegramService : IDisposable
             {
                 if (!File.Exists(path))
                     return null;
-                string json = File.ReadAllText(path);
-                return JsonSerializer.Deserialize<ChatHistoryCacheSnapshot>(json);
+                using var fs = File.OpenRead(path);
+                return JsonSerializer.Deserialize<ChatHistoryCacheSnapshot>(fs);
             }
             catch
             {
@@ -271,10 +270,9 @@ sealed class TelegramService : IDisposable
         {
             try
             {
-                string json = JsonSerializer.Serialize(snap);
                 lock (FileWriteLock)
                 {
-                    WriteFileSafely(path, json, keepBackup: false);
+                    WriteJsonSafely(path, snap, keepBackup: false);
                     PruneMessageDiskCache();
                 }
             }
@@ -376,17 +374,16 @@ sealed class TelegramService : IDisposable
     static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "telegram.json");
     static string ConfigBackupPath => ConfigPath + ".bak";
 
-    static void WriteFileSafely(string targetPath, string content, bool keepBackup)
+    static void WriteJsonSafely<T>(string targetPath, T value, bool keepBackup, JsonSerializerOptions? options = null)
     {
         string? dir = Path.GetDirectoryName(targetPath);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
         string tmpPath = targetPath + ".tmp";
-        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(content);
         using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
         {
-            fs.Write(bytes, 0, bytes.Length);
+            JsonSerializer.Serialize(fs, value, options);
             fs.Flush(flushToDisk: true);
         }
 
@@ -412,8 +409,8 @@ sealed class TelegramService : IDisposable
         {
             if (!File.Exists(path))
                 return null;
-            string json = File.ReadAllText(path);
-            return JsonSerializer.Deserialize<TelegramConfig>(json);
+            using var fs = File.OpenRead(path);
+            return JsonSerializer.Deserialize<TelegramConfig>(fs);
         }
         catch
         {
@@ -434,7 +431,7 @@ sealed class TelegramService : IDisposable
             {
                 lock (FileWriteLock)
                 {
-                    WriteFileSafely(ConfigPath, JsonSerializer.Serialize(backupCfg, JsonOptions), keepBackup: false);
+                    WriteJsonSafely(ConfigPath, backupCfg, keepBackup: false, JsonOptions);
                 }
             }
             catch
@@ -454,7 +451,7 @@ sealed class TelegramService : IDisposable
         {
             lock (FileWriteLock)
             {
-                WriteFileSafely(ConfigPath, JsonSerializer.Serialize(Config, JsonOptions), keepBackup: true);
+                WriteJsonSafely(ConfigPath, Config, keepBackup: true, JsonOptions);
             }
         }
         catch (Exception ex)
@@ -474,8 +471,8 @@ sealed class TelegramService : IDisposable
 
     public void TrimChatMediaHandles()
     {
-        TrimDictionary(messagePhotosById, MaxCachedMediaHandles, 120);
-        TrimDictionary(messageDocumentsById, MaxCachedMediaHandles, 120);
+        TrimDictionary(messagePhotosById, MaxCachedMediaHandles, 50);
+        TrimDictionary(messageDocumentsById, MaxCachedMediaHandles, 50);
     }
 
     static void TrimDictionary<T>(ConcurrentDictionary<long, T> dict, int maxCount, int removeCount)
@@ -1464,6 +1461,8 @@ sealed class TelegramService : IDisposable
                 });
             }
 
+            dialogs = null!;
+            GC.Collect(2, GCCollectionMode.Optimized, false);
             LastError = "";
             SetSyncState(SyncPhase.Connected);
             return result;
