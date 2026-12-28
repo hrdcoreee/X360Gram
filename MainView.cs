@@ -1118,6 +1118,41 @@ sealed partial class MainView : UserControl
         selectedSettingsIndex = 0;
         RenderSettingsScreen();
         SwitchScreen(ScreenMode.Settings);
+        _ = RefreshSettingsCacheBreakdownAsync();
+    }
+
+    (long Avatars, long Photos, long Media, long Messages, long Total) cachedBreakdown;
+
+    async Task RefreshSettingsCacheBreakdownAsync()
+    {
+        cachedBreakdown = await service.GetDiskCacheBreakdownAsync();
+        if (currentScreen == ScreenMode.Settings)
+            RenderSettingsScreen();
+    }
+
+    string FormatCacheLimitLabel(int mb) => mb <= 0 ? Loc.T("Без лимита", "No limit") : $"{mb} {Loc.T("МБ", "MB")}";
+
+    async Task CycleCacheLimitAsync()
+    {
+        service.Config.CacheLimitMb = service.Config.CacheLimitMb switch
+        {
+            50 => 100,
+            100 => 200,
+            200 => 0,
+            _ => 50,
+        };
+        service.SaveConfig(service.Config, resetClient: false);
+        await service.EnforceCacheSizeLimitAsync();
+        await RefreshSettingsCacheBreakdownAsync();
+        ShowToast("X360Gram", Loc.T($"Лимит кэша: {FormatCacheLimitLabel(service.Config.CacheLimitMb)}", $"Cache limit: {FormatCacheLimitLabel(service.Config.CacheLimitMb)}"));
+    }
+
+    async Task ClearMediaCacheFromSettingsAsync()
+    {
+        DisposeAllPhotoBitmaps();
+        await Task.Run(service.ClearMediaCache);
+        await RefreshSettingsCacheBreakdownAsync();
+        ShowToast("X360Gram", Loc.T("Кэш фото и медиа очищен", "Photo and media cache cleared"));
     }
 
     void RenderSettingsScreen()
@@ -1219,7 +1254,16 @@ sealed partial class MainView : UserControl
             OpenProxyModal();
             return Task.CompletedTask;
         }));
-        AddEntry(new MenuRowEntry(Loc.T("Очистить кэш", "Clear cache"), FormatCacheSize, ClearCacheFromSettingsAsync));
+        AddSection(Loc.T("ХРАНИЛИЩЕ И КЭШ", "STORAGE & CACHE"));
+        AddEntry(new MenuRowEntry(
+            Loc.T("Кэш по типам", "Cache breakdown"),
+            () => Loc.T(
+                $"Ав: {FormatBytes(cachedBreakdown.Avatars)} · Фото: {FormatBytes(cachedBreakdown.Photos)} · Медиа: {FormatBytes(cachedBreakdown.Media)} · Ист: {FormatBytes(cachedBreakdown.Messages)}",
+                $"Av: {FormatBytes(cachedBreakdown.Avatars)} · Ph: {FormatBytes(cachedBreakdown.Photos)} · Media: {FormatBytes(cachedBreakdown.Media)} · Hist: {FormatBytes(cachedBreakdown.Messages)}"),
+            () => RefreshSettingsCacheBreakdownAsync()));
+        AddEntry(new MenuRowEntry(Loc.T("Лимит автоочистки", "Auto-clean limit"), () => FormatCacheLimitLabel(service.Config.CacheLimitMb), CycleCacheLimitAsync));
+        AddEntry(new MenuRowEntry(Loc.T("Очистить фото и медиа", "Clear photos & media"), () => FormatBytes(cachedBreakdown.Photos + cachedBreakdown.Media), ClearMediaCacheFromSettingsAsync));
+        AddEntry(new MenuRowEntry(Loc.T("Очистить весь кэш", "Clear all cache"), () => FormatBytes(cachedBreakdown.Total), ClearCacheFromSettingsAsync));
 
         AddSection(Loc.T("ДИАГНОСТИКА (XBOX 360)", "DIAGNOSTICS (XBOX 360)"));
         AddEntry(new MenuRowEntry(
@@ -1232,20 +1276,6 @@ sealed partial class MainView : UserControl
                 GC.Collect();
                 RenderSettingsScreen();
                 ShowToast("X360Gram", Loc.T("Сборка мусора выполнена", "Garbage collection complete"));
-                return Task.CompletedTask;
-            }));
-        AddEntry(new MenuRowEntry(
-            Loc.T("Кэш по типам", "Cache breakdown"),
-            () =>
-            {
-                var b = service.GetDiskCacheBreakdown();
-                return Loc.T(
-                    $"Ав: {FormatBytes(b.Avatars)} · Фото: {FormatBytes(b.Photos)} · Медиа: {FormatBytes(b.Media)}",
-                    $"Av: {FormatBytes(b.Avatars)} · Ph: {FormatBytes(b.Photos)} · Media: {FormatBytes(b.Media)}");
-            },
-            () =>
-            {
-                RenderSettingsScreen();
                 return Task.CompletedTask;
             }));
 
@@ -2505,6 +2535,7 @@ sealed partial class MainView : UserControl
                 selectedFolderIndex = 0;
 
             service.SaveCachedDialogs(allChats, folders);
+            _ = service.EnforceCacheSizeLimitAsync();
             RebuildFolderCaches();
             RenderFoldersBar(forceRebuild: true);
             await ApplyActiveFolderAsync(openFirstChat: !preserveSelection || previousActiveChatId == 0);

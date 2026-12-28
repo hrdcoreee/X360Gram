@@ -1207,7 +1207,7 @@ sealed class TelegramService : IDisposable
 
     public long GetDiskCacheSizeBytes() => GetDiskCacheBreakdown().Total;
 
-    public (long Avatars, long Photos, long Media, long Total) GetDiskCacheBreakdown()
+    public (long Avatars, long Photos, long Media, long Messages, long Total) GetDiskCacheBreakdown()
     {
         long avatars = MeasureDirSize(avatarCacheDir);
         long photos = MeasureDirSize(photoCacheDir);
@@ -1222,7 +1222,69 @@ sealed class TelegramService : IDisposable
         catch
         {
         }
-        return (avatars, photos, media, avatars + photos + media + messages + dialogs);
+        return (avatars, photos, media, messages + dialogs, avatars + photos + media + messages + dialogs);
+    }
+
+    public Task<(long Avatars, long Photos, long Media, long Messages, long Total)> GetDiskCacheBreakdownAsync() =>
+        Task.Run(GetDiskCacheBreakdown);
+
+    public void ClearMediaCache()
+    {
+        ClearDirectoryFiles(photoCacheDir);
+        ClearDirectoryFiles(mediaCacheDir);
+    }
+
+    public Task EnforceCacheSizeLimitAsync()
+    {
+        int limitMb = Config.CacheLimitMb;
+        if (limitMb <= 0)
+            return Task.CompletedTask;
+
+        long limitBytes = limitMb * 1024L * 1024L;
+        return Task.Run(() =>
+        {
+            try
+            {
+                var files = new List<(string Path, long Length, DateTime ModifiedUtc)>();
+                long total = 0;
+                foreach (string dir in new[] { photoCacheDir, mediaCacheDir, avatarCacheDir })
+                {
+                    if (!Directory.Exists(dir))
+                        continue;
+                    foreach (string path in Directory.EnumerateFiles(dir))
+                    {
+                        try
+                        {
+                            var fi = new FileInfo(path);
+                            files.Add((path, fi.Length, fi.LastWriteTimeUtc));
+                            total += fi.Length;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+
+                if (total <= limitBytes)
+                    return;
+
+                files.Sort((a, b) => a.ModifiedUtc.CompareTo(b.ModifiedUtc));
+                for (int i = 0; i < files.Count && total > limitBytes; i++)
+                {
+                    try
+                    {
+                        File.Delete(files[i].Path);
+                        total -= files[i].Length;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+        });
     }
 
     static long MeasureDirSize(string dir)
