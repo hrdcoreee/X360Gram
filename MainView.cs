@@ -332,6 +332,7 @@ sealed partial class MainView : UserControl
         chatTileTemplate = new ChatTileTemplate(GetCachedAvatarBrush, ParseBrush, IsChatPinnedInActiveFolder);
         InitializeLayout();
         mediaPickerOverlay.Configure(service, DecodeBitmapFromFileAsync);
+        fileBrowserOverlay.Configure(PromptTextAsync);
 
         chatListGrid.TileTemplate = chatTileTemplate;
         chatListGrid.TileKey = item => ((ChatItem)item).IdKey;
@@ -415,6 +416,7 @@ sealed partial class MainView : UserControl
         StopVoicePlayback();
         mediaPickerOverlay.Close();
         mediaPlayerOverlay.Close();
+        fileBrowserOverlay.Close();
 
         if (attachedTopLevel is not null)
         {
@@ -441,7 +443,7 @@ sealed partial class MainView : UserControl
 
     void RestoreFocus()
     {
-        if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !photoViewer.IsOpen && !mediaPlayerOverlay.IsOpen && !focusOnMessages)
+        if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !fileBrowserOverlay.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !photoViewer.IsOpen && !mediaPlayerOverlay.IsOpen && !focusOnMessages)
             FocusHelper.Focus(chatListGrid);
         else
             FocusHelper.Focus(this);
@@ -465,6 +467,12 @@ sealed partial class MainView : UserControl
         if (proxyOverlay.IsVisible || actionOverlay.IsVisible || profileOverlay.IsVisible)
         {
             footerLegend.Text = Loc.T("A Выбрать   B Закрыть", "A Select   B Close");
+            return;
+        }
+
+        if (fileBrowserOverlay.IsOpen)
+        {
+            footerLegend.Text = Loc.T("A Открыть / выбрать   Y Новая папка   B Назад", "A Open / select   Y New folder   B Back");
             return;
         }
 
@@ -1319,6 +1327,7 @@ sealed partial class MainView : UserControl
         connectionWatchTimer.Stop();
         mediaPickerOverlay.Close();
         mediaPlayerOverlay.Close();
+        fileBrowserOverlay.Close();
         ClosePhotoViewer();
         ResetPhotoState();
         DisposeAllPhotoBitmaps();
@@ -3588,6 +3597,16 @@ sealed partial class MainView : UserControl
             {
                 CloseActionModal();
                 _ = JumpToMessageAsync(pinnedTargetId);
+                return Task.CompletedTask;
+            }));
+        }
+
+        if (HasSaveableMedia(msg))
+        {
+            actionEntries.Add(new MenuRowEntry(Loc.T("Сохранить на диск...", "Save to disk..."), false, () =>
+            {
+                CloseActionModal();
+                StartSaveMediaFlow(msg);
                 return Task.CompletedTask;
             }));
         }
@@ -6285,6 +6304,164 @@ sealed partial class MainView : UserControl
             DisposeAllPhotoBitmaps();
     }
 
+    static bool HasSaveableMedia(MessageItem msg)
+    {
+        if (msg.AlbumItems is { Count: >= 2 } album)
+        {
+            for (int i = 0; i < album.Count; i++)
+            {
+                if ((album[i].HasPhotoMedia && album[i].PhotoMediaId != 0) || album[i].DocumentId != 0)
+                    return true;
+            }
+            return false;
+        }
+
+        return (msg.HasPhotoMedia && msg.PhotoMediaId != 0) || msg.DocumentId != 0;
+    }
+
+    void StartSaveMediaFlow(MessageItem msg)
+    {
+        long targetChatId = IsInCommentThread && activeCommentThread is { DiscussionChatId: > 0 } thread
+            ? thread.DiscussionChatId
+            : activeChatId;
+
+        if (msg.AlbumItems is { Count: >= 2 } album)
+        {
+            var saveable = new List<MessageItem>();
+            for (int i = 0; i < album.Count; i++)
+            {
+                if ((album[i].HasPhotoMedia && album[i].PhotoMediaId != 0) || album[i].DocumentId != 0)
+                    saveable.Add(album[i]);
+            }
+
+            if (saveable.Count == 0)
+                return;
+
+            if (saveable.Count == 1)
+            {
+                MessageItem only = saveable[0];
+                fileBrowserOverlay.OpenSaveFolder(
+                    TelegramService.SuggestSaveFileName(only),
+                    null,
+                    (dir, fileName) => _ = SaveSingleMediaAsync(targetChatId, only, dir, fileName),
+                    RestoreFocus);
+                UpdateFooterLegend();
+                return;
+            }
+
+            actionEntries.Clear();
+            selectedActionIndex = 0;
+            actionModalTitle.Text = Loc.T("Сохранить альбом", "Save album");
+            actionModalSubtitle.Text = Loc.T($"Файлов: {saveable.Count}", $"Items: {saveable.Count}");
+
+            actionEntries.Add(new MenuRowEntry(
+                Loc.T($"Сохранить весь альбом ({saveable.Count})", $"Save entire album ({saveable.Count})"),
+                true,
+                () =>
+                {
+                    CloseActionModal();
+                    fileBrowserOverlay.OpenSaveFolder(
+                        $"album_{msg.Id}",
+                        Loc.T($"Весь альбом ({saveable.Count} шт.)", $"Whole album ({saveable.Count} items)"),
+                        (dir, unusedFile) => _ = SaveAlbumMediaAsync(targetChatId, saveable, dir),
+                        RestoreFocus);
+                    UpdateFooterLegend();
+                    return Task.CompletedTask;
+                }));
+
+            for (int i = 0; i < saveable.Count; i++)
+            {
+                MessageItem item = saveable[i];
+                string suggested = TelegramService.SuggestSaveFileName(item);
+                string label = $"{i + 1}. {suggested}";
+                string meta = item.DocumentSize > 0 ? FileBrowserOverlay.FormatFileSize(item.DocumentSize) : (item.HasPhotoMedia ? Loc.T("Фото", "Photo") : "");
+                actionEntries.Add(new MenuRowEntry(label, () => meta, () =>
+                {
+                    CloseActionModal();
+                    fileBrowserOverlay.OpenSaveFolder(
+                        suggested,
+                        null,
+                        (dir, fileName) => _ = SaveSingleMediaAsync(targetChatId, item, dir, fileName),
+                        RestoreFocus);
+                    UpdateFooterLegend();
+                    return Task.CompletedTask;
+                }));
+            }
+
+            RenderMenuList(actionItemsPanel, actionEntries, selectedActionIndex);
+            actionOverlay.IsVisible = true;
+            UpdateFooterLegend();
+            FocusHelper.Focus(this);
+            return;
+        }
+
+        fileBrowserOverlay.OpenSaveFolder(
+            TelegramService.SuggestSaveFileName(msg),
+            null,
+            (dir, fileName) => _ = SaveSingleMediaAsync(targetChatId, msg, dir, fileName),
+            RestoreFocus);
+        UpdateFooterLegend();
+        FocusHelper.Focus(this);
+    }
+
+    async Task SaveSingleMediaAsync(long chatId, MessageItem msg, string destDir, string fileName)
+    {
+        ShowToast(Loc.T("Сохранение", "Saving"), fileName);
+        int lastPct = -1;
+        long lastUiMs = 0;
+
+        string? savedPath = await service.SaveMessageMediaToFileAsync(
+            chatId,
+            msg,
+            destDir,
+            fileName,
+            (done, total) =>
+            {
+                int pct = total > 0 ? (int)Math.Clamp(done * 100 / total, 0, 100) : -1;
+                long now = Environment.TickCount64;
+                if (pct == lastPct && now - lastUiMs < 250)
+                    return;
+                lastPct = pct;
+                lastUiMs = now;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    statusText.Text = pct >= 0
+                        ? Loc.T($"Сохранение {pct}%...", $"Saving {pct}%...")
+                        : Loc.T($"Сохранение {FileBrowserOverlay.FormatFileSize(done)}...", $"Saving {FileBrowserOverlay.FormatFileSize(done)}...");
+                });
+            });
+
+        UpdateStatusBadge();
+        if (!string.IsNullOrEmpty(savedPath))
+            ShowToast(Loc.T("Сохранено", "Saved"), Path.GetFileName(savedPath));
+        else
+            ShowToast(Loc.T("Ошибка сохранения", "Save failed"), string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Не удалось сохранить файл", "Failed to save file") : service.LastError);
+    }
+
+    async Task SaveAlbumMediaAsync(long chatId, List<MessageItem> items, string destDir)
+    {
+        int savedCount = 0;
+        ShowToast(Loc.T("Сохранение альбома", "Saving album"), $"0 / {items.Count}");
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            MessageItem item = items[i];
+            string suggested = TelegramService.SuggestSaveFileName(item);
+            statusText.Text = Loc.T($"Сохранение {i + 1}/{items.Count}...", $"Saving {i + 1}/{items.Count}...");
+            string? path = await service.SaveMessageMediaToFileAsync(chatId, item, destDir, suggested);
+            if (!string.IsNullOrEmpty(path))
+                savedCount++;
+        }
+
+        UpdateStatusBadge();
+        if (savedCount == items.Count)
+            ShowToast(Loc.T("Альбом сохранён", "Album saved"), $"{savedCount} / {items.Count}");
+        else if (savedCount > 0)
+            ShowToast(Loc.T("Сохранено частично", "Partially saved"), $"{savedCount} / {items.Count}");
+        else
+            ShowToast(Loc.T("Ошибка сохранения", "Save failed"), string.IsNullOrWhiteSpace(service.LastError) ? Loc.T("Не удалось сохранить альбом", "Failed to save album") : service.LastError);
+    }
+
     void OpenPhotoViewer(long targetPhotoId = 0)
     {
         viewerPhotos = new List<MessageItem>();
@@ -7246,6 +7423,12 @@ sealed partial class MainView : UserControl
             return;
         }
 
+        if (fileBrowserOverlay.IsOpen)
+        {
+            fileBrowserOverlay.HandleButton(dir);
+            return;
+        }
+
         if (mediaPickerOverlay.IsOpen)
         {
             mediaPickerOverlay.HandleButton(dir);
@@ -7410,7 +7593,11 @@ sealed partial class MainView : UserControl
             {
                 double mag = Math.Abs(e.YPosition);
                 double delta = -Math.Sign(e.YPosition) * (0.25 * mag + 0.75 * mag * mag) * 44.0;
-                if (mediaPickerOverlay.IsOpen)
+                if (fileBrowserOverlay.IsOpen)
+                {
+                    fileBrowserOverlay.SmoothScrollBy(delta);
+                }
+                else if (mediaPickerOverlay.IsOpen)
                 {
                     mediaPickerOverlay.SmoothScrollBy(delta);
                 }
@@ -7443,7 +7630,7 @@ sealed partial class MainView : UserControl
 
         if (e.Side == GamePadSide.Left)
         {
-            if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !focusOnMessages)
+            if (currentScreen == ScreenMode.Chats && !keyboard.IsOpen && !fileBrowserOverlay.IsOpen && !proxyOverlay.IsVisible && !actionOverlay.IsVisible && !profileOverlay.IsVisible && !mediaPickerOverlay.IsOpen && !focusOnMessages)
                 return;
 
             int dirY = Math.Abs(e.YPosition) >= Math.Abs(e.XPosition) && Math.Abs(e.YPosition) > 0.15
@@ -7506,6 +7693,13 @@ sealed partial class MainView : UserControl
         else
             rightTriggerPressed = true;
 
+        if (fileBrowserOverlay.IsOpen)
+        {
+            if (fileBrowserOverlay.HandleTrigger(e.Side))
+                e.Handled = true;
+            return;
+        }
+
         if (mediaPickerOverlay.IsOpen)
         {
             if (mediaPickerOverlay.HandleTrigger(e.Side))
@@ -7516,6 +7710,7 @@ sealed partial class MainView : UserControl
         if (e.Side == GamePadSide.Right
             && currentScreen == ScreenMode.Chats
             && !keyboard.IsOpen
+            && !fileBrowserOverlay.IsOpen
             && !proxyOverlay.IsVisible
             && !actionOverlay.IsVisible
             && !profileOverlay.IsVisible
@@ -7531,6 +7726,20 @@ sealed partial class MainView : UserControl
 
     void OnGamePadButtonDown(object? sender, GamePadButtonEventArgs e)
     {
+        if (keyboard.IsOpen)
+        {
+            if (keyboard.HandleButton(e.Button))
+                e.Handled = true;
+            return;
+        }
+
+        if (fileBrowserOverlay.IsOpen)
+        {
+            if (fileBrowserOverlay.HandleButton(e.Button))
+                e.Handled = true;
+            return;
+        }
+
         if (mediaPlayerOverlay.IsOpen)
         {
             switch (e.Button)
@@ -7566,6 +7775,11 @@ sealed partial class MainView : UserControl
                     ClosePhotoViewer();
                     e.Handled = true;
                     break;
+                case GamePadButton.Y:
+                    if (viewerPhotoIndex >= 0 && viewerPhotoIndex < viewerPhotos.Count)
+                        StartSaveMediaFlow(viewerPhotos[viewerPhotoIndex]);
+                    e.Handled = true;
+                    break;
                 case GamePadButton.LeftShoulder:
                 case GamePadButton.DPadLeft:
                     StepViewerPhoto(-1);
@@ -7577,13 +7791,6 @@ sealed partial class MainView : UserControl
                     e.Handled = true;
                     break;
             }
-            return;
-        }
-
-        if (keyboard.IsOpen)
-        {
-            if (keyboard.HandleButton(e.Button))
-                e.Handled = true;
             return;
         }
 

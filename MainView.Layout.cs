@@ -563,6 +563,7 @@ partial class MainView
     readonly MediaPickerOverlay mediaPickerOverlay = new();
     readonly PhotoViewerOverlay photoViewer = new();
     readonly MediaPlayerOverlay mediaPlayerOverlay = new();
+    readonly FileBrowserOverlay fileBrowserOverlay = new();
     readonly OnScreenKeyboard keyboard = new();
 
     void InitializeLayout()
@@ -874,9 +875,10 @@ partial class MainView
         overlayRoot.Children.Add(actionOverlay);
         overlayRoot.Children.Add(profileOverlay);
         overlayRoot.Children.Add(mediaPickerOverlay);
-        overlayRoot.Children.Add(keyboard);
         overlayRoot.Children.Add(photoViewer);
         overlayRoot.Children.Add(mediaPlayerOverlay);
+        overlayRoot.Children.Add(fileBrowserOverlay);
+        overlayRoot.Children.Add(keyboard);
 
         Content = overlayRoot;
         ApplyThemeToLayout();
@@ -893,6 +895,7 @@ partial class MainView
         composeHintText.Text = Loc.T("Написать сообщение...", "Write a message...");
         composeMediaHintText.Text = Loc.T("Стикеры · GIF · Эмодзи", "Stickers · GIF · Emoji");
         mediaPickerOverlay.ApplyLanguage();
+        fileBrowserOverlay.ApplyLanguage();
         proxyTitleText.Text = Loc.T("Настройки прокси (SOCKS5)", "Proxy Settings (SOCKS5)");
         proxyStatusText.Text = Loc.T(
             "Укажите адрес SOCKS5 прокси для подключения к серверам Telegram.",
@@ -935,6 +938,7 @@ partial class MainView
         composeInputPill.Background = p.BgRoot;
         composeMediaHintText.Foreground = p.TextMuted;
         mediaPickerOverlay.ApplyTheme();
+        fileBrowserOverlay.ApplyTheme();
 
         authScreen.Background = p.BgRoot;
         authCard.Background = p.BgPanel;

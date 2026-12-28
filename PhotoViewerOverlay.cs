@@ -56,7 +56,7 @@ sealed class PhotoViewerOverlay : Border
         FontSize = 16,
         Foreground = Brushes.Gainsboro,
         HorizontalAlignment = HorizontalAlignment.Center,
-        Text = Loc.T("LB RB Другое фото   B Закрыть", "LB RB Next / Prev   B Close"),
+        Text = Loc.T("Y Сохранить   LB RB Другое фото   B Закрыть", "Y Save   LB RB Next / Prev   B Close"),
     };
 
     public bool IsOpen { get; private set; }
@@ -100,7 +100,7 @@ sealed class PhotoViewerOverlay : Border
 
     public void Show(string title, string caption, string counter, Bitmap? initialBitmap)
     {
-        legend.Text = Loc.T("LB RB Другое фото   B Закрыть", "LB RB Next / Prev   B Close");
+        legend.Text = Loc.T("Y Сохранить   LB RB Другое фото   B Закрыть", "Y Save   LB RB Next / Prev   B Close");
         titleBlock.Text = title;
         captionBlock.Text = caption;
         captionBlock.IsVisible = !string.IsNullOrWhiteSpace(caption);

@@ -34,6 +34,7 @@ enum SyncPhase
 sealed class TelegramService : IDisposable
 {
     const long MaxDownloadBytes = 15L * 1024 * 1024;
+    const long MaxSaveDownloadBytes = 512L * 1024 * 1024;
     const int MaxCachedEntities = 350;
     const int MaxCachedMediaHandles = 150;
     const int MaxDiskCachedChats = 15;
@@ -1793,6 +1794,263 @@ sealed class TelegramService : IDisposable
             }
         }
         return best;
+    }
+
+    async Task<Photo?> RefreshPhotoFromMessageAsync(long chatId, int messageId, long photoId, CancellationToken ct)
+    {
+        if (client is null || State != LoginState.Connected || chatId == 0 || messageId <= 0)
+            return null;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            var inputIds = new InputMessage[] { new InputMessageID { id = messageId } };
+            Messages_MessagesBase res = await FetchMessagesByIdAsync(chatId, inputIds).ConfigureAwait(false);
+            foreach (MessageBase mb in res.Messages)
+            {
+                if (mb is Message m && m.media is MessageMediaPhoto { photo: Photo fresh })
+                {
+                    messagePhotosById[fresh.id] = fresh;
+                    if (photoId == 0 || fresh.id == photoId)
+                        return fresh;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    static string GuessDocumentExtension(MessageItem msg)
+    {
+        string nameExt = !string.IsNullOrWhiteSpace(msg.DocumentFileName)
+            ? Path.GetExtension(msg.DocumentFileName).TrimStart('.').ToLowerInvariant()
+            : "";
+        if (!string.IsNullOrWhiteSpace(nameExt))
+            return nameExt.Length > 6 ? nameExt[..6] : nameExt;
+
+        string mime = (msg.DocumentMime ?? "").ToLowerInvariant();
+        if (mime.Contains("webm")) return "webm";
+        if (mime.Contains("mp4") || mime.Contains("m4v")) return "mp4";
+        if (mime.Contains("quicktime")) return "mov";
+        if (mime.Contains("matroska")) return "mkv";
+        if (mime.Contains("webp")) return "webp";
+        if (mime.Contains("png")) return "png";
+        if (mime.Contains("jpeg") || mime.Contains("jpg")) return "jpg";
+        if (mime.Contains("gif")) return "gif";
+        if (mime.Contains("mpeg")) return "mp3";
+        if (mime.Contains("ogg") || mime.Contains("opus")) return "ogg";
+        if (mime.Contains("wav")) return "wav";
+        if (mime.Contains("flac")) return "flac";
+        if (mime.Contains("pdf")) return "pdf";
+        if (mime.Contains("zip")) return "zip";
+        if (mime.Contains("tgs") || mime.Contains("tgsticker")) return "tgs";
+
+        return msg.MediaKind switch
+        {
+            MediaKind.Photo => "jpg",
+            MediaKind.Video or MediaKind.VideoNote or MediaKind.Gif => "mp4",
+            MediaKind.Voice => "ogg",
+            MediaKind.Audio => "mp3",
+            MediaKind.Sticker => "webp",
+            _ => "bin",
+        };
+    }
+
+    public static string SuggestSaveFileName(MessageItem msg)
+    {
+        string ext = GuessDocumentExtension(msg);
+        if (!string.IsNullOrWhiteSpace(msg.DocumentFileName))
+            return FileBrowserOverlay.SanitizeFatxFileName(msg.DocumentFileName, $"file_{msg.Id}", "." + ext);
+
+        string prefix = msg.MediaKind switch
+        {
+            MediaKind.Photo => "photo",
+            MediaKind.Video => "video",
+            MediaKind.VideoNote => "round",
+            MediaKind.Voice => "voice",
+            MediaKind.Audio => "audio",
+            MediaKind.Gif => "gif",
+            MediaKind.Sticker => "sticker",
+            _ => msg.HasPhotoMedia ? "photo" : "file",
+        };
+
+        return FileBrowserOverlay.SanitizeFatxFileName($"{prefix}_{msg.Id}.{ext}", prefix, "." + ext);
+    }
+
+    static async Task StreamCopyToFileAsync(string srcPath, string dstPath, Action<long, long>? onProgress, CancellationToken ct)
+    {
+        long total = 0;
+        try { total = new FileInfo(srcPath).Length; } catch { }
+        long copied = 0;
+        var buffer = new byte[4096];
+        using (var src = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 4096))
+        using (var dst = new FileStream(dstPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+        {
+            int read;
+            while ((read = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            {
+                await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                copied += read;
+                onProgress?.Invoke(copied, total);
+            }
+        }
+    }
+
+    public async Task<string?> SaveMessageMediaToFileAsync(
+        long chatId,
+        MessageItem msg,
+        string destDir,
+        string desiredFileName,
+        Action<long, long>? onProgress = null,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            Directory.CreateDirectory(destDir);
+        }
+        catch (Exception ex)
+        {
+            LastError = Loc.T($"Не удалось создать папку: {ex.Message}", $"Failed to create folder: {ex.Message}");
+            return null;
+        }
+
+        string finalPath = FileBrowserOverlay.EnsureUniquePath(destDir, desiredFileName);
+        string tmpPath = MakeShortTempPath(destDir);
+
+        try
+        {
+            if (msg.HasPhotoMedia && msg.PhotoMediaId != 0)
+            {
+                string cachedFull = Path.Combine(photoCacheDir, $"pf_{unchecked((ulong)msg.PhotoMediaId):x}.jpg");
+                string cachedThumb = Path.Combine(photoCacheDir, $"pt_{unchecked((ulong)msg.PhotoMediaId):x}.jpg");
+
+                Photo? photo = null;
+                if (!messagePhotosById.TryGetValue(msg.PhotoMediaId, out photo) && State == LoginState.Connected && client is not null)
+                    photo = await RefreshPhotoFromMessageAsync(chatId, (int)msg.Id, msg.PhotoMediaId, ct).ConfigureAwait(false);
+
+                if (photo is not null && State == LoginState.Connected && client is not null)
+                {
+                    PhotoSizeBase? largest = photo.sizes?.OfType<PhotoSize>().OrderBy(s => s.w).LastOrDefault();
+                    for (int attempt = 0; attempt < 2; attempt++)
+                    {
+                        try
+                        {
+                            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+                                await client.DownloadFileAsync(photo, fs, largest, (t, tot) => onProgress?.Invoke(t, tot)).ConfigureAwait(false);
+
+                            if (File.Exists(finalPath))
+                                File.Delete(finalPath);
+                            File.Move(tmpPath, finalPath);
+                            LastError = "";
+                            return finalPath;
+                        }
+                        catch (RpcException rex) when (attempt == 0 && rex.Message.Contains("FILE_REFERENCE", StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                            Photo? refreshed = await RefreshPhotoFromMessageAsync(chatId, (int)msg.Id, msg.PhotoMediaId, ct).ConfigureAwait(false);
+                            if (refreshed is null)
+                                break;
+                            photo = refreshed;
+                            largest = photo.sizes?.OfType<PhotoSize>().OrderBy(s => s.w).LastOrDefault();
+                        }
+                    }
+                }
+
+                string? fallbackCache = HasCachedFile(cachedFull) ? cachedFull : (HasCachedFile(cachedThumb) ? cachedThumb : null);
+                if (fallbackCache is not null)
+                {
+                    await StreamCopyToFileAsync(fallbackCache, tmpPath, onProgress, ct).ConfigureAwait(false);
+                    if (File.Exists(finalPath))
+                        File.Delete(finalPath);
+                    File.Move(tmpPath, finalPath);
+                    LastError = "";
+                    return finalPath;
+                }
+
+                LastError = Loc.T("Фото недоступно для сохранения.", "Photo is unavailable to save.");
+                return null;
+            }
+
+            if (msg.DocumentId != 0)
+            {
+                string ext = GuessDocumentExtension(msg);
+                string cachedDoc = Path.Combine(mediaCacheDir, $"m_{unchecked((ulong)msg.DocumentId):x}.{ext}");
+                if (HasCachedFile(cachedDoc))
+                {
+                    await StreamCopyToFileAsync(cachedDoc, tmpPath, onProgress, ct).ConfigureAwait(false);
+                    if (File.Exists(finalPath))
+                        File.Delete(finalPath);
+                    File.Move(tmpPath, finalPath);
+                    LastError = "";
+                    return finalPath;
+                }
+
+                if (State != LoginState.Connected || client is null)
+                {
+                    LastError = Loc.T("Нет подключения к Telegram.", "Not connected to Telegram.");
+                    return null;
+                }
+
+                Document? doc = null;
+                if (!messageDocumentsById.TryGetValue(msg.DocumentId, out doc) && !pickerDocumentsById.TryGetValue(msg.DocumentId, out doc))
+                    doc = await RefreshDocumentFromMessageAsync(chatId, (int)msg.Id, msg.DocumentId, ct).ConfigureAwait(false);
+
+                if (doc is null)
+                {
+                    LastError = Loc.T("Медиафайл недоступен.", "Media file unavailable.");
+                    return null;
+                }
+
+                if (doc.size > MaxSaveDownloadBytes)
+                {
+                    LastError = Loc.T("Файл слишком большой (> 512 МБ).", "File is too large (> 512 MB).");
+                    return null;
+                }
+
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    try
+                    {
+                        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
+                            await client.DownloadFileAsync(doc, fs, (PhotoSizeBase?)null, (t, tot) => onProgress?.Invoke(t, tot)).ConfigureAwait(false);
+
+                        if (File.Exists(finalPath))
+                            File.Delete(finalPath);
+                        File.Move(tmpPath, finalPath);
+                        LastError = "";
+                        return finalPath;
+                    }
+                    catch (RpcException rex) when (attempt == 0 && rex.Message.Contains("FILE_REFERENCE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                        Document? refreshed = await RefreshDocumentFromMessageAsync(chatId, (int)msg.Id, msg.DocumentId, ct).ConfigureAwait(false);
+                        if (refreshed is null)
+                            throw;
+                        doc = refreshed;
+                    }
+                }
+            }
+
+            LastError = Loc.T("В сообщении нет медиафайла.", "Message has no media file.");
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            LastError = Loc.T($"Ошибка сохранения: {ex.Message}", $"Save error: {ex.Message}");
+            return null;
+        }
     }
 
     async Task<Document?> RefreshDocumentFromMessageAsync(long chatId, int messageId, long docId, CancellationToken ct)
