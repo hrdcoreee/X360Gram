@@ -46,6 +46,10 @@ sealed class TelegramService : IDisposable
 
     static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     static readonly object FileWriteLock = new();
+    static int tempFileSeq;
+
+    static string MakeShortTempPath(string dir) =>
+        Path.Combine(dir, $"t{(uint)Interlocked.Increment(ref tempFileSeq):x}.tmp");
 
     public TelegramConfig Config { get; private set; }
     public LoginState State { get; private set; } = LoginState.NotConfigured;
@@ -367,7 +371,7 @@ sealed class TelegramService : IDisposable
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
-        string tmpPath = targetPath + ".tmp";
+        string tmpPath = MakeShortTempPath(string.IsNullOrEmpty(dir) ? AppContext.BaseDirectory : dir);
         using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096))
         {
             JsonSerializer.Serialize(fs, value, options);
@@ -1617,7 +1621,7 @@ sealed class TelegramService : IDisposable
         if (photoId == 0)
             return null;
 
-        string diskPath = Path.Combine(avatarCacheDir, $"{peerId}_{photoId}.jpg");
+        string diskPath = Path.Combine(avatarCacheDir, $"a_{unchecked((ulong)photoId):x}.jpg");
         if (HasCachedFile(diskPath))
             return diskPath;
 
@@ -1628,7 +1632,7 @@ sealed class TelegramService : IDisposable
             return null;
 
         await avatarSemaphore.WaitAsync(ct).ConfigureAwait(false);
-        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
+        string tmpPath = MakeShortTempPath(avatarCacheDir);
         try
         {
             if (HasCachedFile(diskPath))
@@ -1673,8 +1677,8 @@ sealed class TelegramService : IDisposable
 
     public async Task<string?> DownloadMessagePhotoFileAsync(long photoId, bool fullSize, CancellationToken ct = default)
     {
-        string suffix = fullSize ? "full" : "thumb";
-        string diskPath = Path.Combine(photoCacheDir, $"{photoId}_{suffix}.jpg");
+        string suffix = fullSize ? "f" : "t";
+        string diskPath = Path.Combine(photoCacheDir, $"p{suffix}_{unchecked((ulong)photoId):x}.jpg");
         if (HasCachedFile(diskPath))
             return diskPath;
 
@@ -1686,7 +1690,7 @@ sealed class TelegramService : IDisposable
             return null;
 
         await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
-        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
+        string tmpPath = MakeShortTempPath(photoCacheDir);
         try
         {
             if (HasCachedFile(diskPath))
@@ -1962,16 +1966,9 @@ sealed class TelegramService : IDisposable
         bool forceRedownload = false,
         CancellationToken ct = default)
     {
-        string diskPath = Path.Combine(photoCacheDir, $"doc_{docId}_thumb.bin");
-        if (!forceRedownload)
-        {
-            if (HasCachedFile(diskPath))
-                return diskPath;
-
-            string pickerPath = Path.Combine(photoCacheDir, $"pk_{docId}.bin");
-            if (HasCachedFile(pickerPath))
-                return pickerPath;
-        }
+        string diskPath = Path.Combine(photoCacheDir, $"d_{unchecked((ulong)docId):x}.bin");
+        if (!forceRedownload && HasCachedFile(diskPath))
+            return diskPath;
 
         if (State != LoginState.Connected || client is null)
             return null;
@@ -1990,7 +1987,7 @@ sealed class TelegramService : IDisposable
         }
 
         await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
-        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
+        string tmpPath = MakeShortTempPath(photoCacheDir);
         try
         {
             if (!forceRedownload && HasCachedFile(diskPath))
@@ -2029,7 +2026,7 @@ sealed class TelegramService : IDisposable
 
     public async Task<string?> DownloadPickerThumbFileAsync(long docId, CancellationToken ct = default)
     {
-        string diskPath = Path.Combine(photoCacheDir, $"pk_{docId}.bin");
+        string diskPath = Path.Combine(photoCacheDir, $"d_{unchecked((ulong)docId):x}.bin");
         if (HasCachedFile(diskPath))
             return diskPath;
 
@@ -2040,7 +2037,7 @@ sealed class TelegramService : IDisposable
             return null;
 
         await photoSemaphore.WaitAsync(ct).ConfigureAwait(false);
-        string tmpPath = $"{diskPath}.{Environment.TickCount & 0x7FFFFFFF}.tmp";
+        string tmpPath = MakeShortTempPath(photoCacheDir);
         try
         {
             if (HasCachedFile(diskPath))
@@ -2280,7 +2277,10 @@ sealed class TelegramService : IDisposable
         if (string.IsNullOrWhiteSpace(safeExt))
             safeExt = "bin";
 
-        string targetPath = Path.Combine(mediaCacheDir, $"{docId}.{safeExt}");
+        if (safeExt.Length > 6)
+            safeExt = safeExt[..6];
+
+        string targetPath = Path.Combine(mediaCacheDir, $"m_{unchecked((ulong)docId):x}.{safeExt}");
         try
         {
             if (File.Exists(targetPath) && new FileInfo(targetPath).Length > 0)
@@ -2303,7 +2303,7 @@ sealed class TelegramService : IDisposable
         }
 
         await docSemaphore.WaitAsync(ct).ConfigureAwait(false);
-        string tmpPath = targetPath + ".tmp";
+        string tmpPath = MakeShortTempPath(mediaCacheDir);
         try
         {
             Directory.CreateDirectory(mediaCacheDir);

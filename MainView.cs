@@ -4318,6 +4318,7 @@ sealed partial class MainView : UserControl
             {
                 SyncActiveChatToCache();
                 RebuildMessageViews(preserveScroll: true, scrollToBottom: false);
+                LoadVisibleMediaAround(Math.Clamp(prevAnchorIdx + filtered.Count, 0, Math.Max(0, loadedMessages.Count - 1)), radius: 12);
             }
             UpdateFooterLegend();
         }
@@ -6001,13 +6002,10 @@ sealed partial class MainView : UserControl
             Bitmap? bitmap = await DecodeBitmapFromFileAsync(path, decodeW, ct);
             if (bitmap is null && !ct.IsCancellationRequested)
             {
-                if (string.Equals(Path.GetFileName(path), $"doc_{docId}_thumb.bin", StringComparison.OrdinalIgnoreCase))
-                {
-                    try { File.Delete(path); } catch { }
-                    string? freshPath = await service.DownloadDocumentThumbFileAsync(docId, chatId, messageId, forceRedownload: true, ct);
-                    if (!ct.IsCancellationRequested && !string.IsNullOrEmpty(freshPath))
-                        bitmap = await DecodeBitmapFromFileAsync(freshPath, decodeW, ct);
-                }
+                try { if (File.Exists(path)) File.Delete(path); } catch { }
+                string? freshPath = await service.DownloadDocumentThumbFileAsync(docId, chatId, messageId, forceRedownload: true, ct);
+                if (!ct.IsCancellationRequested && !string.IsNullOrEmpty(freshPath))
+                    bitmap = await DecodeBitmapFromFileAsync(freshPath, decodeW, ct);
             }
             if (bitmap is null)
                 return;
