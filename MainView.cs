@@ -391,6 +391,7 @@ sealed partial class MainView : UserControl
         authScreen.IsVisible = mode == ScreenMode.Auth;
         chatsScreen.IsVisible = mode == ScreenMode.Chats;
         settingsScreen.IsVisible = mode == ScreenMode.Settings;
+        foldersBar.IsVisible = mode == ScreenMode.Chats;
         if (mode == ScreenMode.Chats && !connectionWatchTimer.IsEnabled)
             connectionWatchTimer.Start();
         UpdateStatusBadge();

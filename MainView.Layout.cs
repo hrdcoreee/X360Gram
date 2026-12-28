@@ -61,7 +61,10 @@ partial class MainView
     readonly Border foldersBar = new()
     {
         CornerRadius = new CornerRadius(8),
-        Padding = new Thickness(8, 5),
+        Padding = new Thickness(6, 2),
+        Margin = new Thickness(14, 0),
+        Background = Brushes.Transparent,
+        VerticalAlignment = VerticalAlignment.Center,
         ClipToBounds = true,
     };
 
@@ -193,7 +196,7 @@ partial class MainView
     readonly Grid chatsScreen = new()
     {
         Margin = new Thickness(14, 8),
-        RowDefinitions = new RowDefinitions("Auto,8,*"),
+        RowDefinitions = new RowDefinitions("*"),
         ColumnDefinitions = new ColumnDefinitions("366,10,*"),
     };
 
@@ -653,14 +656,10 @@ partial class MainView
         rightGrid.Children.Add(composeBar);
         messagesContainer.Child = rightGrid;
 
-        Grid.SetRow(foldersBar, 0);
-        Grid.SetColumn(foldersBar, 0);
-        Grid.SetColumnSpan(foldersBar, 3);
-        Grid.SetRow(chatsContainer, 2);
+        Grid.SetRow(chatsContainer, 0);
         Grid.SetColumn(chatsContainer, 0);
-        Grid.SetRow(messagesContainer, 2);
+        Grid.SetRow(messagesContainer, 0);
         Grid.SetColumn(messagesContainer, 2);
-        chatsScreen.Children.Add(foldersBar);
         chatsScreen.Children.Add(chatsContainer);
         chatsScreen.Children.Add(messagesContainer);
 
@@ -755,12 +754,20 @@ partial class MainView
         };
         proxyOverlay.Child = proxyCard;
 
-        topBar.Child = new DockPanel
+        var topLeft = new StackPanel
         {
-            LastChildFill = false,
-            Children = { appIconCircle, appTitleText, statusDot, searchBadge, statusText },
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { appIconCircle, appTitleText, statusDot, searchBadge },
         };
-        DockPanel.SetDock(statusText, Dock.Right);
+        var topGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+        Grid.SetColumn(topLeft, 0);
+        Grid.SetColumn(foldersBar, 1);
+        Grid.SetColumn(statusText, 2);
+        topGrid.Children.Add(topLeft);
+        topGrid.Children.Add(foldersBar);
+        topGrid.Children.Add(statusText);
+        topBar.Child = topGrid;
 
         footer.Child = footerLegend;
 
@@ -884,7 +891,7 @@ partial class MainView
         appIconCircle.Background = p.Accent;
         authEmblemCircle.Background = p.Accent;
         footer.Background = p.BgPanel;
-        foldersBar.Background = p.BgPanel;
+        foldersBar.Background = Brushes.Transparent;
         chatsContainer.Background = p.BgPanel;
         messagesContainer.Background = p.BgChat;
         chatHeaderBorder.Background = p.BgHeader;
