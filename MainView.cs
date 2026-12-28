@@ -232,8 +232,11 @@ sealed partial class MainView : UserControl
     CancellationTokenSource? photoLoadCts;
     CancellationTokenSource? qrCts;
     CancellationTokenSource? reconnectCts;
+    CancellationTokenSource? proxyReconnectCts;
     CancellationTokenSource? globalSearchCts;
     bool isReconnecting;
+    bool isProxyReconnecting;
+    int loadChatsSeq;
     TopLevel? attachedTopLevel;
 
     ScreenMode currentScreen = ScreenMode.Auth;
@@ -312,6 +315,7 @@ sealed partial class MainView : UserControl
             if (currentScreen == ScreenMode.Chats
                 && !isBusy
                 && !isReconnecting
+                && !isProxyReconnecting
                 && service.HasCredentials()
                 && service.HasSessionFile()
                 && (service.IsClientDisconnected || service.SyncState == SyncPhase.Offline || service.SyncState == SyncPhase.Connecting))
@@ -415,6 +419,7 @@ sealed partial class MainView : UserControl
         photoLoadCts?.Cancel();
         qrCts?.Cancel();
         reconnectCts?.Cancel();
+        proxyReconnectCts?.Cancel();
         globalSearchCts?.Cancel();
         avatarQueueTimer.Stop();
         connectionWatchTimer.Stop();
@@ -963,13 +968,13 @@ sealed partial class MainView : UserControl
 
     // ==================== PROXY MODAL ====================
 
-    void OpenProxyModal()
+    void OpenProxyModal(bool forceEnableToggle = false)
     {
         draftProxyUrl = service.Config.ProxyUrl;
         draftProxyUser = service.Config.ProxyUser;
         draftProxyPass = service.Config.ProxyPass;
-        draftProxyEnabled = service.Config.ProxyEnabled ?? !string.IsNullOrWhiteSpace(service.Config.ProxyUrl);
-        selectedProxyIndex = 0;
+        draftProxyEnabled = forceEnableToggle || (service.Config.ProxyEnabled ?? !string.IsNullOrWhiteSpace(service.Config.ProxyUrl));
+        selectedProxyIndex = (forceEnableToggle && string.IsNullOrWhiteSpace(draftProxyUrl)) ? 1 : 0;
 
         proxyEntries.Clear();
         proxyEntries.Add(new MenuRowEntry(
@@ -978,6 +983,40 @@ sealed partial class MainView : UserControl
             () =>
             {
                 draftProxyEnabled = !draftProxyEnabled;
+                if (!draftProxyEnabled)
+                {
+                    bool wasEnabled = service.Config.ProxyEnabled ?? !string.IsNullOrWhiteSpace(service.Config.ProxyUrl);
+                    string trimmedUrl = draftProxyUrl.Trim();
+                    if (!string.IsNullOrWhiteSpace(trimmedUrl)
+                        && TelegramService.TryNormalizeProxyUri(trimmedUrl, out _, out string normDisabled))
+                    {
+                        service.Config.ProxyUrl = normDisabled;
+                        draftProxyUrl = normDisabled;
+                    }
+                    service.Config.ProxyEnabled = false;
+                    ApplyProxyChange(changed: wasEnabled, closeModal: false);
+                    proxyStatusText.Text = Loc.T(
+                        "Прокси выключен. Переподключение напрямую...",
+                        "Proxy disabled. Reconnecting directly...");
+                }
+                else if (TelegramService.TryNormalizeProxyUri(draftProxyUrl.Trim(), out _, out string normalized))
+                {
+                    draftProxyUrl = normalized;
+                    service.Config.ProxyEnabled = true;
+                    service.Config.ProxyUrl = normalized;
+                    service.Config.ProxyUser = draftProxyUser.Trim();
+                    service.Config.ProxyPass = draftProxyPass;
+                    ApplyProxyChange(changed: true, closeModal: false);
+                    proxyStatusText.Text = Loc.T(
+                        $"Подключение через {service.ProxyLabel}...",
+                        $"Connecting via {service.ProxyLabel}...");
+                }
+                else
+                {
+                    proxyStatusText.Text = Loc.T(
+                        "Введите адрес SOCKS5 ниже (пример: 192.168.1.5:7897).",
+                        "Enter SOCKS5 address below (e.g. 192.168.1.5:7897).");
+                }
                 RenderMenuList(proxyItemsPanel, proxyEntries, selectedProxyIndex);
                 return Task.CompletedTask;
             },
@@ -997,12 +1036,9 @@ sealed partial class MainView : UserControl
         proxyEntries.Add(new MenuRowEntry(Loc.T("Пароль", "Password"), Loc.T("необязательно", "optional"), true, () => draftProxyPass, v => draftProxyPass = v));
         proxyEntries.Add(new MenuRowEntry(Loc.T("Сохранить и применить", "Save & apply"), true, SaveProxyModalAsync));
 
-        if (service.IsUsingProxy)
-            proxyEntries.Add(new MenuRowEntry(Loc.T("Выключить прокси", "Disable proxy"), false, DisableProxyModalAsync));
-        else if (!string.IsNullOrWhiteSpace(service.Config.ProxyUrl))
-            proxyEntries.Add(new MenuRowEntry(Loc.T("Включить сохранённый прокси", "Enable saved proxy"), false, EnableSavedProxyModalAsync));
-
-        proxyStatusText.Text = Loc.T("Изменения сохраняются в telegram.json.", "Changes are saved to telegram.json.");
+        proxyStatusText.Text = (forceEnableToggle && string.IsNullOrWhiteSpace(draftProxyUrl))
+            ? Loc.T("Введите адрес SOCKS5 ниже (пример: 192.168.1.5:7897).", "Enter SOCKS5 address below (e.g. 192.168.1.5:7897).")
+            : Loc.T("Изменения применяются сразу и сохраняются в telegram.json.", "Changes apply immediately and are saved to telegram.json.");
         RenderMenuList(proxyItemsPanel, proxyEntries, selectedProxyIndex);
         proxyOverlay.IsVisible = true;
         UpdateFooterLegend();
@@ -1045,65 +1081,117 @@ sealed partial class MainView : UserControl
         service.Config.ProxyUrl = trimmedUrl;
         service.Config.ProxyUser = trimmedUser;
         service.Config.ProxyPass = draftProxyPass;
-        ApplyProxyChange(changed);
+        ApplyProxyChange(changed, closeModal: true);
         return Task.CompletedTask;
     }
 
-    Task DisableProxyModalAsync()
+    Task ToggleProxyDirectFromSettingsAsync()
     {
-        service.Config.ProxyEnabled = false;
-        ApplyProxyChange(changed: true);
-        return Task.CompletedTask;
-    }
-
-    Task EnableSavedProxyModalAsync()
-    {
-        if (!TelegramService.TryNormalizeProxyUri(service.Config.ProxyUrl, out _, out string normalized))
+        if (service.IsUsingProxy)
         {
-            proxyStatusText.Text = Loc.T(
-                "Неверный адрес. Пример: 192.168.1.5:7897 или socks5://192.168.1.5:7897",
-                "Invalid address. Example: 192.168.1.5:7897 or socks5://192.168.1.5:7897");
+            service.Config.ProxyEnabled = false;
+            ApplyProxyChange(changed: true, closeModal: false);
             return Task.CompletedTask;
         }
 
-        service.Config.ProxyUrl = normalized;
-        service.Config.ProxyEnabled = true;
-        ApplyProxyChange(changed: true);
+        if (TelegramService.TryNormalizeProxyUri(service.Config.ProxyUrl, out _, out string normalized))
+        {
+            service.Config.ProxyUrl = normalized;
+            service.Config.ProxyEnabled = true;
+            ApplyProxyChange(changed: true, closeModal: false);
+            return Task.CompletedTask;
+        }
+
+        OpenProxyModal(forceEnableToggle: true);
         return Task.CompletedTask;
     }
 
-    void ApplyProxyChange(bool changed)
+    void ApplyProxyChange(bool changed, bool closeModal = true)
     {
         service.SaveConfig(service.Config, resetClient: changed);
-        CloseProxyModal();
+        if (closeModal)
+            CloseProxyModal();
+        else
+            UpdateAuthProxyChip();
+
         if (currentScreen == ScreenMode.Settings)
             RenderSettingsScreen();
 
-        if (changed && currentScreen != ScreenMode.Auth && service.HasCredentials() && service.HasSessionFile())
+        if (!changed)
+            return;
+
+        if (currentScreen == ScreenMode.Auth)
+        {
+            UpdateAuthProxyChip();
+            if (authStep == AuthStep.QrCode)
+                _ = RunQrAuthAsync();
+            return;
+        }
+
+        if (service.HasCredentials() && service.HasSessionFile())
         {
             reconnectCts?.Cancel();
+            proxyReconnectCts?.Cancel();
+            proxyReconnectCts?.Dispose();
+            proxyReconnectCts = new CancellationTokenSource();
+            CancellationToken ct = proxyReconnectCts.Token;
+
             ShowToast(
                 "X360Gram",
                 service.IsUsingProxy
                     ? Loc.T($"Прокси включён ({service.ProxyLabel})", $"Proxy enabled ({service.ProxyLabel})")
-                    : Loc.T("Прокси выключен", "Proxy disabled"));
-            _ = ReconnectAfterProxyChangeAsync();
+                    : Loc.T("Прокси выключен — переподключение...", "Proxy disabled — reconnecting..."));
+            _ = ReconnectAfterProxyChangeAsync(ct);
         }
     }
 
-    async Task ReconnectAfterProxyChangeAsync()
+    async Task ReconnectAfterProxyChangeAsync(CancellationToken ct)
     {
-        UpdateStatusBadge();
-        bool ok = await service.ReconnectAsync();
-        if (ok)
+        isProxyReconnecting = true;
+        try
         {
-            await LoadChatsAsync(preserveSelection: true);
-            if (activeChatId != 0)
-                await OpenSelectedChatAsync(forceRefresh: true);
+            UpdateStatusBadge();
+            bool ok = await service.ReconnectAsync(ct);
+            if (ct.IsCancellationRequested)
+                return;
+
+            if (ok)
+            {
+                UpdateStatusBadge();
+                if (proxyOverlay.IsVisible)
+                {
+                    proxyStatusText.Text = service.IsUsingProxy
+                        ? Loc.T($"Подключено через {service.ProxyLabel}.", $"Connected via {service.ProxyLabel}.")
+                        : Loc.T("Подключено напрямую.", "Connected directly.");
+                }
+                ShowToast(
+                    "X360Gram",
+                    service.IsUsingProxy
+                        ? Loc.T($"Подключено через {service.ProxyLabel}", $"Connected via {service.ProxyLabel}")
+                        : Loc.T("Подключено напрямую", "Connected directly"));
+
+                await LoadChatsAsync(preserveSelection: true, force: true);
+                if (activeChatId != 0 && !ct.IsCancellationRequested)
+                    await OpenSelectedChatAsync(forceRefresh: true);
+            }
+            else if (!service.IsAuthFailure)
+            {
+                UpdateStatusBadge();
+                string err = string.IsNullOrWhiteSpace(service.LastError)
+                    ? Loc.T("Не удалось подключиться", "Connection failed")
+                    : service.LastError;
+                if (proxyOverlay.IsVisible)
+                    proxyStatusText.Text = err;
+                ShowToast(Loc.T("Ошибка подключения", "Connection failed"), err);
+                StartReconnectLoop();
+            }
         }
-        else if (!service.IsAuthFailure)
+        catch (OperationCanceledException)
         {
-            StartReconnectLoop();
+        }
+        finally
+        {
+            isProxyReconnecting = false;
         }
     }
 
@@ -1419,11 +1507,23 @@ sealed partial class MainView : UserControl
         ShowToast("X360Gram", Loc.T("Кэш фото и медиа очищен", "Photo and media cache cleared"));
     }
 
+    void UpdateSettingsConnectionStatus()
+    {
+        if (service.SyncState == SyncPhase.Connecting || service.SyncState == SyncPhase.Offline || service.State == LoginState.Connecting)
+            profileStatusText.Text = Loc.T("соединение...", "connecting...");
+        else if (service.SyncState == SyncPhase.Updating)
+            profileStatusText.Text = Loc.T("обновление...", "updating...");
+        else if (service.IsUsingProxy)
+            profileStatusText.Text = Loc.T($"в сети · {service.ProxyLabel}", $"online · {service.ProxyLabel}");
+        else
+            profileStatusText.Text = Loc.T("в сети", "online");
+    }
+
     void RenderSettingsScreen()
     {
         string displayName = string.IsNullOrWhiteSpace(service.AccountName) ? Loc.T("Аккаунт Telegram", "Telegram Account") : service.AccountName;
         profileNameText.Text = displayName;
-        profileStatusText.Text = Loc.T("в сети", "online");
+        UpdateSettingsConnectionStatus();
 
         var metaParts = new List<string>();
         if (!string.IsNullOrWhiteSpace(service.AccountUsername))
@@ -1525,16 +1625,17 @@ sealed partial class MainView : UserControl
         }, toggleGetter: () => service.Config.NotificationsEnabled));
         AddEntry(new MenuRowEntry(
             Loc.T("Прокси (SOCKS5)", "Proxy (SOCKS5)"),
-            () => service.IsUsingProxy
-                ? service.ProxyLabel
-                : (!string.IsNullOrWhiteSpace(service.Config.ProxyUrl)
-                    ? Loc.T("Выключен (сохранён)", "Off (saved)")
-                    : Loc.T("Выключен", "Off")),
+            () => service.IsUsingProxy ? service.ProxyLabel : Loc.T("Выключен", "Off"),
+            ToggleProxyDirectFromSettingsAsync,
+            toggleGetter: () => service.IsUsingProxy));
+        AddEntry(new MenuRowEntry(
+            Loc.T("Настройки прокси", "Proxy settings"),
+            () => string.IsNullOrWhiteSpace(service.Config.ProxyUrl) ? Loc.T("Не задан", "Not set") : service.Config.ProxyUrl,
             () =>
-        {
-            OpenProxyModal();
-            return Task.CompletedTask;
-        }));
+            {
+                OpenProxyModal();
+                return Task.CompletedTask;
+            }));
         AddSection(Loc.T("ХРАНИЛИЩЕ И КЭШ", "STORAGE & CACHE"));
         AddEntry(new MenuRowEntry(
             Loc.T("Кэш по типам", "Cache breakdown"),
@@ -1666,6 +1767,7 @@ sealed partial class MainView : UserControl
         StopVoicePlayback();
         avatarQueueTimer.Stop();
         reconnectCts?.Cancel();
+        proxyReconnectCts?.Cancel();
         globalSearchCts?.Cancel();
         connectionWatchTimer.Stop();
         mediaPickerOverlay.Close();
@@ -2722,7 +2824,7 @@ sealed partial class MainView : UserControl
 
     void StartReconnectLoop()
     {
-        if (isReconnecting || currentScreen != ScreenMode.Chats || !service.HasCredentials() || !service.HasSessionFile())
+        if (isReconnecting || isProxyReconnecting || currentScreen == ScreenMode.Auth || !service.HasCredentials() || !service.HasSessionFile())
             return;
 
         reconnectCts?.Cancel();
@@ -2740,7 +2842,7 @@ sealed partial class MainView : UserControl
 
         try
         {
-            while (!ct.IsCancellationRequested && currentScreen == ScreenMode.Chats)
+            while (!ct.IsCancellationRequested && currentScreen != ScreenMode.Auth)
             {
                 UpdateStatusBadge();
                 bool ok = await service.ReconnectAsync(ct);
@@ -2749,7 +2851,7 @@ sealed partial class MainView : UserControl
 
                 if (ok)
                 {
-                    await LoadChatsAsync(preserveSelection: true);
+                    await LoadChatsAsync(preserveSelection: true, force: true);
                     if (activeChatId != 0)
                         await OpenSelectedChatAsync(forceRefresh: true);
                     return;
@@ -2796,77 +2898,89 @@ sealed partial class MainView : UserControl
         UpdateStatusBadge();
     }
 
-    async Task LoadChatsAsync(bool preserveSelection = false)
+    async Task LoadChatsAsync(bool preserveSelection = false, bool force = false)
     {
-        if (isBusy)
+        if (isBusy && !force)
             return;
 
+        int reqSeq = ++loadChatsSeq;
         isBusy = true;
         long previousActiveChatId = preserveSelection ? activeChatId : 0;
         UpdateStatusBadge();
 
-        List<ChatItem> loaded = await service.GetChatsAsync();
-
-        if (service.State == LoginState.Connected)
+        try
         {
-            allChats.Clear();
-            allChats.AddRange(loaded);
+            List<ChatItem> loaded = await service.GetChatsAsync();
+            if (reqSeq != loadChatsSeq)
+                return;
 
-            List<ChatFolder> loadedFolders = await service.GetFoldersAsync();
-            if (allChats.Any(c => c.IsArchived))
-                loadedFolders.Add(new ChatFolder { Id = -1, Title = Loc.T("Архив", "Archive"), IsArchive = true });
-
-            folders.Clear();
-            folders.AddRange(loadedFolders);
-            if (folders.Count == 0)
-                folders.Add(new ChatFolder { Id = 0, Title = Loc.T("Все", "All"), IsAllChats = true });
-
-            if (selectedFolderIndex >= folders.Count)
-                selectedFolderIndex = 0;
-
-            service.SaveCachedDialogs(allChats, folders);
-            _ = service.EnforceCacheSizeLimitAsync();
-            RebuildFolderCaches();
-            RenderFoldersBar(forceRebuild: true);
-            await ApplyActiveFolderAsync(openFirstChat: !preserveSelection || previousActiveChatId == 0);
-
-            if (preserveSelection && previousActiveChatId != 0)
+            if (service.State == LoginState.Connected)
             {
-                int idx = chats.FindIndex(c => c.Id == previousActiveChatId);
-                if (idx >= 0)
+                allChats.Clear();
+                allChats.AddRange(loaded);
+
+                List<ChatFolder> loadedFolders = await service.GetFoldersAsync();
+                if (reqSeq != loadChatsSeq)
+                    return;
+
+                if (allChats.Any(c => c.IsArchived))
+                    loadedFolders.Add(new ChatFolder { Id = -1, Title = Loc.T("Архив", "Archive"), IsArchive = true });
+
+                folders.Clear();
+                folders.AddRange(loadedFolders);
+                if (folders.Count == 0)
+                    folders.Add(new ChatFolder { Id = 0, Title = Loc.T("Все", "All"), IsAllChats = true });
+
+                if (selectedFolderIndex >= folders.Count)
+                    selectedFolderIndex = 0;
+
+                service.SaveCachedDialogs(allChats, folders);
+                _ = service.EnforceCacheSizeLimitAsync();
+                RebuildFolderCaches();
+                RenderFoldersBar(forceRebuild: true);
+                await ApplyActiveFolderAsync(openFirstChat: !preserveSelection || previousActiveChatId == 0);
+
+                if (preserveSelection && previousActiveChatId != 0)
                 {
-                    chatListGrid.SelectedIndex = idx;
-                    selectedChatIndex = idx;
-                    if (string.IsNullOrWhiteSpace(searchQuery))
-                        folderSelectedChatIds[selectedFolderIndex] = previousActiveChatId;
+                    int idx = chats.FindIndex(c => c.Id == previousActiveChatId);
+                    if (idx >= 0)
+                    {
+                        chatListGrid.SelectedIndex = idx;
+                        selectedChatIndex = idx;
+                        if (string.IsNullOrWhiteSpace(searchQuery))
+                            folderSelectedChatIds[selectedFolderIndex] = previousActiveChatId;
+                    }
                 }
+
+                UpdateStatusBadge();
+                UpdatePanelFocus();
             }
-
-            UpdateStatusBadge();
-            UpdatePanelFocus();
+            else if (!service.IsAuthFailure && service.HasSessionFile()
+                && service.State != LoginState.NotConfigured
+                && service.State != LoginState.NeedCode
+                && service.State != LoginState.NeedPassword)
+            {
+                // Transient network / proxy failure: keep cached chats visible and show connecting state.
+                UpdateStatusBadge();
+                StartReconnectLoop();
+            }
+            else
+            {
+                chats.Clear();
+                folders.Clear();
+                folderChatCache.Clear();
+                folderSelectedChatIds.Clear();
+                folderUnreadCounts.Clear();
+                chatListGrid.Items = Array.Empty<object>();
+                RenderFoldersBar(forceRebuild: true);
+                ShowAuth(service.HasCredentials() ? AuthStep.Method : AuthStep.ApiKeys, service.LastError);
+            }
         }
-        else if (!service.IsAuthFailure && service.HasSessionFile()
-            && service.State != LoginState.NotConfigured
-            && service.State != LoginState.NeedCode
-            && service.State != LoginState.NeedPassword)
+        finally
         {
-            // Transient network / proxy failure: keep cached chats visible and show connecting state.
-            UpdateStatusBadge();
-            StartReconnectLoop();
+            if (reqSeq == loadChatsSeq)
+                isBusy = false;
         }
-        else
-        {
-            chats.Clear();
-            folders.Clear();
-            folderChatCache.Clear();
-            folderSelectedChatIds.Clear();
-            folderUnreadCounts.Clear();
-            chatListGrid.Items = Array.Empty<object>();
-            RenderFoldersBar(forceRebuild: true);
-            ShowAuth(service.HasCredentials() ? AuthStep.Method : AuthStep.ApiKeys, service.LastError);
-        }
-
-        isBusy = false;
     }
 
     static bool IsChatPinnedInFolder(ChatFolder folder, long chatId, bool chatIsPinned) =>
@@ -3600,6 +3714,9 @@ sealed partial class MainView : UserControl
 
     void UpdateStatusBadge()
     {
+        if (currentScreen == ScreenMode.Settings)
+            UpdateSettingsConnectionStatus();
+
         ThemePalette p = AppTheme.Current;
         if (currentScreen == ScreenMode.Chats)
         {

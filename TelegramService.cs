@@ -135,6 +135,12 @@ sealed class TelegramService : IDisposable
 
     public bool IsClientDisconnected => client is null || client.Disconnected;
 
+    readonly object clientSync = new();
+    readonly SemaphoreSlim connectLock = new(1, 1);
+    CancellationTokenSource? clientCts;
+    Func<IObject, Task>? clientOtherHandler;
+    int clientGeneration;
+
     Client? client;
     bool resumeOnlyMode;
     bool defaultUsersMuted;
@@ -488,12 +494,34 @@ sealed class TelegramService : IDisposable
 
     void ResetClient()
     {
-        if (client is not null)
+        Client? oldClient;
+        CancellationTokenSource? oldCts;
+        Func<IObject, Task>? oldOtherHandler;
+        lock (clientSync)
         {
-            client.OnUpdates -= HandleUpdatesAsync;
-            client.OnOther -= HandleOtherAsync;
-            client.Dispose();
+            Interlocked.Increment(ref clientGeneration);
+            oldCts = clientCts;
+            clientCts = null;
+            oldClient = client;
             client = null;
+            oldOtherHandler = clientOtherHandler;
+            clientOtherHandler = null;
+        }
+
+        if (oldCts is not null)
+        {
+            try { oldCts.Cancel(); } catch { }
+            try { oldCts.Dispose(); } catch { }
+        }
+
+        if (oldClient is not null)
+        {
+            try { oldClient.OnUpdates -= HandleUpdatesAsync; } catch { }
+            if (oldOtherHandler is not null)
+            {
+                try { oldClient.OnOther -= oldOtherHandler; } catch { }
+            }
+            try { oldClient.Dispose(); } catch { }
         }
         peersById.Clear();
         peerInfosById.Clear();
@@ -515,20 +543,51 @@ sealed class TelegramService : IDisposable
     Client CreateClient()
     {
         var c = new Client(GetWTelegramConfig);
-        if (IsUsingProxy && TryNormalizeProxyUri(Config.ProxyUrl, out Uri? proxyUri, out _) && proxyUri is not null)
+        var cts = new CancellationTokenSource();
+        CancellationToken token = cts.Token;
+
+        bool useProxy = IsUsingProxy && TryNormalizeProxyUri(Config.ProxyUrl, out Uri? proxyUri, out _) && proxyUri is not null;
+        if (useProxy)
         {
+            TryNormalizeProxyUri(Config.ProxyUrl, out Uri? proxyUriNonNull, out _);
             string user = Config.ProxyUser;
             string pass = Config.ProxyPass;
             c.TcpHandler = (address, port) =>
-                Socks5Connector.ConnectAsync(proxyUri, user, pass, address, port);
+                Socks5Connector.ConnectAsync(proxyUriNonNull!, user, pass, address, port, token);
         }
+        else
+        {
+            c.TcpHandler = (address, port) =>
+                Socks5Connector.ConnectDirectAsync(address, port, token);
+        }
+
+        int gen;
+        Func<IObject, Task> otherHandler;
+        CancellationTokenSource? prevCts;
+        lock (clientSync)
+        {
+            gen = Volatile.Read(ref clientGeneration);
+            prevCts = clientCts;
+            clientCts = cts;
+            otherHandler = obj => HandleOtherAsync(obj, gen);
+            clientOtherHandler = otherHandler;
+        }
+        if (prevCts is not null)
+        {
+            try { prevCts.Cancel(); } catch { }
+            try { prevCts.Dispose(); } catch { }
+        }
+
         c.OnUpdates += HandleUpdatesAsync;
-        c.OnOther += HandleOtherAsync;
+        c.OnOther += otherHandler;
         return c;
     }
 
-    Task HandleOtherAsync(IObject obj)
+    Task HandleOtherAsync(IObject obj, int expectedGen)
     {
+        if (Volatile.Read(ref clientGeneration) != expectedGen)
+            return Task.CompletedTask;
+
         if (obj is ReactorError re)
         {
             SetSyncState(SyncPhase.Connecting);
@@ -620,10 +679,15 @@ sealed class TelegramService : IDisposable
         }
     }
 
-    static bool IsCorruptedSessionException(Exception ex) =>
-        ex is ArgumentNullException
-        || ex.Message.Contains("session file", StringComparison.OrdinalIgnoreCase)
-        || ex.Message.Contains("api_hash/id/key", StringComparison.OrdinalIgnoreCase);
+    static bool IsCorruptedSessionException(Exception ex)
+    {
+        if (ex is IOException || ex is ObjectDisposedException || ex is OperationCanceledException)
+            return false;
+
+        return ex is ArgumentNullException
+            || ex.Message.Contains("session file", StringComparison.OrdinalIgnoreCase)
+            || ex.Message.Contains("api_hash/id/key", StringComparison.OrdinalIgnoreCase);
+    }
 
     void CaptureAccountProfile(User me)
     {
@@ -923,78 +987,119 @@ sealed class TelegramService : IDisposable
             return State;
         }
 
-        State = LoginState.Connecting;
-        SetSyncState(SyncPhase.Connecting);
-        LastError = "";
-
+        await connectLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            client ??= CreateClient();
-            ct.ThrowIfCancellationRequested();
+            if (client?.User is not null && State == LoginState.Connected)
+                return State;
 
-            if (client.UserId == 0)
+            State = LoginState.Connecting;
+            SetSyncState(SyncPhase.Connecting);
+            LastError = "";
+
+            Client activeClient;
+            int myGen;
+            CancellationTokenSource? localCts;
+            lock (clientSync)
             {
-                IsAuthFailure = true;
-                State = LoginState.NotConfigured;
-                SetSyncState(SyncPhase.Idle);
+                client ??= CreateClient();
+                activeClient = client;
+                myGen = Volatile.Read(ref clientGeneration);
+                localCts = clientCts;
+            }
+
+            using CancellationTokenRegistration ctReg = ct.Register(() =>
+            {
+                try { localCts?.Cancel(); } catch { }
+            });
+
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+
+                if (activeClient.UserId == 0)
+                {
+                    if (Volatile.Read(ref clientGeneration) != myGen)
+                        return State;
+                    IsAuthFailure = true;
+                    State = LoginState.NotConfigured;
+                    SetSyncState(SyncPhase.Idle);
+                    LastError = "";
+                    return State;
+                }
+
+                resumeOnlyMode = true;
+                User me;
+                try
+                {
+                    me = await activeClient.LoginUserIfNeeded(reloginOnFailedResume: false).ConfigureAwait(false);
+                }
+                finally
+                {
+                    resumeOnlyMode = false;
+                }
+
+                if (Volatile.Read(ref clientGeneration) != myGen || ct.IsCancellationRequested)
+                    return State;
+
+                if (me is null)
+                {
+                    IsAuthFailure = true;
+                    State = LoginState.NotConfigured;
+                    SetSyncState(SyncPhase.Idle);
+                    LastError = Loc.T("Сессия истекла или недействительна. Войдите заново.", "Session expired or invalid. Please sign in again.");
+                    return State;
+                }
+
+                CaptureAccountProfile(me);
+                State = LoginState.Connected;
                 LastError = "";
                 return State;
             }
-
-            resumeOnlyMode = true;
-            User me;
-            try
+            catch (Exception ex) when (IsCorruptedSessionException(ex))
             {
-                me = await client.LoginUserIfNeeded(reloginOnFailedResume: false).ConfigureAwait(false);
-            }
-            finally
-            {
-                resumeOnlyMode = false;
-            }
-
-            if (me is null)
-            {
+                if (Volatile.Read(ref clientGeneration) != myGen)
+                    return State;
+                ResetClient();
+                DeleteSessionFile();
                 IsAuthFailure = true;
                 State = LoginState.NotConfigured;
                 SetSyncState(SyncPhase.Idle);
-                LastError = Loc.T("Сессия истекла или недействительна. Войдите заново.", "Session expired or invalid. Please sign in again.");
+                LastError = Loc.T("Файл сессии был повреждён и сброшен. Войдите заново.", "Session file was corrupted and reset. Please sign in again.");
                 return State;
             }
-
-            CaptureAccountProfile(me);
-            State = LoginState.Connected;
-            LastError = "";
-            return State;
+            catch (Exception ex) when (
+                ex.Message.Contains("AUTH_KEY_UNREGISTERED", StringComparison.OrdinalIgnoreCase)
+                || ex.Message.Contains("SESSION_REVOKED", StringComparison.OrdinalIgnoreCase)
+                || ex.Message.Contains("USER_DEACTIVATED", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Volatile.Read(ref clientGeneration) != myGen)
+                    return State;
+                ResetClient();
+                DeleteSessionFile();
+                IsAuthFailure = true;
+                State = LoginState.NotConfigured;
+                SetSyncState(SyncPhase.Idle);
+                LastError = Loc.T("Сессия отозвана. Войдите заново.", "Session was revoked. Please sign in again.");
+                return State;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || Volatile.Read(ref clientGeneration) != myGen)
+            {
+                return State;
+            }
+            catch (Exception ex)
+            {
+                if (Volatile.Read(ref clientGeneration) != myGen || ct.IsCancellationRequested)
+                    return State;
+                State = LoginState.Error;
+                SetSyncState(SyncPhase.Offline);
+                LastError = ex.Message;
+                return State;
+            }
         }
-        catch (Exception ex) when (IsCorruptedSessionException(ex))
+        finally
         {
-            ResetClient();
-            DeleteSessionFile();
-            IsAuthFailure = true;
-            State = LoginState.NotConfigured;
-            SetSyncState(SyncPhase.Idle);
-            LastError = Loc.T("Файл сессии был повреждён и сброшен. Войдите заново.", "Session file was corrupted and reset. Please sign in again.");
-            return State;
-        }
-        catch (Exception ex) when (
-            ex.Message.Contains("AUTH_KEY_UNREGISTERED", StringComparison.OrdinalIgnoreCase)
-            || ex.Message.Contains("SESSION_REVOKED", StringComparison.OrdinalIgnoreCase)
-            || ex.Message.Contains("USER_DEACTIVATED", StringComparison.OrdinalIgnoreCase))
-        {
-            ResetClient();
-            DeleteSessionFile();
-            IsAuthFailure = true;
-            State = LoginState.NotConfigured;
-            SetSyncState(SyncPhase.Idle);
-            LastError = Loc.T("Сессия отозвана. Войдите заново.", "Session was revoked. Please sign in again.");
-            return State;
-        }
-        catch (Exception ex)
-        {
-            State = LoginState.Error;
-            SetSyncState(SyncPhase.Offline);
-            LastError = ex.Message;
-            return State;
+            connectLock.Release();
         }
     }
 
@@ -1394,13 +1499,17 @@ sealed class TelegramService : IDisposable
     public async Task<List<ChatItem>> GetChatsAsync(CancellationToken ct = default)
     {
         LoginState state = await ConnectAsync(ct).ConfigureAwait(false);
-        if (state != LoginState.Connected || client is null)
+        Client? activeClient = client;
+        int myGen = Volatile.Read(ref clientGeneration);
+        if (state != LoginState.Connected || activeClient is null)
             return new List<ChatItem>();
 
         try
         {
             SetSyncState(SyncPhase.Updating);
-            Messages_Dialogs dialogs = await client.Messages_GetAllDialogs().ConfigureAwait(false);
+            Messages_Dialogs dialogs = await activeClient.Messages_GetAllDialogs().ConfigureAwait(false);
+            if (Volatile.Read(ref clientGeneration) != myGen || ct.IsCancellationRequested)
+                return new List<ChatItem>();
             peersById.Clear();
             peerInfosById.Clear();
             readOutboxMaxByChat.Clear();
@@ -1532,6 +1641,8 @@ sealed class TelegramService : IDisposable
         }
         catch (Exception ex)
         {
+            if (Volatile.Read(ref clientGeneration) != myGen || ct.IsCancellationRequested)
+                return new List<ChatItem>();
             State = LoginState.Error;
             SetSyncState(SyncPhase.Offline);
             LastError = ex.Message;
