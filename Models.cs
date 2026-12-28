@@ -217,6 +217,30 @@ sealed class MessageItem
     public int RepliesCount { get; set; }
     public bool HasComments { get; set; }
     public List<ReactionItem>? Reactions { get; set; }
+    public List<TextEntitySpan>? Entities { get; set; }
+}
+
+enum TextEntityKind
+{
+    Bold,
+    Italic,
+    Code,
+    Pre,
+    Underline,
+    Strike,
+    Blockquote,
+    Spoiler,
+    Mention,
+    Url,
+    TextUrl,
+}
+
+sealed class TextEntitySpan
+{
+    public int Offset { get; set; }
+    public int Length { get; set; }
+    public TextEntityKind Kind { get; set; }
+    public string Url { get; set; } = "";
 }
 
 sealed class ReactionItem

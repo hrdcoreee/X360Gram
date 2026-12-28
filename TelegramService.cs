@@ -2747,6 +2747,174 @@ sealed class TelegramService : IDisposable
         return concrete.LastOrDefault(s => s.w <= 1280) ?? concrete[^1];
     }
 
+    static List<TextEntitySpan>? MapTextEntities(string? rawText, string cleanText, MessageEntity[]? entities)
+    {
+        if (entities is null || entities.Length == 0 || string.IsNullOrEmpty(rawText) || string.IsNullOrEmpty(cleanText))
+            return null;
+
+        int leadingTrim = 0;
+        while (leadingTrim < rawText.Length && char.IsWhiteSpace(rawText[leadingTrim]))
+            leadingTrim++;
+
+        var list = new List<TextEntitySpan>();
+        for (int i = 0; i < entities.Length; i++)
+        {
+            MessageEntity ent = entities[i];
+            if (ent.length <= 0)
+                continue;
+
+            TextEntityKind? kind = ent switch
+            {
+                MessageEntityBold => TextEntityKind.Bold,
+                MessageEntityItalic => TextEntityKind.Italic,
+                MessageEntityCode => TextEntityKind.Code,
+                MessageEntityPre => TextEntityKind.Pre,
+                MessageEntityUnderline => TextEntityKind.Underline,
+                MessageEntityStrike => TextEntityKind.Strike,
+                MessageEntityBlockquote => TextEntityKind.Blockquote,
+                MessageEntitySpoiler => TextEntityKind.Spoiler,
+                MessageEntityMention => TextEntityKind.Mention,
+                MessageEntityUrl => TextEntityKind.Url,
+                MessageEntityTextUrl => TextEntityKind.TextUrl,
+                _ => null,
+            };
+            if (kind is null)
+                continue;
+
+            int rawStart = Math.Clamp(ent.offset, 0, rawText.Length);
+            int rawEnd = Math.Clamp(ent.offset + ent.length, rawStart, rawText.Length);
+            int start = rawStart - leadingTrim;
+            int end = rawEnd - leadingTrim;
+            if (rawText.IndexOf('\r') >= 0)
+            {
+                int crBeforeStart = 0;
+                for (int k = 0; k < rawStart; k++)
+                    if (rawText[k] == '\r') crBeforeStart++;
+                int crBeforeEnd = crBeforeStart;
+                for (int k = rawStart; k < rawEnd; k++)
+                    if (rawText[k] == '\r') crBeforeEnd++;
+                start -= crBeforeStart;
+                end -= crBeforeEnd;
+            }
+
+            start = Math.Clamp(start, 0, cleanText.Length);
+            end = Math.Clamp(end, start, cleanText.Length);
+            if (end <= start)
+                continue;
+
+            string url = ent is MessageEntityTextUrl tu ? (tu.url ?? "") : "";
+            list.Add(new TextEntitySpan
+            {
+                Offset = start,
+                Length = end - start,
+                Kind = kind.Value,
+                Url = url,
+            });
+        }
+
+        return list.Count > 0 ? list : null;
+    }
+
+    public async Task<ChatItem?> ResolveUsernameAsync(string username, CancellationToken ct = default)
+    {
+        if (State != LoginState.Connected || client is null || string.IsNullOrWhiteSpace(username))
+            return null;
+
+        string clean = username.Trim();
+        if (clean.StartsWith("https://t.me/", StringComparison.OrdinalIgnoreCase))
+            clean = clean["https://t.me/".Length..];
+        else if (clean.StartsWith("http://t.me/", StringComparison.OrdinalIgnoreCase))
+            clean = clean["http://t.me/".Length..];
+        else if (clean.StartsWith("t.me/", StringComparison.OrdinalIgnoreCase))
+            clean = clean["t.me/".Length..];
+        clean = clean.TrimStart('@');
+        int slash = clean.IndexOfAny(new[] { '/', '?' });
+        if (slash >= 0)
+            clean = clean[..slash];
+        if (string.IsNullOrWhiteSpace(clean) || clean.StartsWith('+'))
+            return null;
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            Contacts_ResolvedPeer resolved = await client.Contacts_ResolveUsername(clean).ConfigureAwait(false);
+            IngestUsersAndChats(resolved.users, resolved.chats);
+
+            IPeerInfo? info = resolved.UserOrChat;
+            if (info is null || resolved.peer is null)
+                return null;
+
+            long id = resolved.peer.ID;
+            peersById[id] = info.ToInputPeer();
+            peerInfosById[id] = info;
+
+            string title = info switch
+            {
+                User u => TextSanitizer.CleanName(FormatUserName(u), u.username, $"@{clean}"),
+                ChatBase c => TextSanitizer.CleanName(c.Title, fallback: $"@{clean}"),
+                _ => $"@{clean}",
+            };
+
+            bool isUser = false, isContact = false, isBot = false, isGroup = false, isChannel = false, hasPhoto = false;
+            long photoId = 0;
+            int members = 0;
+            string subtitle = $"@{clean}";
+
+            switch (info)
+            {
+                case User u:
+                    isUser = true;
+                    isContact = u.flags.HasFlag(User.Flags.contact);
+                    isBot = u.flags.HasFlag(User.Flags.bot);
+                    if (u.photo is UserProfilePhoto up) { hasPhoto = true; photoId = up.photo_id; }
+                    break;
+                case Channel ch:
+                    isChannel = ch.IsChannel;
+                    isGroup = !ch.IsChannel;
+                    members = ch.participants_count;
+                    if (ch.photo is ChatPhoto cp) { hasPhoto = true; photoId = cp.photo_id; }
+                    if (members > 0)
+                        subtitle = $"@{clean} · {FormatMembersSubtitle(members, 0, isChannel)}";
+                    break;
+                case Chat c:
+                    isGroup = true;
+                    members = c.participants_count;
+                    if (c.photo is ChatPhoto cp2) { hasPhoto = true; photoId = cp2.photo_id; }
+                    if (members > 0)
+                        subtitle = FormatMembersSubtitle(members, 0, false);
+                    break;
+            }
+
+            return new ChatItem
+            {
+                Id = id,
+                Title = title,
+                Subtitle = subtitle,
+                LastMessage = subtitle,
+                Initials = TextSanitizer.BuildInitials(title),
+                AccentHex = AvatarColorFor(id),
+                IsUser = isUser,
+                IsContact = isContact,
+                IsBot = isBot,
+                IsGroup = isGroup,
+                IsChannel = isChannel,
+                HasPhoto = hasPhoto,
+                PhotoId = photoId,
+                ParticipantsCount = members,
+                CanSendMessages = ComputeCanSendMessages(info),
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return null;
+        }
+    }
+
     public async Task<List<ChatItem>> SearchGlobalChatsAsync(string query, int limit = 15, CancellationToken ct = default)
     {
         var results = new List<ChatItem>();
@@ -3305,6 +3473,7 @@ sealed class TelegramService : IDisposable
         }
 
         item.Reactions = MapReactions(m.reactions);
+        item.Entities = MapTextEntities(m.message, item.Text, m.entities);
 
         if (m.reply_markup is ReplyInlineMarkup rim && rim.rows is { Length: > 0 })
         {

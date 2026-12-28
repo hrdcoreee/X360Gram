@@ -1319,6 +1319,7 @@ sealed partial class MainView : UserControl
         service.ClearDiskCache();
         DisposeAllPhotoBitmaps();
         ClearChatHistoryCache();
+        revealedSpoilerMsgIds.Clear();
         RenderSettingsScreen();
         return Task.CompletedTask;
     }
@@ -1338,6 +1339,7 @@ sealed partial class MainView : UserControl
         DisposeAllPhotoBitmaps();
         ResetAvatarBitmaps();
         ClearChatHistoryCache();
+        revealedSpoilerMsgIds.Clear();
         folderChatCache.Clear();
         folderSelectedChatIds.Clear();
         folderTabUis.Clear();
@@ -3637,6 +3639,29 @@ sealed partial class MainView : UserControl
             }));
         }
 
+        if (HasUnrevealedSpoiler(msg))
+        {
+            actionEntries.Add(new MenuRowEntry(Loc.T("Показать спойлер", "Reveal spoiler"), true, () =>
+            {
+                CloseActionModal();
+                revealedSpoilerMsgIds.Add(msg.Id);
+                UpdateSingleMessageView(loadedMessages.IndexOf(msg));
+                return Task.CompletedTask;
+            }));
+        }
+
+        List<string> usernames = ExtractMessageUsernames(msg);
+        for (int i = 0; i < usernames.Count && i < 3; i++)
+        {
+            string uName = usernames[i];
+            actionEntries.Add(new MenuRowEntry(Loc.T($"Открыть @{uName}", $"Open @{uName}"), false, () =>
+            {
+                CloseActionModal();
+                _ = OpenChatByUsernameAsync(uName);
+                return Task.CompletedTask;
+            }));
+        }
+
         if (HasSaveableMedia(msg))
         {
             actionEntries.Add(new MenuRowEntry(Loc.T("Сохранить на диск...", "Save to disk..."), false, () =>
@@ -4994,13 +5019,7 @@ sealed partial class MainView : UserControl
                 && !hasReply
                 && string.IsNullOrWhiteSpace(msg.ForwardedFrom)
                 && IsJumboEmojiMessage(msg.Text);
-            messageTextBlock = new TextBlock
-            {
-                Text = msg.Text,
-                FontSize = isJumboEmoji ? AppTheme.Fs(32) : AppTheme.Fs(17),
-                Foreground = Brushes.White,
-                TextWrapping = TextWrapping.Wrap,
-            };
+            messageTextBlock = BuildFormattedMessageTextBlock(msg, isJumboEmoji);
         }
 
         var timeText = new TextBlock
@@ -5694,6 +5713,207 @@ sealed partial class MainView : UserControl
         return $"{total / 60}:{total % 60:00}";
     }
 
+    readonly HashSet<long> revealedSpoilerMsgIds = new();
+
+    bool HasUnrevealedSpoiler(MessageItem msg)
+    {
+        if (msg.Entities is null || revealedSpoilerMsgIds.Contains(msg.Id))
+            return false;
+        for (int i = 0; i < msg.Entities.Count; i++)
+        {
+            if (msg.Entities[i].Kind == TextEntityKind.Spoiler)
+                return true;
+        }
+        return false;
+    }
+
+    static List<string> ExtractMessageUsernames(MessageItem msg)
+    {
+        var result = new List<string>();
+        if (msg.Entities is null || string.IsNullOrEmpty(msg.Text))
+            return result;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < msg.Entities.Count; i++)
+        {
+            TextEntitySpan span = msg.Entities[i];
+            if (span.Offset < 0 || span.Offset + span.Length > msg.Text.Length)
+                continue;
+
+            string candidate = "";
+            if (span.Kind == TextEntityKind.Mention)
+            {
+                candidate = msg.Text.Substring(span.Offset, span.Length).TrimStart('@');
+            }
+            else if (span.Kind == TextEntityKind.Url || span.Kind == TextEntityKind.TextUrl)
+            {
+                string rawUrl = span.Kind == TextEntityKind.TextUrl
+                    ? span.Url
+                    : msg.Text.Substring(span.Offset, span.Length);
+                candidate = ParseUsernameFromUrl(rawUrl);
+            }
+
+            if (candidate.Length >= 4 && candidate.Length <= 32 && seen.Add(candidate))
+                result.Add(candidate);
+        }
+
+        return result;
+    }
+
+    static string ParseUsernameFromUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return "";
+
+        string u = url.Trim();
+        int idx = u.IndexOf("t.me/", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+            return "";
+
+        string rest = u[(idx + 5)..];
+        if (rest.StartsWith("+", StringComparison.Ordinal) || rest.StartsWith("c/", StringComparison.OrdinalIgnoreCase) || rest.StartsWith("joinchat/", StringComparison.OrdinalIgnoreCase))
+            return "";
+
+        int cut = rest.IndexOfAny(new[] { '/', '?', '#', ' ', '\n' });
+        if (cut >= 0)
+            rest = rest[..cut];
+        rest = rest.TrimStart('@');
+        for (int i = 0; i < rest.Length; i++)
+        {
+            char c = rest[i];
+            if (!char.IsAsciiLetterOrDigit(c) && c != '_')
+                return "";
+        }
+        return rest;
+    }
+
+    TextBlock BuildFormattedMessageTextBlock(MessageItem msg, bool isJumboEmoji)
+    {
+        var tb = new TextBlock
+        {
+            FontSize = isJumboEmoji ? AppTheme.Fs(32) : AppTheme.Fs(17),
+            Foreground = Brushes.White,
+            TextWrapping = TextWrapping.Wrap,
+        };
+
+        if (isJumboEmoji || msg.Entities is null || msg.Entities.Count == 0 || string.IsNullOrEmpty(msg.Text))
+        {
+            tb.Text = msg.Text;
+            return tb;
+        }
+
+        bool spoilersHidden = !revealedSpoilerMsgIds.Contains(msg.Id);
+        int len = msg.Text.Length;
+        var cuts = new SortedSet<int> { 0, len };
+        for (int i = 0; i < msg.Entities.Count; i++)
+        {
+            TextEntitySpan sp = msg.Entities[i];
+            int s = Math.Clamp(sp.Offset, 0, len);
+            int e = Math.Clamp(sp.Offset + sp.Length, s, len);
+            if (e > s)
+            {
+                cuts.Add(s);
+                cuts.Add(e);
+            }
+        }
+
+        var points = new List<int>(cuts);
+        ThemePalette p = AppTheme.Current;
+        IBrush codeBrush = new SolidColorBrush(Color.FromRgb(0x9C, 0xDC, 0xFE));
+        IBrush spoilerBrush = new SolidColorBrush(Color.FromRgb(0x55, 0x62, 0x70));
+
+        tb.Inlines = new Avalonia.Controls.Documents.InlineCollection();
+        for (int i = 0; i < points.Count - 1; i++)
+        {
+            int s = points[i];
+            int e = points[i + 1];
+            if (e <= s)
+                continue;
+
+            bool bold = false, italic = false, code = false, underline = false, strike = false, quote = false, spoiler = false, link = false;
+            for (int j = 0; j < msg.Entities.Count; j++)
+            {
+                TextEntitySpan sp = msg.Entities[j];
+                if (sp.Offset <= s && sp.Offset + sp.Length >= e)
+                {
+                    switch (sp.Kind)
+                    {
+                        case TextEntityKind.Bold: bold = true; break;
+                        case TextEntityKind.Italic: italic = true; break;
+                        case TextEntityKind.Code:
+                        case TextEntityKind.Pre: code = true; break;
+                        case TextEntityKind.Underline: underline = true; break;
+                        case TextEntityKind.Strike: strike = true; break;
+                        case TextEntityKind.Blockquote: quote = true; break;
+                        case TextEntityKind.Spoiler: spoiler = true; break;
+                        case TextEntityKind.Mention:
+                        case TextEntityKind.Url:
+                        case TextEntityKind.TextUrl: link = true; break;
+                    }
+                }
+            }
+
+            string slice = msg.Text.Substring(s, e - s);
+            if (spoiler && spoilersHidden)
+            {
+                char[] chars = slice.ToCharArray();
+                for (int c = 0; c < chars.Length; c++)
+                {
+                    if (!char.IsWhiteSpace(chars[c]))
+                        chars[c] = '\u2588';
+                }
+                slice = new string(chars);
+            }
+
+            var run = new Avalonia.Controls.Documents.Run(slice);
+            if (bold)
+                run.FontWeight = FontWeight.Bold;
+            if (italic || quote)
+                run.FontStyle = FontStyle.Italic;
+            if (underline || link)
+                run.TextDecorations = TextDecorations.Underline;
+            if (strike)
+                run.TextDecorations = TextDecorations.Strikethrough;
+
+            if (spoiler && spoilersHidden)
+                run.Foreground = spoilerBrush;
+            else if (code)
+                run.Foreground = codeBrush;
+            else if (link)
+                run.Foreground = p.Accent;
+            else if (quote)
+                run.Foreground = p.TextMuted;
+
+            tb.Inlines.Add(run);
+        }
+
+        return tb;
+    }
+
+    async Task OpenChatByUsernameAsync(string username)
+    {
+        ShowToast("X360Gram", Loc.T($"Открываем @{username}...", $"Opening @{username}..."));
+        ChatItem? resolved = await service.ResolveUsernameAsync(username);
+        if (resolved is null)
+        {
+            ShowToast(Loc.T("Ошибка", "Error"), Loc.T($"Не удалось найти @{username}", $"Could not resolve @{username}"));
+            return;
+        }
+
+        int existingIdx = chats.FindIndex(c => c.Id == resolved.Id);
+        if (existingIdx < 0)
+        {
+            chats.Insert(0, resolved);
+            existingIdx = 0;
+            chatListGrid.ShowItems(chats.Cast<object>().ToList(), 0, 0);
+        }
+
+        chatListGrid.SelectedIndex = existingIdx;
+        selectedChatIndex = existingIdx;
+        await OpenSelectedChatAsync();
+        SetFocusOnMessages(true);
+    }
+
     static bool IsJumboEmojiMessage(string text)
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > 16)
@@ -5895,7 +6115,13 @@ sealed partial class MainView : UserControl
                 break;
 
             default:
-                if (msg.InlineButtons is { Count: > 0 })
+                if (HasUnrevealedSpoiler(msg))
+                {
+                    revealedSpoilerMsgIds.Add(msg.Id);
+                    UpdateSingleMessageView(selectedMessageIndex);
+                    UpdateFooterLegend();
+                }
+                else if (msg.InlineButtons is { Count: > 0 })
                     OpenInlineButtonsModal(msg);
                 else if (activeChatIsChannel && !activeChatCanSend && (msg.HasComments || msg.RepliesCount > 0))
                     _ = OpenCommentsThreadAsync(msg);
