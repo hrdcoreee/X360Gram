@@ -51,6 +51,7 @@ sealed partial class MainView : UserControl
         public bool IsPrimary { get; }
         public bool IsDanger { get; }
         public bool IsReadOnlyInfo { get; }
+        public Func<bool>? ToggleGetter { get; }
         public Func<string> ValueGetter { get; }
         public Action<string> ValueSetter { get; }
         public Func<Task>? Callback { get; }
@@ -65,12 +66,13 @@ sealed partial class MainView : UserControl
             ValueSetter = setter;
         }
 
-        public MenuRowEntry(string label, Func<string> valueGetter, Func<Task> callback, bool isDanger = false)
+        public MenuRowEntry(string label, Func<string> valueGetter, Func<Task> callback, bool isDanger = false, Func<bool>? toggleGetter = null)
         {
             Label = label;
             Placeholder = "";
             IsReadOnlyInfo = true;
             IsDanger = isDanger;
+            ToggleGetter = toggleGetter;
             ValueGetter = valueGetter;
             ValueSetter = _ => { };
             Callback = callback;
@@ -883,7 +885,8 @@ sealed partial class MainView : UserControl
                 draftProxyEnabled = !draftProxyEnabled;
                 RenderMenuList(proxyItemsPanel, proxyEntries, selectedProxyIndex);
                 return Task.CompletedTask;
-            }));
+            },
+            toggleGetter: () => draftProxyEnabled));
         proxyEntries.Add(new MenuRowEntry(
             Loc.T("Адрес SOCKS5", "SOCKS5 Address"),
             "192.168.1.5:7897",
@@ -1056,16 +1059,28 @@ sealed partial class MainView : UserControl
 
         settingsEntries.Clear();
         settingsItemsPanel.Children.Clear();
+        StackPanel? currentSectionStack = null;
 
         void AddSection(string title)
         {
             settingsItemsPanel.Children.Add(new TextBlock
             {
                 Text = title,
-                FontSize = AppTheme.Fs(13),
+                FontSize = AppTheme.Fs(12),
                 FontWeight = FontWeight.Bold,
                 Foreground = AppTheme.Current.Accent,
-                Margin = new Thickness(6, 10, 0, 2),
+                Margin = new Thickness(10, 12, 0, 4),
+            });
+
+            currentSectionStack = new StackPanel { Spacing = 4 };
+            settingsItemsPanel.Children.Add(new Border
+            {
+                Background = AppTheme.Current.FieldBg,
+                BorderBrush = AppTheme.Current.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(6),
+                Child = currentSectionStack,
             });
         }
 
@@ -1075,7 +1090,10 @@ sealed partial class MainView : UserControl
             settingsEntries.Add(entry);
             Border row = BuildMenuRow(entry, idx == selectedSettingsIndex);
             entry.RowBorder = row;
-            settingsItemsPanel.Children.Add(row);
+            if (currentSectionStack is not null)
+                currentSectionStack.Children.Add(row);
+            else
+                settingsItemsPanel.Children.Add(row);
         }
 
         AddSection(Loc.T("ВНЕШНИЙ ВИД", "APPEARANCE"));
@@ -1090,14 +1108,14 @@ sealed partial class MainView : UserControl
             service.SaveConfig(service.Config, resetClient: false);
             RenderSettingsScreen();
             return Task.CompletedTask;
-        }));
+        }, toggleGetter: () => service.Config.AutoLoadPhotos));
         AddEntry(new MenuRowEntry(Loc.T("Уведомления", "Notifications"), () => service.Config.NotificationsEnabled ? Loc.T("Включены", "On") : Loc.T("Выключены", "Off"), () =>
         {
             service.Config.NotificationsEnabled = !service.Config.NotificationsEnabled;
             service.SaveConfig(service.Config, resetClient: false);
             RenderSettingsScreen();
             return Task.CompletedTask;
-        }));
+        }, toggleGetter: () => service.Config.NotificationsEnabled));
         AddEntry(new MenuRowEntry(
             Loc.T("Прокси (SOCKS5)", "Proxy (SOCKS5)"),
             () => service.IsUsingProxy
@@ -1421,9 +1439,46 @@ sealed partial class MainView : UserControl
             VerticalAlignment = VerticalAlignment.Center,
         };
         Grid.SetColumn(labelBlock, 0);
-        Grid.SetColumn(valueBlock, 1);
         rowGrid.Children.Add(labelBlock);
-        rowGrid.Children.Add(valueBlock);
+
+        if (entry.ToggleGetter is not null)
+        {
+            bool isOn = entry.ToggleGetter();
+            var toggleTrack = new Border
+            {
+                Width = 44,
+                Height = 24,
+                CornerRadius = new CornerRadius(12),
+                Background = isOn ? p.Accent : p.BorderSubtle,
+                Padding = new Thickness(3),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new Border
+                {
+                    Width = 18,
+                    Height = 18,
+                    CornerRadius = new CornerRadius(9),
+                    Background = Brushes.White,
+                    HorizontalAlignment = isOn ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            var rightStack = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 10,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children = { valueBlock, toggleTrack },
+            };
+            Grid.SetColumn(rightStack, 1);
+            rowGrid.Children.Add(rightStack);
+        }
+        else
+        {
+            Grid.SetColumn(valueBlock, 1);
+            rowGrid.Children.Add(valueBlock);
+        }
 
         IBrush bgRow = entry.IsDanger
             ? (selected ? new SolidColorBrush(Color.FromArgb(0x66, 0xC6, 0x28, 0x28)) : DangerBgBrush)
@@ -4224,15 +4279,16 @@ sealed partial class MainView : UserControl
         if (mediaControl is not null)
             content.Children.Add(mediaControl);
 
+        TextBlock? messageTextBlock = null;
         if (!string.IsNullOrWhiteSpace(msg.Text))
         {
-            content.Children.Add(new TextBlock
+            messageTextBlock = new TextBlock
             {
                 Text = msg.Text,
                 FontSize = AppTheme.Fs(17),
                 Foreground = Brushes.White,
                 TextWrapping = TextWrapping.Wrap,
-            });
+            };
         }
 
         var timeText = new TextBlock
@@ -4301,7 +4357,34 @@ sealed partial class MainView : UserControl
             metaRow.Children.Add(checkPath);
         }
 
-        content.Children.Add(metaRow);
+        bool useInlineMeta = !isPureSticker
+            && mediaControl is null
+            && msg.ReplyToMsgId == 0
+            && string.IsNullOrWhiteSpace(msg.ForwardedFrom)
+            && msg.Reactions is null
+            && msg.InlineButtons is null
+            && !(activeChatIsChannel && (msg.HasComments || msg.RepliesCount > 0))
+            && messageTextBlock is not null
+            && !msg.Text.Contains('\n')
+            && msg.Text.Length <= 34;
+
+        if (useInlineMeta && messageTextBlock is not null)
+        {
+            metaRow.VerticalAlignment = VerticalAlignment.Bottom;
+            metaRow.Margin = new Thickness(0, 0, 0, 1);
+            content.Children.Add(new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 10,
+                Children = { messageTextBlock, metaRow },
+            });
+        }
+        else
+        {
+            if (messageTextBlock is not null)
+                content.Children.Add(messageTextBlock);
+            content.Children.Add(metaRow);
+        }
 
         if (msg.Reactions is { Count: > 0 } reactions)
         {
