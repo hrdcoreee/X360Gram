@@ -6520,6 +6520,7 @@ sealed partial class MainView : UserControl
         MessageItem msg = viewerPhotos[viewerPhotoIndex];
         viewerFullBitmap?.Dispose();
         viewerFullBitmap = null;
+        viewerLoadedWidth = 0;
 
         photoThumbBitmaps.TryGetValue(msg.PhotoMediaId, out Bitmap? preview);
         string title = string.IsNullOrWhiteSpace(msg.Sender) ? chatHeaderTitle.Text ?? Loc.T("Фото", "Photo") : $"{msg.Sender} · {msg.Time}";
@@ -6527,11 +6528,16 @@ sealed partial class MainView : UserControl
         photoViewer.Show(title, msg.Text, counter, preview);
         FocusHelper.Focus(this);
 
-        _ = LoadViewerFullPhotoAsync(msg.PhotoMediaId);
+        _ = LoadViewerFullPhotoAsync(msg.PhotoMediaId, targetWidth: 640);
     }
 
-    async Task LoadViewerFullPhotoAsync(long photoId)
+    int viewerLoadedWidth;
+
+    async Task LoadViewerFullPhotoAsync(long photoId, int targetWidth = 640)
     {
+        if (viewerLoadedWidth >= targetWidth)
+            return;
+
         string? path = await service.DownloadMessagePhotoFileAsync(photoId, fullSize: true);
         if (!photoViewer.IsOpen || viewerPhotos.Count == 0 || viewerPhotos[viewerPhotoIndex].PhotoMediaId != photoId)
             return;
@@ -6541,16 +6547,22 @@ sealed partial class MainView : UserControl
 
         try
         {
-            Bitmap? bmp = await DecodeBitmapFromFileAsync(path, 640);
+            Bitmap? bmp = await DecodeBitmapFromFileAsync(path, targetWidth);
             if (bmp is null)
                 return;
             Dispatcher.UIThread.Post(() =>
             {
-                if (!photoViewer.IsOpen || viewerPhotos[viewerPhotoIndex].PhotoMediaId != photoId)
+                if (!photoViewer.IsOpen || viewerPhotos.Count == 0 || viewerPhotos[viewerPhotoIndex].PhotoMediaId != photoId)
                 {
                     bmp.Dispose();
                     return;
                 }
+                if (viewerLoadedWidth >= targetWidth)
+                {
+                    bmp.Dispose();
+                    return;
+                }
+                viewerLoadedWidth = targetWidth;
                 viewerFullBitmap?.Dispose();
                 viewerFullBitmap = bmp;
                 photoViewer.SetBitmap(bmp);
@@ -7764,8 +7776,18 @@ sealed partial class MainView : UserControl
 
     void OnThumbStickMoved(object? sender, GamePadThumbStickMovedEventArgs e)
     {
-        if (photoViewer.IsOpen || mediaPlayerOverlay.IsOpen)
+        if (mediaPlayerOverlay.IsOpen)
             return;
+
+        if (photoViewer.IsOpen)
+        {
+            if (photoViewer.IsZoomed && (Math.Abs(e.XPosition) > 0.12 || Math.Abs(e.YPosition) > 0.12))
+            {
+                photoViewer.Pan(-e.XPosition * 22.0, e.YPosition * 22.0);
+                e.Handled = true;
+            }
+            return;
+        }
 
         if (e.Side == GamePadSide.Right)
         {
@@ -7895,6 +7917,15 @@ sealed partial class MainView : UserControl
         else
             rightTriggerPressed = true;
 
+        if (photoViewer.IsOpen)
+        {
+            photoViewer.AdjustZoom(e.Side == GamePadSide.Right ? 0.5 : -0.5);
+            if (photoViewer.IsZoomed && viewerPhotoIndex >= 0 && viewerPhotoIndex < viewerPhotos.Count)
+                _ = LoadViewerFullPhotoAsync(viewerPhotos[viewerPhotoIndex].PhotoMediaId, targetWidth: 1280);
+            e.Handled = true;
+            return;
+        }
+
         if (fileBrowserOverlay.IsOpen)
         {
             if (fileBrowserOverlay.HandleTrigger(e.Side))
@@ -7995,18 +8026,50 @@ sealed partial class MainView : UserControl
                     ClosePhotoViewer();
                     e.Handled = true;
                     break;
+                case GamePadButton.A:
+                    photoViewer.CycleZoom();
+                    if (photoViewer.IsZoomed && viewerPhotoIndex >= 0 && viewerPhotoIndex < viewerPhotos.Count)
+                        _ = LoadViewerFullPhotoAsync(viewerPhotos[viewerPhotoIndex].PhotoMediaId, targetWidth: 1280);
+                    e.Handled = true;
+                    break;
+                case GamePadButton.X:
+                    photoViewer.Rotate90();
+                    e.Handled = true;
+                    break;
                 case GamePadButton.Y:
                     if (viewerPhotoIndex >= 0 && viewerPhotoIndex < viewerPhotos.Count)
                         StartSaveMediaFlow(viewerPhotos[viewerPhotoIndex]);
                     e.Handled = true;
                     break;
-                case GamePadButton.LeftShoulder:
+                case GamePadButton.DPadUp:
+                    if (photoViewer.IsZoomed)
+                        photoViewer.Pan(0, 60);
+                    e.Handled = true;
+                    break;
+                case GamePadButton.DPadDown:
+                    if (photoViewer.IsZoomed)
+                        photoViewer.Pan(0, -60);
+                    e.Handled = true;
+                    break;
                 case GamePadButton.DPadLeft:
+                    if (photoViewer.IsZoomed)
+                        photoViewer.Pan(60, 0);
+                    else
+                        StepViewerPhoto(-1);
+                    e.Handled = true;
+                    break;
+                case GamePadButton.DPadRight:
+                    if (photoViewer.IsZoomed)
+                        photoViewer.Pan(-60, 0);
+                    else
+                        StepViewerPhoto(+1);
+                    e.Handled = true;
+                    break;
+                case GamePadButton.LeftShoulder:
                     StepViewerPhoto(-1);
                     e.Handled = true;
                     break;
                 case GamePadButton.RightShoulder:
-                case GamePadButton.DPadRight:
                     StepViewerPhoto(+1);
                     e.Handled = true;
                     break;
