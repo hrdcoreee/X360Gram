@@ -195,6 +195,10 @@ sealed partial class MainView : UserControl
     readonly HashSet<long> docThumbsInFlight = new();
     readonly SemaphoreSlim bitmapDecodeSemaphore = new(1, 1);
 
+    readonly record struct PendingMediaRequest(int MsgIndex, long MediaId, bool IsDocument, int TargetWidth);
+    readonly List<PendingMediaRequest> pendingMediaLoads = new();
+    int currentBuildMsgIndex = -1;
+
     readonly Dictionary<long, VoiceBubbleUi> voiceBubbleUis = new();
     readonly Dictionary<long, Avalonia.Controls.Shapes.Path> outgoingReadIndicators = new();
     readonly DispatcherTimer voiceProgressTimer;
@@ -4113,12 +4117,14 @@ sealed partial class MainView : UserControl
             && (msg.LocalDate - prev.LocalDate).TotalMinutes <= 5;
 
         bool showSenderAvatar = activeChatIsGroup && !msg.IsOutgoing;
+        currentBuildMsgIndex = loadedMessages.Count - 1;
         messagePanelChildIndices.Add(messagesPanel.Children.Count);
         Control row = BuildMessageRow(msg, groupedWithPrev, showSenderAvatar);
         messagesPanel.Children.Add(row);
 
         HighlightSelectedMessage();
         UpdateVoiceProgress();
+        LoadVisibleMediaAround(currentBuildMsgIndex);
 
         if (scrollToBottom)
             messagesScroll.ScrollToBottom();
@@ -4161,6 +4167,7 @@ sealed partial class MainView : UserControl
             && (next.LocalDate - msg.LocalDate).TotalMinutes <= 5;
 
         bool showSenderAvatar = activeChatIsGroup && !msg.IsOutgoing && !groupedWithNext;
+        currentBuildMsgIndex = msgIndex;
         Control row = BuildMessageRow(msg, groupedWithPrev, showSenderAvatar, replaceAtIndex: msgIndex);
         messagesPanel.Children[panelIdx] = row;
 
@@ -4168,6 +4175,7 @@ sealed partial class MainView : UserControl
             highlightedMessageIndex = -1;
         HighlightSelectedMessage();
         UpdateVoiceProgress();
+        LoadVisibleMediaAround(msgIndex);
     }
 
     void RebuildMessageViews(bool preserveScroll, bool scrollToBottom)
@@ -4177,6 +4185,7 @@ sealed partial class MainView : UserControl
 
         photoTargets.Clear();
         docThumbTargets.Clear();
+        pendingMediaLoads.Clear();
         senderAvatarTargets.Clear();
         voiceBubbleUis.Clear();
         outgoingReadIndicators.Clear();
@@ -4216,6 +4225,7 @@ sealed partial class MainView : UserControl
                 && (next.LocalDate - msg.LocalDate).TotalMinutes <= 5;
 
             bool showSenderAvatar = activeChatIsGroup && !msg.IsOutgoing && !groupedWithNext;
+            currentBuildMsgIndex = i;
             messagePanelChildIndices.Add(messagesPanel.Children.Count);
             Control row = BuildMessageRow(msg, groupedWithPrev, showSenderAvatar);
             messagesPanel.Children.Add(row);
@@ -4224,9 +4234,46 @@ sealed partial class MainView : UserControl
 
         HighlightSelectedMessage();
         UpdateVoiceProgress();
+        LoadVisibleMediaAround(selectedMessageIndex >= 0 ? selectedMessageIndex : loadedMessages.Count - 1);
 
         if (scrollToBottom)
             messagesScroll.ScrollToBottom();
+    }
+
+    void LoadVisibleMediaAround(int centerIndex, int radius = 5)
+    {
+        if (photoLoadCts is null || pendingMediaLoads.Count == 0 || loadedMessages.Count == 0)
+            return;
+
+        int center = Math.Clamp(centerIndex, 0, loadedMessages.Count - 1);
+        int minIdx = center - radius;
+        int maxIdx = center + radius;
+        List<PendingMediaRequest>? toStart = null;
+
+        for (int i = pendingMediaLoads.Count - 1; i >= 0; i--)
+        {
+            PendingMediaRequest req = pendingMediaLoads[i];
+            if (req.MsgIndex >= minIdx && req.MsgIndex <= maxIdx)
+            {
+                toStart ??= new List<PendingMediaRequest>();
+                toStart.Add(req);
+                pendingMediaLoads.RemoveAt(i);
+            }
+        }
+
+        if (toStart is null)
+            return;
+
+        toStart.Sort((a, b) => Math.Abs(a.MsgIndex - center).CompareTo(Math.Abs(b.MsgIndex - center)));
+        CancellationToken ct = photoLoadCts.Token;
+        for (int i = 0; i < toStart.Count; i++)
+        {
+            PendingMediaRequest req = toStart[i];
+            if (req.IsDocument)
+                _ = LoadDocumentThumbAsync(req.MediaId, req.TargetWidth, ct);
+            else
+                _ = LoadMessagePhotoThumbAsync(req.MediaId, ct);
+        }
     }
 
     void HighlightSelectedMessage()
@@ -4704,7 +4751,7 @@ sealed partial class MainView : UserControl
                     else if (item.HasDocumentThumb && photoLoadCts is not null)
                     {
                         docThumbTargets[item.DocumentId] = (tileImg, tileStatus);
-                        _ = LoadDocumentThumbAsync(item.DocumentId, 240, photoLoadCts.Token);
+                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, item.DocumentId, IsDocument: true, TargetWidth: 220));
                     }
                 }
                 else
@@ -4721,7 +4768,7 @@ sealed partial class MainView : UserControl
                     else if (photoLoadCts is not null)
                     {
                         photoTargets[item.PhotoMediaId] = (tileImg, tileStatus);
-                        _ = LoadMessagePhotoThumbAsync(item.PhotoMediaId, photoLoadCts.Token);
+                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, item.PhotoMediaId, IsDocument: false, TargetWidth: 260));
                     }
                 }
 
@@ -4811,7 +4858,7 @@ sealed partial class MainView : UserControl
                     else if (photoLoadCts is not null)
                     {
                         photoTargets[msg.PhotoMediaId] = (img, statusLbl);
-                        _ = LoadMessagePhotoThumbAsync(msg.PhotoMediaId, photoLoadCts.Token);
+                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.PhotoMediaId, IsDocument: false, TargetWidth: 260));
                     }
                     return frame;
                 }
@@ -4840,7 +4887,7 @@ sealed partial class MainView : UserControl
                     else if (photoLoadCts is not null)
                     {
                         docThumbTargets[msg.DocumentId] = (img, statusLbl);
-                        _ = LoadDocumentThumbAsync(msg.DocumentId, 180, photoLoadCts.Token);
+                        pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.DocumentId, IsDocument: true, TargetWidth: 180));
                     }
                     return holder;
                 }
@@ -4991,7 +5038,7 @@ sealed partial class MainView : UserControl
         else if (msg.HasDocumentThumb && photoLoadCts is not null)
         {
             docThumbTargets[msg.DocumentId] = (img, null);
-            _ = LoadDocumentThumbAsync(msg.DocumentId, 240, photoLoadCts.Token);
+            pendingMediaLoads.Add(new PendingMediaRequest(currentBuildMsgIndex, msg.DocumentId, IsDocument: true, TargetWidth: 220));
         }
 
         return new Border
@@ -5584,6 +5631,7 @@ sealed partial class MainView : UserControl
         photoLoadCts = null;
         photoTargets.Clear();
         docThumbTargets.Clear();
+        pendingMediaLoads.Clear();
         senderAvatarTargets.Clear();
         photosInFlight.Clear();
         docThumbsInFlight.Clear();
@@ -6296,6 +6344,8 @@ sealed partial class MainView : UserControl
         if (selectedMessageIndex < messageBubbleBorders.Count)
             messagesScroll.EnsureChildVisible(messageBubbleBorders[selectedMessageIndex], padding: 28);
 
+        LoadVisibleMediaAround(selectedMessageIndex);
+
         if (selectedMessageIndex <= 3)
             TryLoadOlderMessages();
     }
@@ -6455,6 +6505,12 @@ sealed partial class MainView : UserControl
                 else
                 {
                     messagesScroll.ScrollBy(delta);
+                    if (loadedMessages.Count > 0 && pendingMediaLoads.Count > 0)
+                    {
+                        double ratio = Math.Clamp(messagesScroll.Offset / Math.Max(1.0, messagesScroll.MaxOffset), 0, 1);
+                        int estIdx = (int)Math.Round(ratio * (loadedMessages.Count - 1));
+                        LoadVisibleMediaAround(estIdx);
+                    }
                     if (delta < 0 && messagesScroll.Offset <= 120)
                         TryLoadOlderMessages();
                 }
