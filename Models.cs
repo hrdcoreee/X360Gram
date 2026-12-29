@@ -66,6 +66,9 @@ sealed class TelegramConfig
     [JsonPropertyName("notifications")]
     public bool NotificationsEnabled { get; set; } = true;
 
+    [JsonPropertyName("notificationPosition")]
+    public string NotificationPosition { get; set; } = "topRight";
+
     [JsonPropertyName("cacheLimitMb")]
     public int CacheLimitMb { get; set; } = 100;
 

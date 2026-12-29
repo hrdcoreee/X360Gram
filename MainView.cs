@@ -375,6 +375,8 @@ sealed partial class MainView : UserControl
         AttachedToVisualTree += OnAttached;
         DetachedFromVisualTree += OnDetached;
 
+        ApplySystemNotificationPosition();
+
         if (service.HasCredentials() && service.HasSessionFile())
         {
             SwitchScreen(ScreenMode.Chats);
@@ -1623,6 +1625,24 @@ sealed partial class MainView : UserControl
             RenderSettingsScreen();
             return Task.CompletedTask;
         }, toggleGetter: () => service.Config.NotificationsEnabled));
+        AddEntry(new MenuRowEntry(
+            Loc.T("Позиция уведомлений", "Notification position"),
+            () => NotificationPositionLabel(service.Config.NotificationPosition),
+            () =>
+            {
+                service.Config.NotificationPosition = service.Config.NotificationPosition switch
+                {
+                    "topRight" => "bottomRight",
+                    "bottomRight" => "bottomLeft",
+                    "bottomLeft" => "topLeft",
+                    _ => "topRight",
+                };
+                service.SaveConfig(service.Config, resetClient: false);
+                ApplySystemNotificationPosition();
+                RenderSettingsScreen();
+                ShowToast("X360Gram", NotificationPositionLabel(service.Config.NotificationPosition));
+                return Task.CompletedTask;
+            }));
         AddEntry(new MenuRowEntry(
             Loc.T("Прокси (SOCKS5)", "Proxy (SOCKS5)"),
             () => service.IsUsingProxy ? service.ProxyLabel : Loc.T("Выключен", "Off"),
@@ -3767,10 +3787,67 @@ sealed partial class MainView : UserControl
         }
     }
 
+    static NotificationPosition ResolveNotificationPosition(string? key) => key switch
+    {
+        "topLeft" => NotificationPosition.TopLeft,
+        "bottomLeft" => NotificationPosition.BottomLeft,
+        "bottomRight" => NotificationPosition.BottomRight,
+        _ => NotificationPosition.TopRight,
+    };
+
+    static string NotificationPositionLabel(string? key) => key switch
+    {
+        "topLeft" => Loc.T("Слева сверху", "Top-left"),
+        "bottomLeft" => Loc.T("Слева снизу", "Bottom-left"),
+        "bottomRight" => Loc.T("Справа снизу", "Bottom-right"),
+        _ => Loc.T("Справа сверху", "Top-right"),
+    };
+
+    void ApplySystemNotificationPosition()
+    {
+        if (!Guide.IsAvailable)
+            return;
+
+        try
+        {
+            Guide.NotificationPosition = ResolveNotificationPosition(service.Config.NotificationPosition);
+        }
+        catch
+        {
+        }
+    }
+
     void ShowToast(string title, string body, long peerId = 0, string? initials = null, string? accentHex = null)
     {
         if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(body))
             return;
+
+        string cleanTitle = (title ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+        string cleanBody = (body ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+
+        if (Guide.IsAvailable)
+        {
+            string notificationText =
+                string.IsNullOrWhiteSpace(cleanTitle) || string.Equals(cleanTitle, "X360Gram", StringComparison.OrdinalIgnoreCase)
+                    ? cleanBody
+                    : (string.IsNullOrWhiteSpace(cleanBody) ? cleanTitle : $"{cleanTitle}: {cleanBody}");
+
+            if (notificationText.Length > 96)
+                notificationText = notificationText[..93] + "...";
+
+            try
+            {
+                Guide.NotificationPosition = ResolveNotificationPosition(service.Config.NotificationPosition);
+                if (peerId != 0)
+                    Guide.ShowNotification(notificationText, NotificationIcon.Message);
+                else
+                    Guide.ShowNotification(notificationText);
+                return;
+            }
+            catch
+            {
+            }
+        }
 
         if (peerId != 0)
         {
@@ -3794,8 +3871,8 @@ sealed partial class MainView : UserControl
             toastAccentBar.IsVisible = true;
         }
 
-        toastTitleText.Text = string.IsNullOrWhiteSpace(title) ? "X360Gram" : title;
-        toastBodyText.Text = body;
+        toastTitleText.Text = string.IsNullOrWhiteSpace(cleanTitle) ? "X360Gram" : cleanTitle;
+        toastBodyText.Text = cleanBody;
         toastOverlay.IsVisible = true;
         toastTimer.Stop();
         toastTimer.Start();
@@ -7961,8 +8038,8 @@ sealed partial class MainView : UserControl
                 }
 
                 if (service.Config.NotificationsEnabled
-                    && currentScreen == ScreenMode.Chats
-                    && chatId != activeChatId
+                    && currentScreen != ScreenMode.Auth
+                    && (currentScreen != ScreenMode.Chats || chatId != activeChatId)
                     && !item.IsOutgoing
                     && !chat.IsMuted)
                 {

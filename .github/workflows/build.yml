@@ -1,4 +1,4 @@
-# Builds the app on every push/PR, compiled ahead of time (AOT) with Xbox 360 ADK 1.3.1.
+# Builds the app on every push/PR, compiled ahead of time (AOT) with Xbox 360 ADK 1.4.0.
 # The run's page has the package to download, its files as they go on the console.
 # Docs: https://digiex.github.io/Xbox360ADK/github-actions/
 name: Build
